@@ -1,55 +1,61 @@
+# Review Eligibility Policy
+# Every protected path lists both maintainers so the non-authoring maintainer can
+# always provide independent CODEOWNERS approval on protected `main`.
+# Implementation ownership (first owner listed per rule) remains governed by
+# `AGENTS.md` and `CONTRIBUTING.md`.
+
 # Default review fallback
-* @itsMarchus
+* @itsMarchus @Syris-EkzD
 
-# Locked Shared Core — requires Tech Lead approval
-/src/db/schema/      @itsMarchus
-/drizzle/            @itsMarchus
-/src/lib/auth/       @itsMarchus
-/src/lib/audit.ts    @itsMarchus
-/src/lib/security/   @itsMarchus
-/src/lib/email/      @itsMarchus
-/src/config/         @itsMarchus
-/src/app/globals.css @itsMarchus
-/package.json        @itsMarchus
-/pnpm-lock.yaml      @itsMarchus
-/docs/               @itsMarchus
-/AGENTS.md           @itsMarchus
-/.agents/            @itsMarchus
-/.github/            @itsMarchus
+# Locked Shared Core — implementation: @itsMarchus; independent review: @Syris-EkzD
+/src/db/schema/      @itsMarchus @Syris-EkzD
+/drizzle/            @itsMarchus @Syris-EkzD
+/src/lib/auth/       @itsMarchus @Syris-EkzD
+/src/lib/audit.ts    @itsMarchus @Syris-EkzD
+/src/lib/security/   @itsMarchus @Syris-EkzD
+/src/lib/email/      @itsMarchus @Syris-EkzD
+/src/config/         @itsMarchus @Syris-EkzD
+/src/app/globals.css @itsMarchus @Syris-EkzD
+/package.json        @itsMarchus @Syris-EkzD
+/pnpm-lock.yaml      @itsMarchus @Syris-EkzD
+/docs/               @itsMarchus @Syris-EkzD
+/AGENTS.md           @itsMarchus @Syris-EkzD
+/.agents/            @itsMarchus @Syris-EkzD
+/.github/            @itsMarchus @Syris-EkzD
 
-# Track A — Governance, Attendance, Drive & Meetings (@itsMarchus)
-/src/app/(auth)/                @itsMarchus
-/src/app/api/auth/              @itsMarchus
-/src/app/(workspace)/admin/     @itsMarchus
-/src/app/api/admin/             @itsMarchus
-/src/app/(workspace)/directory/ @itsMarchus
-/src/app/(workspace)/scanner/   @itsMarchus
-/src/app/api/attendance/        @itsMarchus
-/src/components/scanner/        @itsMarchus
-/src/app/(workspace)/documents/ @itsMarchus
-/src/app/api/documents/         @itsMarchus
-/src/lib/drive/                 @itsMarchus
-/src/app/(workspace)/meetings/  @itsMarchus
-/src/app/api/meetings/          @itsMarchus
+# Track A — Governance, Attendance, Drive & Meetings (implementation: @itsMarchus)
+/src/app/(auth)/                @itsMarchus @Syris-EkzD
+/src/app/api/auth/              @itsMarchus @Syris-EkzD
+/src/app/(workspace)/admin/     @itsMarchus @Syris-EkzD
+/src/app/api/admin/             @itsMarchus @Syris-EkzD
+/src/app/(workspace)/directory/ @itsMarchus @Syris-EkzD
+/src/app/(workspace)/scanner/   @itsMarchus @Syris-EkzD
+/src/app/api/attendance/        @itsMarchus @Syris-EkzD
+/src/components/scanner/        @itsMarchus @Syris-EkzD
+/src/app/(workspace)/documents/ @itsMarchus @Syris-EkzD
+/src/app/api/documents/         @itsMarchus @Syris-EkzD
+/src/lib/drive/                 @itsMarchus @Syris-EkzD
+/src/app/(workspace)/meetings/  @itsMarchus @Syris-EkzD
+/src/app/api/meetings/          @itsMarchus @Syris-EkzD
 
-# Track B — Shells, Member Portal, Events, Tasks & Announcements (@Syris-EkzD)
-/src/app/manifest.ts               @Syris-EkzD
-/src/app/sw.ts                     @Syris-EkzD
-/src/app/(portal)/                 @Syris-EkzD
-/src/app/api/portal/               @Syris-EkzD
-/src/components/shells/            @Syris-EkzD
-/src/components/ui/                @Syris-EkzD
-/src/app/(workspace)/dashboard/    @Syris-EkzD
-/src/app/(workspace)/account/      @Syris-EkzD
-/src/app/(workspace)/events/       @Syris-EkzD
-/src/app/api/events/               @Syris-EkzD
-/src/components/event-hub/         @Syris-EkzD
-/src/components/editor/            @Syris-EkzD
-/src/app/(workspace)/tasks/        @Syris-EkzD
-/src/app/api/tasks/                @Syris-EkzD
-/src/app/(workspace)/announcements/ @Syris-EkzD
-/src/app/api/announcements/        @Syris-EkzD
+# Track B — Shells, Member Portal, Events, Tasks & Announcements (implementation: @Syris-EkzD)
+/src/app/manifest.ts               @Syris-EkzD @itsMarchus
+/src/app/sw.ts                     @Syris-EkzD @itsMarchus
+/src/app/(portal)/                 @Syris-EkzD @itsMarchus
+/src/app/api/portal/               @Syris-EkzD @itsMarchus
+/src/components/shells/            @Syris-EkzD @itsMarchus
+/src/components/ui/                @Syris-EkzD @itsMarchus
+/src/app/(workspace)/dashboard/    @Syris-EkzD @itsMarchus
+/src/app/(workspace)/account/      @Syris-EkzD @itsMarchus
+/src/app/(workspace)/events/       @Syris-EkzD @itsMarchus
+/src/app/api/events/               @Syris-EkzD @itsMarchus
+/src/components/event-hub/         @Syris-EkzD @itsMarchus
+/src/components/editor/            @Syris-EkzD @itsMarchus
+/src/app/(workspace)/tasks/        @Syris-EkzD @itsMarchus
+/src/app/api/tasks/                @Syris-EkzD @itsMarchus
+/src/app/(workspace)/announcements/ @Syris-EkzD @itsMarchus
+/src/app/api/announcements/        @Syris-EkzD @itsMarchus
 
 # Track A overrides inside Event Hub (must stay BELOW /src/components/event-hub/)
-/src/components/event-hub/attendance-tab.tsx @itsMarchus
-/src/components/event-hub/documents-tab.tsx  @itsMarchus
+/src/components/event-hub/attendance-tab.tsx @itsMarchus @Syris-EkzD
+/src/components/event-hub/documents-tab.tsx  @itsMarchus @Syris-EkzD
