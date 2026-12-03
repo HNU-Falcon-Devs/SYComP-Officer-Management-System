@@ -51,6 +51,10 @@ Before starting a task or reviewing a pull request, check the authoritative sour
    ```
    Fill in all required keys in `.env.local`. Environment variables are validated with fail-fast Zod schemas in `src/lib/env.ts`—missing or malformed keys will intentionally halt startup. Never commit `.env.local` or real credentials.
 
+   Migration and seed commands use explicit process variables first, then `.env.local`, then `.env` (first defined value wins, including explicitly empty values). Next.js retains its own environment loading.
+
+   Database tests must use a **disposable test PostgreSQL instance**, never a production or shared development database. Supply test connection variables explicitly or use a dedicated, untracked `.env.test.local` (preferred) or `.env.test`; test tooling does not load ordinary development env files. The test database role must be able to create/drop its own disposable database for multi-connection integration tests. Apply the existing migrations and provision the test-only `anon` and `authenticated` roles/grants as in Validation before running database tests. With `CI=true` (or `CI=1`) or `SKIP_DOTENV=1`, migration, seed and test tooling use explicit process variables only. Set `REQUIRE_DB_TESTS=1` when database tests are required; missing test connection configuration then fails instead of silently skipping them.
+
 4. Start the development server:
    ```bash
    pnpm dev
