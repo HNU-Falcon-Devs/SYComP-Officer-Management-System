@@ -5,7 +5,7 @@ import { parseEnv } from "node:util";
 export function loadEnvFiles(
     mode: "development" | "test",
     directory = process.cwd(),
-    env: NodeJS.ProcessEnv = process.env,
+    env: Record<string, string | undefined> = process.env,
 ): void {
     if (env.CI === "true" || env.CI === "1" || env.SKIP_DOTENV === "1") {
         return;
