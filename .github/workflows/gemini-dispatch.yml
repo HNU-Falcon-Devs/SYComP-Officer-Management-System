@@ -1,0 +1,90 @@
+name: 'Gemini Dispatch'
+
+on:
+  workflow_run:
+    workflows:
+      - 'Validation'
+    types:
+      - 'completed'
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Pull Request number to review manually'
+        type: 'number'
+        required: true
+      additional_context:
+        description: 'Optional extra focus instructions for the review'
+        type: 'string'
+        required: false
+        default: ''
+  issue_comment:
+    types:
+      - 'created'
+
+jobs:
+  dispatch:
+    name: 'Route Post-Validation or Manual Review'
+    if: |-
+      vars.GEMINI_REVIEW_ENABLED == 'true' &&
+      (
+        github.event_name == 'workflow_run' ||
+        github.event_name == 'workflow_dispatch' ||
+        (
+          github.event_name == 'issue_comment' &&
+          github.event.issue.pull_request != null &&
+          github.event.sender.type == 'User' &&
+          (
+            github.event.comment.body == '@gemini-cli /review' ||
+            startsWith(github.event.comment.body, '@gemini-cli /review ')
+          ) &&
+          contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+        )
+      )
+    runs-on: 'ubuntu-latest'
+    permissions:
+      contents: 'read'
+      pull-requests: 'read'
+    outputs:
+      run_review: '${{ steps.route.outputs.run_review }}'
+      pr_number: '${{ steps.route.outputs.pr_number }}'
+      head_sha: '${{ steps.route.outputs.head_sha }}'
+      run_id: '${{ steps.route.outputs.run_id }}'
+      run_url: '${{ steps.route.outputs.run_url }}'
+      ci_conclusion: '${{ steps.route.outputs.ci_conclusion }}'
+      trigger_source: '${{ steps.route.outputs.trigger_source }}'
+      additional_context: '${{ steps.route.outputs.additional_context }}'
+    steps:
+      - name: 'Checkout workflow scripts from default branch'
+        uses: 'actions/checkout@v4'
+        with:
+          ref: '${{ github.event.repository.default_branch }}'
+          persist-credentials: false
+          sparse-checkout: '.github/scripts'
+
+      - name: 'Resolve trigger and route review'
+        id: 'route'
+        uses: 'actions/github-script@v7'
+        with:
+          script: |
+            const path = require('path');
+            const { pathToFileURL } = require('url');
+            const { routeEvent } = await import(pathToFileURL(path.resolve('.github/scripts/gemini-workflow.mjs')).href);
+            await routeEvent({ github, context, core });
+
+  review:
+    needs: 'dispatch'
+    if: ${{ vars.GEMINI_REVIEW_ENABLED == 'true' && needs.dispatch.outputs.run_review == 'true' }}
+    uses: './.github/workflows/gemini-review.yml'
+    permissions:
+      contents: 'read'
+      pull-requests: 'write'
+    with:
+      pr_number: '${{ needs.dispatch.outputs.pr_number }}'
+      head_sha: '${{ needs.dispatch.outputs.head_sha }}'
+      run_id: '${{ needs.dispatch.outputs.run_id }}'
+      run_url: '${{ needs.dispatch.outputs.run_url }}'
+      ci_conclusion: '${{ needs.dispatch.outputs.ci_conclusion }}'
+      trigger_source: '${{ needs.dispatch.outputs.trigger_source }}'
+      additional_context: '${{ needs.dispatch.outputs.additional_context }}'
+    secrets:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

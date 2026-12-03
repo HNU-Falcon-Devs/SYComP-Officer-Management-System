@@ -1,0 +1,84 @@
+name: 'Gemini Review'
+
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        type: 'string'
+        description: 'Pull Request number to review'
+        required: true
+      head_sha:
+        type: 'string'
+        description: 'Commit SHA of the PR head'
+        required: true
+      run_id:
+        type: 'string'
+        description: 'Triggering Validation workflow run ID'
+        required: false
+        default: ''
+      run_url:
+        type: 'string'
+        description: 'URL of the triggering Validation workflow run'
+        required: false
+        default: ''
+      ci_conclusion:
+        type: 'string'
+        description: 'Conclusion of the triggering Validation run (success, failure, timed_out, or manual)'
+        required: false
+        default: ''
+      trigger_source:
+        type: 'string'
+        description: 'Review trigger source (ci or manual)'
+        required: false
+        default: 'ci'
+      additional_context:
+        type: 'string'
+        description: 'Optional extra focus instructions for manual reviews'
+        required: false
+        default: ''
+    secrets:
+      GEMINI_API_KEY:
+        description: 'Google AI Studio API key for advisory PR review'
+        required: true
+
+concurrency:
+  group: '${{ github.workflow }}-review-pr-${{ inputs.pr_number }}'
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: 'AI Code Review'
+    if: ${{ vars.GEMINI_REVIEW_ENABLED == 'true' }}
+    runs-on: 'ubuntu-latest'
+    timeout-minutes: 10
+    permissions:
+      contents: 'read'
+      pull-requests: 'write'
+    steps:
+      - name: 'Checkout trusted workflow scripts and GEMINI.md'
+        uses: 'actions/checkout@v4'
+        with:
+          ref: '${{ github.event.repository.default_branch }}'
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            .github/GEMINI.md
+
+      - name: 'Run Gemini AI code review and publish advisory comment'
+        uses: 'actions/github-script@v7'
+        env:
+          PR_NUMBER: '${{ inputs.pr_number }}'
+          HEAD_SHA: '${{ inputs.head_sha }}'
+          RUN_URL: '${{ inputs.run_url }}'
+          CI_CONCLUSION: '${{ inputs.ci_conclusion }}'
+          TRIGGER_SOURCE: '${{ inputs.trigger_source }}'
+          ADDITIONAL_CONTEXT: '${{ inputs.additional_context }}'
+          GEMINI_API_KEY: '${{ secrets.GEMINI_API_KEY }}'
+          GEMINI_MODEL: '${{ vars.GEMINI_MODEL }}'
+          REVIEW_RUN_URL: '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'
+        with:
+          script: |
+            const path = require('path');
+            const { pathToFileURL } = require('url');
+            const { runReview } = await import(pathToFileURL(path.resolve('.github/scripts/gemini-workflow.mjs')).href);
+            await runReview({ github, context, core });
