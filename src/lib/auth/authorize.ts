@@ -34,7 +34,7 @@ export interface AuthorizeContext {
 }
 
 export interface AuthorizeResourceContext {
-    termStatus?: "DRAFT" | "ACTIVE" | "CLOSED";
+    termStatus?: "DRAFT" | "ACTIVE" | "CLOSED" | null;
     eventStatus?:
         | "DRAFT"
         | "PENDING_REVIEW"
@@ -42,8 +42,9 @@ export interface AuthorizeResourceContext {
         | "REJECTED"
         | "APPROVED"
         | "PUBLISHED"
-        | "COMPLETED";
-    meetingStatus?: "SCHEDULED" | "ONGOING" | "COMPLETED" | "CANCELLED";
+        | "COMPLETED"
+        | null;
+    meetingStatus?: "SCHEDULED" | "ONGOING" | "COMPLETED" | "CANCELLED" | null;
     academicTermId?: string;
     eventId?: string;
     committeeId?: string | null;
@@ -150,6 +151,55 @@ export function createDrizzleAuthorizeDeps(executor: DbExecutor): AuthorizeDeps 
     };
 }
 
+// Null explicitly identifies an absent parent or a resource being created; undefined is unknown.
+function hasMutationContext(permission: Permission, resource: AuthorizeResourceContext): boolean {
+    const hasTerm = Boolean(resource.academicTermId && resource.termStatus);
+    const hasEvent = Boolean(resource.eventStatus);
+    const hasMeeting = Boolean(resource.meetingStatus);
+
+    if ((resource.academicTermId && !resource.termStatus) ||
+        (resource.eventId && !hasEvent)) {
+        return false;
+    }
+
+    switch (permission) {
+        case "term:manage":
+            return hasTerm || (!resource.academicTermId && resource.termStatus === null);
+        case "masterlist:import":
+        case "appointment:manage":
+        case "event:proposal:create":
+            return hasTerm;
+        case "event:proposal:edit":
+        case "event:review:comment":
+        case "event:review:decide":
+        case "event:lifecycle:manage":
+        case "committee:manage":
+        case "committee:members:manage":
+        case "task:committee:manage":
+            return hasTerm && hasEvent;
+        case "task:general:manage":
+        case "task:assignee:progress":
+        case "task:review:complete":
+        case "announcement:draft":
+        case "announcement:publish":
+            return hasTerm && (hasEvent || resource.eventStatus === null);
+        case "meeting:manage":
+            return hasTerm && (hasMeeting || resource.meetingStatus === null);
+        case "meeting:minutes:edit":
+            return hasTerm && hasMeeting;
+        case "checkpoint:manage":
+        case "attendance:scan":
+        case "attendance:override":
+            return hasTerm && hasEvent !== hasMeeting;
+        case "document:upload":
+        case "document:approve":
+            return hasTerm && (hasEvent || resource.eventStatus === null) &&
+                (hasMeeting || resource.meetingStatus === null) && !(hasEvent && hasMeeting);
+        default:
+            return true;
+    }
+}
+
 export async function authorize(
     ctx: AuthorizeContext,
     permission: Permission,
@@ -227,19 +277,32 @@ export async function authorize(
                 );
             }
         }
+        if (!hasMutationContext(permission, resource)) {
+            throw new AuthorizationError(403, "FORBIDDEN", "Required lifecycle context is missing or inconsistent.");
+        }
     }
 
     // Stage 5: Contextual & Resource-Level Check (BR-SYS-03 Step 3)
-    if (actor.systemRole === "MEMBER") {
-        if (
-            (permission === "account:self:update" || permission === "attendance:self:view") &&
-            resource.targetUserId &&
-            resource.targetUserId !== actor.id
-        ) {
+    if (
+        (permission === "account:self:update" || permission === "attendance:self:view") &&
+        (!resource.targetUserId || resource.targetUserId !== actor.id)
+    ) {
+        throw new AuthorizationError(
+            403,
+            "IDOR_FORBIDDEN",
+            "Users may access or update only their own records.",
+        );
+    }
+
+    if (permission === "attendance:scan") {
+        if (!resource.targetUserId || !resource.targetSystemRole || !resource.targetAccountStatus) {
+            throw new AuthorizationError(403, "FORBIDDEN", "Attendance target context is required.");
+        }
+        if (resource.targetAccountStatus !== "ACTIVE") {
             throw new AuthorizationError(
                 403,
-                "IDOR_FORBIDDEN",
-                "Members may access or update only their own records.",
+                "TARGET_ACCOUNT_HOLD",
+                "Cannot record attendance for a DISABLED or NEEDS_REVIEW account.",
             );
         }
     }
@@ -256,7 +319,7 @@ export async function authorize(
         }
 
         if (permission === "committee:members:manage" || permission === "task:committee:manage" || permission === "task:review:complete") {
-            if (!resource.committeeId || !resource.academicTermId || !deps.isCommitteeHead) {
+            if (!resource.committeeId || !resource.academicTermId || !resource.eventStatus || !deps.isCommitteeHead) {
                 throw new AuthorizationError(
                     403,
                     "COMMITTEE_HEAD_REQUIRED",
@@ -292,27 +355,28 @@ export async function authorize(
         }
 
         if (permission === "meeting:minutes:edit") {
-            if (resource.academicTermId && deps.hasActiveAppointment) {
-                const active = await deps.hasActiveAppointment(actor.id, resource.academicTermId);
-                if (!active) {
-                    throw new AuthorizationError(
-                        403,
-                        "INACTIVE_APPOINTMENT",
-                        "Active officer appointment is required to edit meeting minutes.",
-                    );
-                }
+            if (!resource.academicTermId || !deps.hasActiveAppointment ||
+                !(await deps.hasActiveAppointment(actor.id, resource.academicTermId))) {
+                throw new AuthorizationError(
+                    403,
+                    "INACTIVE_APPOINTMENT",
+                    "Active officer appointment is required to edit meeting minutes.",
+                );
             }
         }
 
         if (permission === "attendance:scan") {
-            const targetIsPrivilegedByRole =
-                resource.targetSystemRole !== undefined && resource.targetSystemRole !== "MEMBER";
-            const targetIsActiveOfficer =
-                resource.targetUserId && deps.isTargetActiveOfficer
-                    ? await deps.isTargetActiveOfficer(resource.targetUserId, resource.academicTermId)
-                    : false;
-
-            if (targetIsPrivilegedByRole || targetIsActiveOfficer) {
+            if (resource.targetSystemRole !== "MEMBER") {
+                throw new AuthorizationError(
+                    403,
+                    "OFFICER_SCAN_RESTRICTED",
+                    "Regular officers cannot scan active Officers or Executives (BR-ATT-05).",
+                );
+            }
+            if (!resource.targetUserId || !resource.academicTermId || !deps.isTargetActiveOfficer) {
+                throw new AuthorizationError(403, "FORBIDDEN", "Attendance target verification is required.");
+            }
+            if (await deps.isTargetActiveOfficer(resource.targetUserId, resource.academicTermId)) {
                 throw new AuthorizationError(
                     403,
                     "OFFICER_SCAN_RESTRICTED",
@@ -320,14 +384,6 @@ export async function authorize(
                 );
             }
         }
-    }
-
-    if (permission === "attendance:scan" && resource.targetAccountStatus && resource.targetAccountStatus !== "ACTIVE") {
-        throw new AuthorizationError(
-            403,
-            "TARGET_ACCOUNT_HOLD",
-            "Cannot record attendance for a DISABLED or NEEDS_REVIEW account.",
-        );
     }
 
     // Stage 6: Authorized — return sanitized actor DTO & audit context

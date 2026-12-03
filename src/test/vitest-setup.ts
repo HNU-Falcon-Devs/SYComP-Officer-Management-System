@@ -1,16 +1,11 @@
 import { vi } from "vitest";
+import { loadEnvFiles } from "../config/load-env";
 
 vi.mock("server-only", () => ({}));
 
-if (process.env.SKIP_DOTENV !== "1") {
-    try {
-        process.loadEnvFile?.();
-    } catch {
-        // Ignore when .env does not exist (e.g., DB-less local unit runs)
-    }
-}
+loadEnvFiles("test");
 
-const requireDbTests = process.env.REQUIRE_DB_TESTS === "1" || process.env.CI === "true";
+const requireDbTests = process.env.REQUIRE_DB_TESTS === "1" || process.env.CI === "true" || process.env.CI === "1";
 
 if (requireDbTests && !process.env.DIRECT_DATABASE_URL?.trim()) {
     throw new Error(

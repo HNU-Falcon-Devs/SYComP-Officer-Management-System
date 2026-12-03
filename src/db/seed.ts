@@ -8,11 +8,7 @@ import {
 } from "./schema";
 import { hashPassword, normalizeDefaultPassword } from "@/lib/auth/password";
 
-try {
-    process.loadEnvFile?.();
-} catch {
-    // Allow running with pre-populated environment variables
-}
+import { loadEnvFiles } from "../config/load-env";
 
 const DEFAULT_DOCUMENT_TYPES = [
     {
@@ -215,6 +211,7 @@ const isMainModule =
     process.argv[1]?.endsWith("seed.ts");
 
 if (isMainModule) {
+    loadEnvFiles("development");
     const connectionUrl = process.env.DIRECT_DATABASE_URL ?? process.env.DATABASE_URL;
     if (!connectionUrl) {
         throw new Error("DIRECT_DATABASE_URL or DATABASE_URL is required to run src/db/seed.ts.");

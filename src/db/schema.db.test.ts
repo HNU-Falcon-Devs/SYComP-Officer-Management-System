@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
+import { migrate } from "drizzle-orm/postgres-js/migrator";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createDb, type DbConnection } from "./index";
+import { createDb, type DbConnection, type DbTransaction } from "./index";
 import {
     academicTerms,
     attendanceCheckpoints,
@@ -13,6 +14,7 @@ import {
     officerAppointments,
     tasks,
     users,
+    verificationTokens,
 } from "./schema";
 import { consumeVerificationOtp, issueVerificationOtp } from "@/lib/auth/otp";
 import { hashPassword } from "@/lib/auth/password";
@@ -53,7 +55,7 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
     });
 
     afterAll(async () => {
-        await conn.client.end();
+        await conn.client.end({ timeout: 5 });
     });
 
     it("enables RLS with zero anon/authenticated policies on all 21 tables", async () => {
@@ -81,9 +83,38 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
         for (const role of ["anon", "authenticated"] as const) {
             await conn.db
                 .transaction(async (tx) => {
+                    const [fixture] = await tx.insert(users).values({
+                        studentIdNumber: `RLS-${randomUUID().slice(0, 8)}`,
+                        firstName: "RLS",
+                        lastName: "Fixture",
+                        fullName: "RLS Fixture",
+                        passwordHash: await hashPassword("TestPass1234!"),
+                    }).returning({ id: users.id });
+                    const readFixture = () => tx.select({ id: users.id }).from(users)
+                        .where(eq(users.id, fixture.id));
+                    const assertIsolated = async () => expect(await readFixture()).toHaveLength(0);
+
+                    // The same assertion must detect the visible row in a privileged control.
+                    expect(await readFixture()).toEqual([{ id: fixture.id }]);
+                    await expect(assertIsolated()).rejects.toThrow();
+
                     await tx.execute(sql.raw(`SET LOCAL ROLE ${role}`));
-                    const rows = await tx.select({ id: users.id }).from(users);
-                    expect(rows).toHaveLength(0);
+                    const [context] = await tx.execute<{
+                        active_role: string;
+                        can_read: boolean;
+                        can_write: boolean;
+                        bypass: boolean;
+                    }>(sql`
+                        SELECT current_user::text AS active_role,
+                            has_table_privilege(current_user, 'public.users', 'SELECT') AS can_read,
+                            has_table_privilege(current_user, 'public.audit_logs', 'INSERT') AS can_write,
+                            (rolsuper OR rolbypassrls) AS bypass
+                        FROM pg_roles WHERE rolname = current_user
+                    `);
+                    expect(context).toEqual({
+                        active_role: role, can_read: true, can_write: true, bypass: false,
+                    });
+                    await assertIsolated();
 
                     await tx.execute(sql`SAVEPOINT sp_rls`);
                     await expect(
@@ -94,6 +125,8 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
                         }),
                     ).rejects.toThrow();
                     await tx.execute(sql`ROLLBACK TO SAVEPOINT sp_rls`);
+                    await tx.execute(sql`RESET ROLE`);
+                    expect(await readFixture()).toEqual([{ id: fixture.id }]);
 
                     tx.rollback();
                 })
@@ -388,4 +421,178 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
                 }
             });
     });
+
+    it("serializes verification-token transactions across independent connections", async () => {
+        // Committed synthetic fixtures must never be written to the configured database.
+        const databaseName = `sycomp_otp_${randomUUID().replaceAll("-", "")}`;
+        const url = new URL(directUrl!);
+        url.pathname = `/${databaseName}`;
+        let created = false;
+        const connections: DbConnection[] = [];
+        const errors: unknown[] = [];
+
+        try {
+            await conn.client.unsafe(`CREATE DATABASE "${databaseName}"`);
+            created = true;
+            const a = createDb(url.toString(), { max: 1 });
+            connections.push(a);
+            const b = createDb(url.toString(), { max: 1 });
+            connections.push(b);
+            await migrate(a.db, { migrationsFolder: "./drizzle" });
+
+            const [{ pid: aPid }] = await a.client<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+            const [{ pid: bPid }] = await b.client<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+            expect(aPid).not.toBe(bPid);
+
+            // Observe PostgreSQL's blocking relationship, rather than scheduling by sleeps.
+            async function ordered<T, U>(
+                first: (tx: DbTransaction) => Promise<T>,
+                second: (tx: DbTransaction) => Promise<U>,
+            ): Promise<[T, U]> {
+                let pending: Promise<PromiseSettledResult<U>> | undefined;
+                let settled = false;
+                try {
+                    const firstResult = await a.db.transaction(async (tx) => {
+                        await tx.execute(sql`SET LOCAL statement_timeout = '10s'`);
+                        const result = await first(tx);
+                        pending = b.db.transaction(async (other) => {
+                            await other.execute(sql`SET LOCAL statement_timeout = '10s'`);
+                            return second(other);
+                        }).then(
+                            (value): PromiseSettledResult<U> => {
+                                settled = true;
+                                return { status: "fulfilled", value };
+                            },
+                            (reason): PromiseSettledResult<U> => {
+                                settled = true;
+                                return { status: "rejected", reason };
+                            },
+                        );
+                        const deadline = Date.now() + 5_000;
+                        while (Date.now() < deadline && !settled) {
+                            const [row] = await conn.client<{ blocked: boolean }[]>`
+                                SELECT ${aPid}::int = ANY(pg_blocking_pids(${bPid}::int)) AS blocked
+                            `;
+                            if (row.blocked) {
+                                return result;
+                            }
+                        }
+                        throw new Error("Expected database transaction serialization was not observed.");
+                    });
+                    const secondResult = await pending!;
+                    if (secondResult.status === "rejected") {
+                        throw secondResult.reason;
+                    }
+                    return [firstResult, secondResult.value];
+                } finally {
+                    // The first transaction has released its locks even when the assertion fails.
+                    await pending;
+                }
+            }
+
+            const passwordHash = await hashPassword("TestPass1234!");
+            const [user, otherUser] = await a.db.insert(users).values([
+                { studentIdNumber: "OTP-01", firstName: "Otp", lastName: "One", fullName: "Otp One", passwordHash },
+                { studentIdNumber: "OTP-02", firstName: "Otp", lastName: "Two", fullName: "Otp Two", passwordHash },
+            ]).returning({ id: users.id });
+            const input = {
+                userId: user.id,
+                purpose: "EMAIL_VERIFICATION",
+                targetEmail: "first@hnu.edu.ph",
+                universityDomain: "hnu.edu.ph",
+                hmacSecret: "synthetic-test-otp-secret-at-least-32-characters",
+            } as const;
+            const replacement = { ...input, targetEmail: "second@hnu.edu.ph" };
+            const activeTokens = (userId = user.id) => a.db.select({
+                id: verificationTokens.id,
+                purpose: verificationTokens.purpose,
+            }).from(verificationTokens).where(and(
+                eq(verificationTokens.userId, userId),
+                isNull(verificationTokens.consumedAt),
+            ));
+
+            // First issuance has no pre-existing token; both calls use separate transactions.
+            const [old, latest] = await ordered(
+                (tx) => issueVerificationOtp(tx, input),
+                (tx) => issueVerificationOtp(tx, replacement),
+            );
+            expect(await activeTokens()).toEqual([{ id: latest.tokenId, purpose: input.purpose }]);
+            await expect(consumeVerificationOtp(a.db, { ...input, code: old.code }))
+                .resolves.toEqual({ ok: false, reason: "INVALID_OR_EXPIRED" });
+
+            // Same-email replacement preserves the same singleton invariant.
+            const [, sameEmail] = await ordered(
+                (tx) => issueVerificationOtp(tx, replacement),
+                (tx) => issueVerificationOtp(tx, replacement),
+            );
+            expect(await activeTokens()).toEqual([{ id: sameEmail.tokenId, purpose: input.purpose }]);
+
+            // A failed insert must roll back the invalidation, even on a root executor.
+            await expect(issueVerificationOtp(a.db, {
+                ...input,
+                targetEmail: `${"x".repeat(256)}@hnu.edu.ph`,
+            })).rejects.toThrow();
+            expect(await activeTokens()).toEqual([{ id: sameEmail.tokenId, purpose: input.purpose }]);
+
+            // Older transaction snapshots cannot establish the replacement invariant.
+            await expect(a.db.transaction((tx) => issueVerificationOtp(tx, input), {
+                isolationLevel: "repeatable read",
+            })).rejects.toThrow(/READ COMMITTED/);
+            expect(await activeTokens()).toEqual([{ id: sameEmail.tokenId, purpose: input.purpose }]);
+
+            const reset = await issueVerificationOtp(a.db, { ...input, purpose: "PASSWORD_RESET" });
+            const independent = await issueVerificationOtp(b.db, { ...input, userId: otherUser.id });
+            expect(await activeTokens()).toEqual(expect.arrayContaining([
+                { id: sameEmail.tokenId, purpose: input.purpose },
+                { id: reset.tokenId, purpose: "PASSWORD_RESET" },
+            ]));
+            expect(await activeTokens()).toHaveLength(2);
+            expect(await activeTokens(otherUser.id)).toEqual([{ id: independent.tokenId, purpose: input.purpose }]);
+
+            const [newest, stale] = await ordered(
+                (tx) => issueVerificationOtp(tx, input),
+                (tx) => consumeVerificationOtp(tx, { ...replacement, code: sameEmail.code }),
+            );
+            expect(stale).toEqual({ ok: false, reason: "INVALID_OR_EXPIRED" });
+            const [consumed, next] = await ordered(
+                (tx) => consumeVerificationOtp(tx, { ...input, code: newest.code }),
+                (tx) => issueVerificationOtp(tx, replacement),
+            );
+            expect(consumed).toMatchObject({ ok: true, tokenId: newest.tokenId });
+            expect(await activeTokens()).toEqual(expect.arrayContaining([
+                { id: next.tokenId, purpose: input.purpose },
+                { id: reset.tokenId, purpose: "PASSWORD_RESET" },
+            ]));
+            expect(await activeTokens()).toHaveLength(2);
+
+            await expect(consumeVerificationOtp(b.db, { ...replacement, code: next.code }))
+                .resolves.toMatchObject({ ok: true, tokenId: next.tokenId });
+            await expect(consumeVerificationOtp(a.db, { ...replacement, code: next.code }))
+                .resolves.toEqual({ ok: false, reason: "INVALID_OR_EXPIRED" });
+            expect(await activeTokens()).toEqual([{ id: reset.tokenId, purpose: "PASSWORD_RESET" }]);
+            expect(await activeTokens(otherUser.id)).toEqual([{ id: independent.tokenId, purpose: input.purpose }]);
+        } catch (error) {
+            errors.push(error);
+        } finally {
+            const closed = await Promise.allSettled(connections.map(({ client }) => client.end({ timeout: 5 })));
+            for (const result of closed) {
+                if (result.status === "rejected") {
+                    errors.push(result.reason);
+                }
+            }
+            if (created) {
+                try {
+                    await conn.client.unsafe(`DROP DATABASE "${databaseName}" WITH (FORCE)`);
+                } catch (error) {
+                    errors.push(error);
+                }
+            }
+        }
+        if (errors.length === 1) {
+            throw errors[0];
+        }
+        if (errors.length > 1) {
+            throw new AggregateError(errors, "Verification-token integration or cleanup failed.");
+        }
+    }, 60_000);
 });

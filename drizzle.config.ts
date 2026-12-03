@@ -1,10 +1,8 @@
 import { defineConfig } from "drizzle-kit";
 
-try {
-    process.loadEnvFile?.();
-} catch {
-    // Allow drizzle-kit generate without a local .env
-}
+import { loadEnvFiles } from "./src/config/load-env";
+
+loadEnvFiles("development");
 
 export default defineConfig({
     schema: "./src/db/schema/index.ts",
