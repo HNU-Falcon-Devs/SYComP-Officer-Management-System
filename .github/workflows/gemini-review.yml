@@ -1,4 +1,4 @@
-name: '🔎 Gemini Review'
+name: 'Gemini Review'
 
 on:
   workflow_call:
@@ -13,17 +13,17 @@ on:
         required: true
       run_id:
         type: 'string'
-        description: 'Triggering CI workflow run ID'
+        description: 'Triggering Validation workflow run ID'
         required: false
         default: ''
       run_url:
         type: 'string'
-        description: 'URL of the triggering CI workflow run'
+        description: 'URL of the triggering Validation workflow run'
         required: false
         default: ''
       ci_conclusion:
         type: 'string'
-        description: 'Conclusion of the triggering CI run (success, failure, timed_out, or manual)'
+        description: 'Conclusion of the triggering Validation run (success, failure, timed_out, or manual)'
         required: false
         default: ''
       trigger_source:
@@ -36,6 +36,10 @@ on:
         description: 'Optional extra focus instructions for manual reviews'
         required: false
         default: ''
+    secrets:
+      GEMINI_API_KEY:
+        description: 'Google AI Studio API key for advisory PR review'
+        required: true
 
 concurrency:
   group: '${{ github.workflow }}-review-pr-${{ inputs.pr_number }}'
@@ -44,34 +48,23 @@ concurrency:
 jobs:
   review:
     name: 'AI Code Review'
+    if: ${{ vars.GEMINI_REVIEW_ENABLED == 'true' }}
     runs-on: 'ubuntu-latest'
     timeout-minutes: 10
     permissions:
       contents: 'read'
-      issues: 'write'
       pull-requests: 'write'
     steps:
       - name: 'Checkout trusted workflow scripts and GEMINI.md'
         uses: 'actions/checkout@v4'
         with:
+          ref: '${{ github.event.repository.default_branch }}'
           persist-credentials: false
           sparse-checkout: |
             .github/scripts
             .github/GEMINI.md
-            GEMINI.md
 
-      - name: 'Mint identity token'
-        id: 'mint_identity_token'
-        if: ${{ vars.APP_ID }}
-        uses: 'actions/create-github-app-token@v2'
-        with:
-          app-id: '${{ vars.APP_ID }}'
-          private-key: '${{ secrets.APP_PRIVATE_KEY }}'
-          permission-contents: 'read'
-          permission-issues: 'write'
-          permission-pull-requests: 'write'
-
-      - name: 'Run Gemini AI code review and publish results'
+      - name: 'Run Gemini AI code review and publish advisory comment'
         uses: 'actions/github-script@v7'
         env:
           PR_NUMBER: '${{ inputs.pr_number }}'
@@ -84,7 +77,6 @@ jobs:
           GEMINI_MODEL: '${{ vars.GEMINI_MODEL }}'
           REVIEW_RUN_URL: '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'
         with:
-          github-token: '${{ steps.mint_identity_token.outputs.token || github.token }}'
           script: |
             const path = require('path');
             const { pathToFileURL } = require('url');
