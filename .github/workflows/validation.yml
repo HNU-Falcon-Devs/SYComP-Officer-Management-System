@@ -1,0 +1,107 @@
+name: Validation
+
+on:
+  pull_request:
+    branches: [main, "chore/core-*", "chore/release-*", "feat/*", "fix/*"]
+  push:
+    branches: [main, "chore/core-*", "chore/release-*", "feat/*", "fix/*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  validation:
+    name: Validation
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sycomp_ci
+          POSTGRES_PASSWORD: sycomp_ci_password
+          POSTGRES_DB: sycomp_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U sycomp_ci -d sycomp_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      CI: "true"
+      SKIP_DOTENV: "1"
+      REQUIRE_DB_TESTS: "1"
+      DATABASE_URL: "postgresql://sycomp_ci:sycomp_ci_password@127.0.0.1:5432/sycomp_ci"
+      DIRECT_DATABASE_URL: "postgresql://sycomp_ci:sycomp_ci_password@127.0.0.1:5432/sycomp_ci"
+      APP_URL: "http://127.0.0.1:3000"
+      UNIVERSITY_EMAIL_DOMAIN: "hnu.edu.ph"
+      OTP_HMAC_SECRET: "ci-synthetic-otp-hmac-secret-at-least-32-chars"
+      UPLOAD_INTENT_SECRET: "ci-synthetic-upload-intent-secret-at-least-32-chars"
+      DRIVE_PROVIDER: "mock"
+      GOOGLE_DRIVE_CLIENT_ID: "mock-ci-client-id.apps.googleusercontent.com"
+      GOOGLE_DRIVE_CLIENT_SECRET: "mock-ci-client-secret"
+      GOOGLE_DRIVE_REFRESH_TOKEN: "mock-ci-refresh-token"
+      GOOGLE_DRIVE_ROOT_FOLDER_ID: "mock-ci-root-folder-id"
+      DRIVE_SHARE_MODE: "domain"
+      MAX_UPLOAD_SIZE_BYTES: "15728640"
+      EMAIL_PROVIDER: "console"
+      EMAIL_FROM: "SYComP OMS CI <no-reply@hnu.edu.ph>"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install pnpm
+        run: npm install --global pnpm@12.18.0
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: ESLint
+        run: pnpm lint
+      - name: TypeScript
+        run: pnpm typecheck
+      - name: Apply Drizzle migrations
+        run: pnpm db:migrate
+      - name: Bootstrap Supabase-compatible RLS roles
+        run: |
+          node --input-type=module <<'EOF'
+          import postgres from "postgres";
+          const sql = postgres(process.env.DIRECT_DATABASE_URL, { max: 1 });
+          try {
+            await sql.unsafe(`
+              DO $$
+              BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+                  CREATE ROLE anon NOLOGIN NOINHERIT;
+                END IF;
+                IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+                  CREATE ROLE authenticated NOLOGIN NOINHERIT;
+                END IF;
+              END
+              $$;
+              GRANT USAGE ON SCHEMA public TO anon, authenticated;
+              GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO anon, authenticated;
+              ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO anon, authenticated;
+            `);
+          } finally {
+            await sql.end();
+          }
+          EOF
+      - name: Test
+        run: |
+          pnpm test --reporter=verbose --reporter=json --outputFile=/tmp/vitest-report.json
+          node --input-type=module <<'EOF'
+          import fs from "node:fs";
+          const report = JSON.parse(fs.readFileSync("/tmp/vitest-report.json", "utf8"));
+          console.log(
+            `Vitest summary: success=${report.success}, passed=${report.numPassedTests}, failed=${report.numFailedTests}, pending=${report.numPendingTests}, todo=${report.numTodoTests}`
+          );
+          if (!report.success || report.numPassedTests === 0 || report.numFailedTests > 0 || report.numPendingTests > 0 || report.numTodoTests > 0) {
+            process.exit(1);
+          }
+          EOF
+      - name: Production build
+        run: pnpm build
