@@ -1,0 +1,152 @@
+name: '🔀 Gemini Dispatch'
+
+on:
+  workflow_run:
+    workflows:
+      - 'CI'
+    types:
+      - 'completed'
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Pull Request number to review manually'
+        type: 'number'
+        required: true
+      additional_context:
+        description: 'Optional extra focus instructions for the review'
+        type: 'string'
+        required: false
+        default: ''
+  issue_comment:
+    types:
+      - 'created'
+
+jobs:
+  dispatch:
+    name: 'Route Post-CI or Manual Review'
+    if: |-
+      github.event_name == 'workflow_run' ||
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request != null &&
+        github.event.sender.type == 'User' &&
+        (
+          github.event.comment.body == '@gemini-cli /review' ||
+          startsWith(github.event.comment.body, '@gemini-cli /review ')
+        ) &&
+        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+      )
+    runs-on: 'ubuntu-latest'
+    permissions:
+      actions: 'read'
+      contents: 'read'
+      issues: 'write'
+      pull-requests: 'write'
+    outputs:
+      run_review: '${{ steps.route.outputs.run_review }}'
+      run_ci_failure: '${{ steps.route.outputs.run_ci_failure }}'
+      run_push_failure: '${{ steps.route.outputs.run_push_failure }}'
+      pr_number: '${{ steps.route.outputs.pr_number }}'
+      head_sha: '${{ steps.route.outputs.head_sha }}'
+      head_branch: '${{ steps.route.outputs.head_branch }}'
+      run_id: '${{ steps.route.outputs.run_id }}'
+      run_url: '${{ steps.route.outputs.run_url }}'
+      ci_conclusion: '${{ steps.route.outputs.ci_conclusion }}'
+      is_same_repo: '${{ steps.route.outputs.is_same_repo }}'
+      trigger_source: '${{ steps.route.outputs.trigger_source }}'
+      additional_context: '${{ steps.route.outputs.additional_context }}'
+    steps:
+      - name: 'Checkout workflow scripts from default branch'
+        uses: 'actions/checkout@v4'
+        with:
+          persist-credentials: false
+          sparse-checkout: '.github/scripts'
+
+      - name: 'Resolve CI result or manual trigger and route'
+        id: 'route'
+        uses: 'actions/github-script@v7'
+        with:
+          script: |
+            const path = require('path');
+            const { pathToFileURL } = require('url');
+            const { routeEvent } = await import(pathToFileURL(path.resolve('.github/scripts/gemini-workflow.mjs')).href);
+            await routeEvent({ github, context, core });
+
+  review:
+    needs: 'dispatch'
+    if: ${{ needs.dispatch.outputs.run_review == 'true' }}
+    uses: './.github/workflows/gemini-review.yml'
+    permissions:
+      contents: 'read'
+      issues: 'write'
+      pull-requests: 'write'
+    with:
+      pr_number: '${{ needs.dispatch.outputs.pr_number }}'
+      head_sha: '${{ needs.dispatch.outputs.head_sha }}'
+      run_id: '${{ needs.dispatch.outputs.run_id }}'
+      run_url: '${{ needs.dispatch.outputs.run_url }}'
+      ci_conclusion: '${{ needs.dispatch.outputs.ci_conclusion }}'
+      trigger_source: '${{ needs.dispatch.outputs.trigger_source }}'
+      additional_context: '${{ needs.dispatch.outputs.additional_context }}'
+    secrets: 'inherit'
+
+  pr_ci_failure:
+    needs: 'dispatch'
+    if: ${{ needs.dispatch.outputs.run_ci_failure == 'true' }}
+    uses: './.github/workflows/gemini-ci-failure.yml'
+    permissions:
+      actions: 'read'
+      contents: 'read'
+      issues: 'write'
+      pull-requests: 'read'
+    with:
+      pr_number: '${{ needs.dispatch.outputs.pr_number }}'
+      head_sha: '${{ needs.dispatch.outputs.head_sha }}'
+      head_branch: '${{ needs.dispatch.outputs.head_branch }}'
+      run_id: '${{ needs.dispatch.outputs.run_id }}'
+      run_url: '${{ needs.dispatch.outputs.run_url }}'
+      is_same_repo: '${{ needs.dispatch.outputs.is_same_repo }}'
+    secrets: 'inherit'
+
+  push_ci_failure:
+    name: 'Open Issue for Push CI Failure'
+    needs: 'dispatch'
+    if: ${{ needs.dispatch.outputs.run_push_failure == 'true' }}
+    runs-on: 'ubuntu-latest'
+    permissions:
+      actions: 'read'
+      contents: 'read'
+      issues: 'write'
+    steps:
+      - name: 'Checkout workflow scripts from default branch'
+        uses: 'actions/checkout@v4'
+        with:
+          persist-credentials: false
+          sparse-checkout: '.github/scripts'
+
+      - name: 'Mint identity token'
+        id: 'mint_identity_token'
+        if: ${{ vars.APP_ID }}
+        uses: 'actions/create-github-app-token@v2'
+        with:
+          app-id: '${{ vars.APP_ID }}'
+          private-key: '${{ secrets.APP_PRIVATE_KEY }}'
+          permission-actions: 'read'
+          permission-contents: 'read'
+          permission-issues: 'write'
+
+      - name: 'Create issue for push CI failure'
+        uses: 'actions/github-script@v7'
+        env:
+          HEAD_SHA: '${{ needs.dispatch.outputs.head_sha }}'
+          HEAD_BRANCH: '${{ needs.dispatch.outputs.head_branch }}'
+          RUN_ID: '${{ needs.dispatch.outputs.run_id }}'
+          RUN_URL: '${{ needs.dispatch.outputs.run_url }}'
+        with:
+          github-token: '${{ steps.mint_identity_token.outputs.token || github.token }}'
+          script: |
+            const path = require('path');
+            const { pathToFileURL } = require('url');
+            const { runPushFailure } = await import(pathToFileURL(path.resolve('.github/scripts/gemini-workflow.mjs')).href);
+            await runPushFailure({ github, context, core });
