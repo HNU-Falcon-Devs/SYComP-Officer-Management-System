@@ -33,15 +33,30 @@ const DEFAULT_DOCUMENT_TYPES = [
     },
 ] as const;
 
+export function resolveSeedAdminPassword(
+    env: Record<string, string | undefined> = process.env,
+): string {
+    if (env.NODE_ENV === "production") {
+        const password = env.SEED_ADMIN_PASSWORD?.trim();
+        if (!password || password.length < 10) {
+            throw new Error(
+                "SEED_ADMIN_PASSWORD (at least 10 characters) is required when running seedDatabase in production.",
+            );
+        }
+        return password;
+    }
+
+    return normalizeDefaultPassword("Adviser", "ADMIN-0001");
+}
+
 export async function seedDatabase(connectionUrl: string): Promise<void> {
+    const adminPassword = resolveSeedAdminPassword();
     const { db, client } = createDb(connectionUrl, { max: 1 });
     const now = new Date();
 
     try {
         await db.transaction(async (tx) => {
-            const adminPasswordHash = await hashPassword(
-                normalizeDefaultPassword("Adviser", "ADMIN-0001"),
-            );
+            const adminPasswordHash = await hashPassword(adminPassword);
 
             await tx
                 .insert(users)

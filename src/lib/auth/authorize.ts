@@ -8,6 +8,7 @@ import {
 import type { DbExecutor } from "@/db";
 import {
     eventCommittees,
+    events,
     officerAppointments,
     taskAssignees,
     users,
@@ -58,7 +59,12 @@ export interface AuthorizeResourceContext {
 export interface AuthorizeDeps {
     revokeAllUserSessions?: (userId: string) => Promise<void>;
     hasActiveAppointment?: (userId: string, academicTermId: string) => Promise<boolean>;
-    isCommitteeHead?: (userId: string, committeeId: string, academicTermId: string) => Promise<boolean>;
+    isCommitteeHead?: (
+        userId: string,
+        committeeId: string,
+        academicTermId: string,
+        eventId?: string,
+    ) => Promise<boolean>;
     isTaskAssignee?: (userId: string, taskId: string) => Promise<boolean>;
     isTargetActiveOfficer?: (targetUserId: string, academicTermId?: string) => Promise<boolean>;
 }
@@ -88,13 +94,22 @@ export function createDrizzleAuthorizeDeps(executor: DbExecutor): AuthorizeDeps 
             return Boolean(row);
         },
 
-        isCommitteeHead: async (userId, committeeId, academicTermId) => {
+        isCommitteeHead: async (userId, committeeId, academicTermId, eventId) => {
+            const conditions = [
+                eq(eventCommittees.id, committeeId),
+                eq(eventCommittees.headUserId, userId),
+                eq(events.academicTermId, academicTermId),
+            ];
+            if (eventId) {
+                conditions.push(eq(eventCommittees.eventId, eventId));
+            }
             const [committee] = await executor
-                .select({ headUserId: eventCommittees.headUserId })
+                .select({ id: eventCommittees.id })
                 .from(eventCommittees)
-                .where(eq(eventCommittees.id, committeeId))
+                .innerJoin(events, eq(eventCommittees.eventId, events.id))
+                .where(and(...conditions))
                 .limit(1);
-            if (!committee || committee.headUserId !== userId) {
+            if (!committee) {
                 return false;
             }
             const [appointment] = await executor
@@ -262,12 +277,23 @@ export async function authorize(
             resource.meetingStatus === "COMPLETED" || resource.meetingStatus === "CANCELLED";
 
         if (isTermLocked || isEventLocked || isMeetingLocked) {
+            if (!isBreakGlass && actor.systemRole === "SUPER_ADMIN" && ctx.breakGlass === true) {
+                if (!reason || reason.length < 10) {
+                    throw new AuthorizationError(
+                        400,
+                        "BREAK_GLASS_REASON_REQUIRED",
+                        "SUPER_ADMIN break-glass override requires break_glass: true and a reason of at least 10 characters.",
+                    );
+                }
+                isBreakGlass = true;
+            }
+
             const allowHistoricalExecOverride =
                 Boolean(rule.allowExecutiveHistoricalOverride) &&
                 actor.systemRole === "EXECUTIVE" &&
                 Boolean(reason && reason.length >= 10) &&
-                !isEventLocked &&
-                !isMeetingLocked;
+                resource.eventStatus !== "REJECTED" &&
+                resource.meetingStatus !== "CANCELLED";
 
             if (!isBreakGlass && !allowHistoricalExecOverride) {
                 throw new AuthorizationError(
@@ -330,6 +356,7 @@ export async function authorize(
                 actor.id,
                 resource.committeeId,
                 resource.academicTermId,
+                resource.eventId,
             );
             if (!isHead) {
                 throw new AuthorizationError(

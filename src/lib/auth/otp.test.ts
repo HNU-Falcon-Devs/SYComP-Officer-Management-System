@@ -27,4 +27,21 @@ describe("OTP and institutional domain primitives", () => {
         expect(normalizeUniversityEmail("student@sub.hnu.edu.ph", "hnu.edu.ph")).toBeNull();
         expect(normalizeUniversityEmail("student@hnu.edu.ph.evil.com", "hnu.edu.ph")).toBeNull();
     });
+
+    it("rejects malformed local-parts, CRLF injection, and oversized addresses", () => {
+        expect(normalizeUniversityEmail("first last@hnu.edu.ph", "hnu.edu.ph")).toBeNull();
+        expect(normalizeUniversityEmail("user\r\nBcc:evil@hnu.edu.ph", "hnu.edu.ph")).toBeNull();
+        expect(normalizeUniversityEmail("user@hnu.edu.ph\n", "hnu.edu.ph")).toBeNull();
+        expect(normalizeUniversityEmail(".student@hnu.edu.ph", "hnu.edu.ph")).toBeNull();
+        expect(normalizeUniversityEmail("student.@hnu.edu.ph", "hnu.edu.ph")).toBeNull();
+        expect(normalizeUniversityEmail("first..last@hnu.edu.ph", "hnu.edu.ph")).toBeNull();
+        expect(normalizeUniversityEmail("bad<char@hnu.edu.ph", "hnu.edu.ph")).toBeNull();
+        expect(normalizeUniversityEmail(`${"a".repeat(64)}@hnu.edu.ph`, "hnu.edu.ph")).toBe(
+            `${"a".repeat(64)}@hnu.edu.ph`,
+        );
+        expect(normalizeUniversityEmail(`${"a".repeat(65)}@hnu.edu.ph`, "hnu.edu.ph")).toBeNull();
+
+        const longDomain = `${"sub.".repeat(50)}hnu.edu.ph`;
+        expect(normalizeUniversityEmail(`${"a".repeat(60)}@${longDomain}`, longDomain)).toBeNull();
+    });
 });

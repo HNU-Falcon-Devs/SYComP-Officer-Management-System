@@ -20,6 +20,7 @@ export class ResendEmailProvider implements EmailProvider {
                 html: input.html,
                 text: input.text,
             }),
+            signal: AbortSignal.timeout(8_000),
         });
 
         if (!response.ok) {

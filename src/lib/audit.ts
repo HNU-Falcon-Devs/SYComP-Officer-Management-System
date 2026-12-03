@@ -74,7 +74,7 @@ export async function writeAuditLog(executor: DbExecutor, entry: WriteAuditLogIn
             beforeState,
             afterState,
             reason: trimmedReason,
-            ipAddress: entry.ipAddress ?? null,
+            ipAddress: entry.ipAddress?.slice(0, 45) ?? null,
         })
         .returning();
 

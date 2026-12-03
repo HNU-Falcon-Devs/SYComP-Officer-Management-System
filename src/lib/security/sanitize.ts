@@ -35,7 +35,7 @@ export function sanitizeRichText(html: string): string {
             a: (_tagName, attribs) => ({
                 tagName: "a",
                 attribs: {
-                    ...attribs,
+                    ...(attribs.href ? { href: attribs.href } : {}),
                     rel: "noopener noreferrer",
                     ...(attribs.target === "_blank" ? { target: "_blank" } : {}),
                 },

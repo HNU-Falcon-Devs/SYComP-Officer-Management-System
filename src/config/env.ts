@@ -49,6 +49,10 @@ export const envSchema = z
         DRIVE_SHARE_MODE: z.enum(["domain", "unlisted"]).default("domain"),
         MAX_UPLOAD_SIZE_BYTES: z.coerce.number().int().positive().default(15_728_640),
 
+        // Runtime flags
+        NODE_ENV: optionalNonEmptyString,
+        CI: optionalNonEmptyString,
+
         // Transactional Email Adapter
         EMAIL_PROVIDER: z.enum(["console", "resend", "smtp"]).default("console"),
         EMAIL_FROM: z.string().trim().min(1).default("SYComP OMS <no-reply@sycomp.local>"),
@@ -62,6 +66,13 @@ export const envSchema = z
         SMTP_PASS: optionalNonEmptyString,
     })
     .superRefine((data, ctx) => {
+        if (data.EMAIL_PROVIDER === "console" && data.NODE_ENV === "production" && data.CI !== "true") {
+            ctx.addIssue({
+                code: "custom",
+                path: ["EMAIL_PROVIDER"],
+                message: "Cannot use 'console' email provider in production",
+            });
+        }
         if (data.EMAIL_PROVIDER === "resend" && !data.RESEND_API_KEY) {
             ctx.addIssue({
                 code: "custom",

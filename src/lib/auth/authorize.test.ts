@@ -97,25 +97,37 @@ describe("authorize() 6-stage RBAC pipeline", () => {
             });
         }
 
-        // Committee Head boundary
+        // Committee Head boundary (verifies eventId is forwarded too)
         const isCommitteeHead = vi.fn(async (_uid: string, cid: string) => cid === "committee-a");
 
         await expect(
             authorize(
                 { actor: officer },
                 "task:committee:manage",
-                { ...eventContext, committeeId: "committee-b" },
+                { ...eventContext, eventId: "event-1", committeeId: "committee-b" },
                 { isCommitteeHead },
             ),
         ).rejects.toMatchObject({ status: 403, code: "COMMITTEE_HEAD_REQUIRED" });
+        expect(isCommitteeHead).toHaveBeenCalledWith(
+            officer.id,
+            "committee-b",
+            termContext.academicTermId,
+            "event-1",
+        );
 
         const allowed = await authorize(
             { actor: officer },
             "task:committee:manage",
-            { ...eventContext, committeeId: "committee-a" },
+            { ...eventContext, eventId: "event-1", committeeId: "committee-a" },
             { isCommitteeHead },
         );
         expect(allowed.actor.systemRole).toBe("OFFICER");
+        expect(isCommitteeHead).toHaveBeenLastCalledWith(
+            officer.id,
+            "committee-a",
+            termContext.academicTermId,
+            "event-1",
+        );
     });
 
     it("blocks OFFICER from scanning active Officer/Executive or non-ACTIVE targets (SEC-TEST-04 / BR-ATT-05)", async () => {
@@ -175,6 +187,93 @@ describe("authorize() 6-stage RBAC pipeline", () => {
 
         await expect(
             authorize({ actor: exec }, "checkpoint:manage", { ...eventContext, eventStatus: "COMPLETED" }),
+        ).rejects.toMatchObject({ status: 409, code: "RESOURCE_LOCKED" });
+
+        // SUPER_ADMIN break-glass on locked records for native permissions and standing-officer bypasses
+        for (const [permission, resource, deps] of [
+            ["document:upload", { ...eventContext, eventStatus: "COMPLETED", meetingStatus: null }, undefined],
+            ["term:manage", { academicTermId: "term-1", termStatus: "CLOSED" }, undefined],
+            ["appointment:manage", { academicTermId: "term-1", termStatus: "CLOSED" }, undefined],
+            [
+                "event:proposal:create",
+                { academicTermId: "term-1", termStatus: "CLOSED" },
+                { hasActiveAppointment: async () => true },
+            ],
+        ] as const) {
+            await expect(authorize({ actor: superAdmin }, permission, resource, deps)).rejects.toMatchObject({
+                status: 409,
+                code: "RESOURCE_LOCKED",
+            });
+            await expect(
+                authorize({ actor: superAdmin, breakGlass: true, reason: "short" }, permission, resource, deps),
+            ).rejects.toMatchObject({ status: 400, code: "BREAK_GLASS_REASON_REQUIRED" });
+            await expect(
+                authorize(
+                    {
+                        actor: superAdmin,
+                        breakGlass: true,
+                        reason: "Authorized emergency archival correction.",
+                    },
+                    permission,
+                    resource,
+                    deps,
+                ),
+            ).resolves.toMatchObject({ isBreakGlass: true });
+        }
+    });
+
+    it("allows EXECUTIVE historical attendance:override on COMPLETED events/meetings with reason, but blocks REJECTED/CANCELLED", async () => {
+        const exec = makeActor({ id: "exec-1", systemRole: "EXECUTIVE" });
+        const validReason = "Late attendance sheet verified by committee head.";
+
+        await expect(
+            authorize({ actor: exec }, "attendance:override", {
+                ...eventContext,
+                eventStatus: "COMPLETED",
+            }),
+        ).rejects.toMatchObject({ status: 409, code: "RESOURCE_LOCKED" });
+
+        await expect(
+            authorize({ actor: exec, reason: "short" }, "attendance:override", {
+                ...meetingContext,
+                meetingStatus: "COMPLETED",
+            }),
+        ).rejects.toMatchObject({ status: 409, code: "RESOURCE_LOCKED" });
+
+        await expect(
+            authorize({ actor: exec, reason: validReason }, "attendance:override", {
+                ...eventContext,
+                eventStatus: "COMPLETED",
+            }),
+        ).resolves.toMatchObject({ isBreakGlass: false, reason: validReason });
+
+        await expect(
+            authorize({ actor: exec, reason: validReason }, "attendance:override", {
+                ...eventContext,
+                termStatus: "CLOSED",
+                eventStatus: "COMPLETED",
+            }),
+        ).resolves.toMatchObject({ isBreakGlass: false, reason: validReason });
+
+        await expect(
+            authorize({ actor: exec, reason: validReason }, "attendance:override", {
+                ...meetingContext,
+                meetingStatus: "COMPLETED",
+            }),
+        ).resolves.toMatchObject({ isBreakGlass: false, reason: validReason });
+
+        await expect(
+            authorize({ actor: exec, reason: validReason }, "attendance:override", {
+                ...eventContext,
+                eventStatus: "REJECTED",
+            }),
+        ).rejects.toMatchObject({ status: 409, code: "RESOURCE_LOCKED" });
+
+        await expect(
+            authorize({ actor: exec, reason: validReason }, "attendance:override", {
+                ...meetingContext,
+                meetingStatus: "CANCELLED",
+            }),
         ).rejects.toMatchObject({ status: 409, code: "RESOURCE_LOCKED" });
     });
 

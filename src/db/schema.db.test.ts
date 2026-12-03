@@ -8,17 +8,29 @@ import {
     attendanceCheckpoints,
     attendanceRecords,
     auditLogs,
+    documentTypes,
     eventCommittees,
     events,
     meetings,
     officerAppointments,
+    taskAssignees,
     tasks,
+    userSessions,
     users,
     verificationTokens,
 } from "./schema";
+import { seedDatabase } from "./seed";
+import { authorize, createDrizzleAuthorizeDeps } from "@/lib/auth/authorize";
 import { consumeVerificationOtp, issueVerificationOtp } from "@/lib/auth/otp";
-import { hashPassword } from "@/lib/auth/password";
-import { createSession, getSessionFromToken, revokeAllUserSessions } from "@/lib/auth/session";
+import { hashPassword, normalizeDefaultPassword, verifyPassword } from "@/lib/auth/password";
+import {
+    createSession,
+    getSessionFromToken,
+    revokeAllUserSessions,
+    revokeSessionByToken,
+    SESSION_IDLE_TIMEOUT_PRIVILEGED_MS,
+    SESSION_IDLE_TIMEOUT_STANDARD_MS,
+} from "@/lib/auth/session";
 import { consumeRateLimit } from "@/lib/security/rate-limit";
 
 const ALL_21_TABLES = [
@@ -528,10 +540,31 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
             expect(await activeTokens()).toEqual([{ id: sameEmail.tokenId, purpose: input.purpose }]);
 
             // A failed insert must roll back the invalidation, even on a root executor.
-            await expect(issueVerificationOtp(a.db, {
-                ...input,
-                targetEmail: `${"x".repeat(256)}@hnu.edu.ph`,
-            })).rejects.toThrow();
+            await a.db.execute(
+                sql.raw(
+                    "ALTER TABLE verification_tokens ADD CONSTRAINT test_fail_insert_chk CHECK (target_email <> 'rollback-trigger@hnu.edu.ph')",
+                ),
+            );
+            try {
+                let caught: unknown;
+                try {
+                    await issueVerificationOtp(a.db, {
+                        ...input,
+                        targetEmail: "rollback-trigger@hnu.edu.ph",
+                    });
+                } catch (err) {
+                    caught = err;
+                }
+                expect(caught).toBeInstanceOf(Error);
+                const errText = `${caught instanceof Error ? caught.message : String(caught)} ${
+                    caught instanceof Error && caught.cause instanceof Error ? caught.cause.message : ""
+                }`;
+                expect(errText).toContain("test_fail_insert_chk");
+            } finally {
+                await a.db.execute(
+                    sql.raw("ALTER TABLE verification_tokens DROP CONSTRAINT IF EXISTS test_fail_insert_chk"),
+                );
+            }
             expect(await activeTokens()).toEqual([{ id: sameEmail.tokenId, purpose: input.purpose }]);
 
             // Older transaction snapshots cannot establish the replacement invariant.
@@ -593,6 +626,367 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
         }
         if (errors.length > 1) {
             throw new AggregateError(errors, "Verification-token integration or cleanup failed.");
+        }
+    }, 60_000);
+
+    it("enforces createDrizzleAuthorizeDeps queries including cross-event and cross-term isCommitteeHead isolation", async () => {
+        await conn.db
+            .transaction(async (tx) => {
+                const pwHash = await hashPassword("TestPass1234!");
+                const [exec, headOfficer, plainMember, termMember] = await tx
+                    .insert(users)
+                    .values([
+                        {
+                            studentIdNumber: `DEP-E-${randomUUID().slice(0, 6)}`,
+                            firstName: "Exec",
+                            lastName: "One",
+                            fullName: "Exec One",
+                            passwordHash: pwHash,
+                            systemRole: "EXECUTIVE",
+                        },
+                        {
+                            studentIdNumber: `DEP-O-${randomUUID().slice(0, 6)}`,
+                            firstName: "Head",
+                            lastName: "Officer",
+                            fullName: "Head Officer",
+                            passwordHash: pwHash,
+                            systemRole: "OFFICER",
+                        },
+                        {
+                            studentIdNumber: `DEP-M-${randomUUID().slice(0, 6)}`,
+                            firstName: "Plain",
+                            lastName: "Member",
+                            fullName: "Plain Member",
+                            passwordHash: pwHash,
+                            systemRole: "MEMBER",
+                        },
+                        {
+                            studentIdNumber: `DEP-T-${randomUUID().slice(0, 6)}`,
+                            firstName: "Term",
+                            lastName: "Officer",
+                            fullName: "Term Officer",
+                            passwordHash: pwHash,
+                            systemRole: "MEMBER",
+                        },
+                    ])
+                    .returning();
+
+                const [term1, term2] = await tx
+                    .insert(academicTerms)
+                    .values([
+                        {
+                            code: `D1-${randomUUID().slice(0, 8)}`,
+                            name: `Deps Term 1 ${randomUUID().slice(0, 6)}`,
+                            startDate: "2027-01-01",
+                            endDate: "2027-05-01",
+                            status: "DRAFT",
+                            createdBy: exec.id,
+                        },
+                        {
+                            code: `D2-${randomUUID().slice(0, 8)}`,
+                            name: `Deps Term 2 ${randomUUID().slice(0, 6)}`,
+                            startDate: "2027-06-01",
+                            endDate: "2027-10-01",
+                            status: "DRAFT",
+                            createdBy: exec.id,
+                        },
+                    ])
+                    .returning();
+
+                await tx.insert(officerAppointments).values([
+                    {
+                        userId: headOfficer.id,
+                        academicTermId: term1.id,
+                        positionTitle: "Committee Lead",
+                        grantedSystemRole: "OFFICER",
+                        isCurrent: true,
+                        appointedBy: exec.id,
+                    },
+                    {
+                        userId: headOfficer.id,
+                        academicTermId: term2.id,
+                        positionTitle: "Former Lead",
+                        grantedSystemRole: "OFFICER",
+                        isCurrent: false,
+                        endedAt: new Date("2027-05-02T00:00:00Z"),
+                        appointedBy: exec.id,
+                    },
+                    {
+                        userId: termMember.id,
+                        academicTermId: term1.id,
+                        positionTitle: "Assistant",
+                        grantedSystemRole: "OFFICER",
+                        isCurrent: true,
+                        appointedBy: exec.id,
+                    },
+                ]);
+
+                const [ev1, ev2, evTerm2] = await tx
+                    .insert(events)
+                    .values([
+                        {
+                            academicTermId: term1.id,
+                            title: "Term 1 Event 1",
+                            slug: `t1e1-${randomUUID().slice(0, 6)}`,
+                            descriptionHtml: "<p>1</p>",
+                            startAt: new Date("2027-02-01T08:00:00Z"),
+                            endAt: new Date("2027-02-01T12:00:00Z"),
+                            status: "PUBLISHED",
+                            publishedBy: exec.id,
+                            publishedAt: new Date("2027-01-20T08:00:00Z"),
+                            createdBy: exec.id,
+                        },
+                        {
+                            academicTermId: term1.id,
+                            title: "Term 1 Event 2",
+                            slug: `t1e2-${randomUUID().slice(0, 6)}`,
+                            descriptionHtml: "<p>2</p>",
+                            startAt: new Date("2027-02-02T08:00:00Z"),
+                            endAt: new Date("2027-02-02T12:00:00Z"),
+                            status: "PUBLISHED",
+                            publishedBy: exec.id,
+                            publishedAt: new Date("2027-01-20T08:00:00Z"),
+                            createdBy: exec.id,
+                        },
+                        {
+                            academicTermId: term2.id,
+                            title: "Term 2 Event",
+                            slug: `t2e1-${randomUUID().slice(0, 6)}`,
+                            descriptionHtml: "<p>3</p>",
+                            startAt: new Date("2027-07-01T08:00:00Z"),
+                            endAt: new Date("2027-07-01T12:00:00Z"),
+                            status: "PUBLISHED",
+                            publishedBy: exec.id,
+                            publishedAt: new Date("2027-06-20T08:00:00Z"),
+                            createdBy: exec.id,
+                        },
+                    ])
+                    .returning();
+
+                const [commEv1, commTerm2] = await tx
+                    .insert(eventCommittees)
+                    .values([
+                        {
+                            eventId: ev1.id,
+                            name: "Program",
+                            headUserId: headOfficer.id,
+                            createdBy: exec.id,
+                        },
+                        {
+                            eventId: evTerm2.id,
+                            name: "Tech",
+                            headUserId: headOfficer.id,
+                            createdBy: exec.id,
+                        },
+                    ])
+                    .returning();
+
+                const [task] = await tx
+                    .insert(tasks)
+                    .values({
+                        academicTermId: term1.id,
+                        eventId: ev1.id,
+                        committeeId: commEv1.id,
+                        title: "Verify sound check",
+                        createdBy: exec.id,
+                    })
+                    .returning();
+
+                await tx.insert(taskAssignees).values({
+                    taskId: task.id,
+                    userId: headOfficer.id,
+                    assignedBy: exec.id,
+                });
+
+                const deps = createDrizzleAuthorizeDeps(tx);
+
+                expect(await deps.hasActiveAppointment!(headOfficer.id, term1.id)).toBe(true);
+                expect(await deps.hasActiveAppointment!(headOfficer.id, term2.id)).toBe(false);
+                expect(await deps.hasActiveAppointment!(plainMember.id, term1.id)).toBe(false);
+
+                expect(await deps.isCommitteeHead!(headOfficer.id, commEv1.id, term1.id, ev1.id)).toBe(true);
+                expect(await deps.isCommitteeHead!(headOfficer.id, commEv1.id, term1.id)).toBe(true);
+                expect(await deps.isCommitteeHead!(headOfficer.id, commEv1.id, term1.id, ev2.id)).toBe(false);
+                expect(await deps.isCommitteeHead!(headOfficer.id, commEv1.id, term2.id, ev1.id)).toBe(false);
+                expect(await deps.isCommitteeHead!(headOfficer.id, commTerm2.id, term1.id)).toBe(false);
+                expect(await deps.isCommitteeHead!(headOfficer.id, commTerm2.id, term2.id, evTerm2.id)).toBe(false);
+                expect(await deps.isCommitteeHead!(plainMember.id, commEv1.id, term1.id, ev1.id)).toBe(false);
+
+                await expect(
+                    authorize(
+                        { actor: headOfficer },
+                        "task:committee:manage",
+                        {
+                            academicTermId: term1.id,
+                            termStatus: "ACTIVE",
+                            eventId: ev2.id,
+                            eventStatus: "PUBLISHED",
+                            committeeId: commEv1.id,
+                        },
+                        deps,
+                    ),
+                ).rejects.toMatchObject({ status: 403, code: "COMMITTEE_HEAD_REQUIRED" });
+
+                expect(await deps.isTaskAssignee!(headOfficer.id, task.id)).toBe(true);
+                expect(await deps.isTaskAssignee!(plainMember.id, task.id)).toBe(false);
+
+                expect(await deps.isTargetActiveOfficer!(exec.id, term1.id)).toBe(true);
+                expect(await deps.isTargetActiveOfficer!(plainMember.id, term1.id)).toBe(false);
+                expect(await deps.isTargetActiveOfficer!(termMember.id, term1.id)).toBe(true);
+                expect(await deps.isTargetActiveOfficer!(termMember.id, term2.id)).toBe(false);
+
+                const sess = await createSession(tx, {
+                    userId: headOfficer.id,
+                    roleTierSnapshot: headOfficer.systemRole,
+                });
+                expect(await getSessionFromToken(tx, sess.token)).not.toBeNull();
+                await deps.revokeAllUserSessions!(headOfficer.id);
+                expect(await getSessionFromToken(tx, sess.token)).toBeNull();
+
+                tx.rollback();
+            })
+            .catch((err) => {
+                if (!(err instanceof Error && err.message === "Rollback")) {
+                    throw err;
+                }
+            });
+    });
+
+    it("enforces 8h/24h session idle timeouts and single-session revocation", async () => {
+        await conn.db
+            .transaction(async (tx) => {
+                const pwHash = await hashPassword("TestPass1234!");
+                const [exec, member] = await tx
+                    .insert(users)
+                    .values([
+                        {
+                            studentIdNumber: `IDL-E-${randomUUID().slice(0, 6)}`,
+                            firstName: "Idle",
+                            lastName: "Exec",
+                            fullName: "Idle Exec",
+                            passwordHash: pwHash,
+                            systemRole: "EXECUTIVE",
+                        },
+                        {
+                            studentIdNumber: `IDL-M-${randomUUID().slice(0, 6)}`,
+                            firstName: "Idle",
+                            lastName: "Member",
+                            fullName: "Idle Member",
+                            passwordHash: pwHash,
+                            systemRole: "MEMBER",
+                        },
+                    ])
+                    .returning();
+
+                const baseTime = new Date("2027-01-01T00:00:00Z");
+
+                const execSess = await createSession(tx, {
+                    userId: exec.id,
+                    roleTierSnapshot: exec.systemRole,
+                    now: baseTime,
+                });
+                expect(
+                    await getSessionFromToken(tx, execSess.token, {
+                        now: new Date(baseTime.getTime() + SESSION_IDLE_TIMEOUT_PRIVILEGED_MS - 60_000),
+                        touchActivity: false,
+                    }),
+                ).not.toBeNull();
+                expect(
+                    await getSessionFromToken(tx, execSess.token, {
+                        now: new Date(baseTime.getTime() + SESSION_IDLE_TIMEOUT_PRIVILEGED_MS + 1),
+                    }),
+                ).toBeNull();
+                const [execRow] = await tx
+                    .select({ revokedAt: userSessions.revokedAt })
+                    .from(userSessions)
+                    .where(eq(userSessions.id, execSess.sessionId));
+                expect(execRow.revokedAt).not.toBeNull();
+
+                const memberSess1 = await createSession(tx, {
+                    userId: member.id,
+                    roleTierSnapshot: member.systemRole,
+                    now: baseTime,
+                });
+                const memberSess2 = await createSession(tx, {
+                    userId: member.id,
+                    roleTierSnapshot: member.systemRole,
+                    now: baseTime,
+                });
+                expect(
+                    await getSessionFromToken(tx, memberSess1.token, {
+                        now: new Date(baseTime.getTime() + SESSION_IDLE_TIMEOUT_STANDARD_MS - 60_000),
+                        touchActivity: false,
+                    }),
+                ).not.toBeNull();
+                expect(
+                    await getSessionFromToken(tx, memberSess1.token, {
+                        now: new Date(baseTime.getTime() + SESSION_IDLE_TIMEOUT_STANDARD_MS + 1),
+                    }),
+                ).toBeNull();
+
+                // Revoking one token keeps the other session active
+                await revokeSessionByToken(tx, memberSess1.token, baseTime);
+                expect(
+                    await getSessionFromToken(tx, memberSess2.token, {
+                        now: new Date(baseTime.getTime() + 60_000),
+                    }),
+                ).not.toBeNull();
+                await revokeSessionByToken(tx, memberSess2.token, baseTime);
+                expect(
+                    await getSessionFromToken(tx, memberSess2.token, {
+                        now: new Date(baseTime.getTime() + 60_000),
+                    }),
+                ).toBeNull();
+
+                tx.rollback();
+            })
+            .catch((err) => {
+                if (!(err instanceof Error && err.message === "Rollback")) {
+                    throw err;
+                }
+            });
+    });
+
+    it("seeds database idempotently across repeated seedDatabase() runs", async () => {
+        const databaseName = `sycomp_seed_${randomUUID().replaceAll("-", "")}`;
+        const url = new URL(directUrl!);
+        url.pathname = `/${databaseName}`;
+        let created = false;
+        let verifyConn: DbConnection | undefined;
+
+        try {
+            await conn.client.unsafe(`CREATE DATABASE "${databaseName}"`);
+            created = true;
+
+            verifyConn = createDb(url.toString(), { max: 1 });
+            await migrate(verifyConn.db, { migrationsFolder: "./drizzle" });
+
+            await seedDatabase(url.toString());
+            await seedDatabase(url.toString());
+
+            const allUsers = await verifyConn.db.select().from(users);
+            const allTerms = await verifyConn.db.select().from(academicTerms);
+            const allDocTypes = await verifyConn.db.select().from(documentTypes);
+            const allAppointments = await verifyConn.db.select().from(officerAppointments);
+
+            expect(allUsers).toHaveLength(5);
+            expect(allTerms).toHaveLength(1);
+            expect(allTerms[0]).toMatchObject({ code: "AY2026-2027-S1", status: "ACTIVE" });
+            expect(allDocTypes).toHaveLength(4);
+            expect(allAppointments).toHaveLength(2);
+
+            const admin = allUsers.find((u) => u.studentIdNumber === "ADMIN-0001");
+            expect(admin).toBeDefined();
+            expect(
+                await verifyPassword(normalizeDefaultPassword("Adviser", "ADMIN-0001"), admin!.passwordHash),
+            ).toBe(true);
+        } finally {
+            if (verifyConn) {
+                await verifyConn.client.end({ timeout: 5 });
+            }
+            if (created) {
+                await conn.client.unsafe(`DROP DATABASE "${databaseName}" WITH (FORCE)`);
+            }
         }
     }, 60_000);
 });

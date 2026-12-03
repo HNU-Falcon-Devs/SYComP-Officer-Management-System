@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { parseEnv } from "@/config/env";
+import { resolveSeedAdminPassword } from "@/db/seed";
+import { normalizeDefaultPassword } from "@/lib/auth/password";
 import { cn } from "@/lib/utils";
 
 const baseEnv = {
@@ -31,6 +33,32 @@ describe("M0/M1 harness & env smoke test", () => {
     it("requires provider credentials when EMAIL_PROVIDER is resend or smtp", () => {
         expect(() => parseEnv({ ...baseEnv, EMAIL_PROVIDER: "resend" })).toThrowError(/RESEND_API_KEY/);
         expect(() => parseEnv({ ...baseEnv, EMAIL_PROVIDER: "smtp" })).toThrowError(/SMTP_HOST[\s\S]*SMTP_PORT/);
+    });
+
+    it("rejects EMAIL_PROVIDER=console in production outside CI", () => {
+        expect(() => parseEnv({ ...baseEnv, NODE_ENV: "production" })).toThrowError(/EMAIL_PROVIDER/);
+        expect(parseEnv({ ...baseEnv, NODE_ENV: "production", CI: "true" }).EMAIL_PROVIDER).toBe("console");
+        expect(
+            parseEnv({
+                ...baseEnv,
+                NODE_ENV: "production",
+                EMAIL_PROVIDER: "resend",
+                RESEND_API_KEY: "re_test_key",
+            }).EMAIL_PROVIDER,
+        ).toBe("resend");
+    });
+
+    it("requires SEED_ADMIN_PASSWORD (>= 10 chars) in production", () => {
+        expect(() => resolveSeedAdminPassword({ NODE_ENV: "production" })).toThrowError(/SEED_ADMIN_PASSWORD/);
+        expect(() =>
+            resolveSeedAdminPassword({ NODE_ENV: "production", SEED_ADMIN_PASSWORD: "   short   " }),
+        ).toThrowError(/SEED_ADMIN_PASSWORD/);
+        expect(
+            resolveSeedAdminPassword({ NODE_ENV: "production", SEED_ADMIN_PASSWORD: "StrongAdminPassword!1" }),
+        ).toBe("StrongAdminPassword!1");
+        expect(resolveSeedAdminPassword({ NODE_ENV: "development" })).toBe(
+            normalizeDefaultPassword("Adviser", "ADMIN-0001"),
+        );
     });
 
     it("fails fast on missing or invalid environment variables without leaking secret values", () => {

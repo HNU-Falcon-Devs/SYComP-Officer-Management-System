@@ -8,15 +8,39 @@ export type OtpPurpose = "EMAIL_VERIFICATION" | "PASSWORD_RESET";
 export const OTP_TTL_MS = 10 * 60 * 1000;
 export const OTP_MAX_ATTEMPTS = 5;
 
+const EMAIL_LOCAL_PART_PATTERN = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+$/;
+const MAX_EMAIL_LOCAL_LENGTH = 64;
+const MAX_EMAIL_LENGTH = 254;
+
 export function normalizeUniversityEmail(email: string, universityDomain: string): string | null {
+    if (/[\r\n]/.test(email)) {
+        return null;
+    }
+
     const trimmed = email.trim().toLowerCase();
+    if (trimmed.length > MAX_EMAIL_LENGTH) {
+        return null;
+    }
+
     const parts = trimmed.split("@");
-    if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    if (parts.length !== 2) {
+        return null;
+    }
+
+    const [localPart, domain] = parts;
+    if (
+        !localPart ||
+        localPart.length > MAX_EMAIL_LOCAL_LENGTH ||
+        localPart.startsWith(".") ||
+        localPart.endsWith(".") ||
+        localPart.includes("..") ||
+        !EMAIL_LOCAL_PART_PATTERN.test(localPart)
+    ) {
         return null;
     }
 
     const normalizedDomain = universityDomain.trim().toLowerCase();
-    if (parts[1] !== normalizedDomain) {
+    if (!normalizedDomain || domain !== normalizedDomain) {
         return null;
     }
 

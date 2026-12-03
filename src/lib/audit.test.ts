@@ -60,4 +60,26 @@ describe("audit logger & credential redaction", () => {
             }),
         );
     });
+
+    it("truncates ipAddress to 45 characters before inserting", async () => {
+        const returning = vi.fn().mockResolvedValue([{ id: "audit-2" }]);
+        const values = vi.fn().mockReturnValue({ returning });
+        const insert = vi.fn().mockReturnValue({ values });
+        const fakeTx = { insert } as unknown as DbExecutor;
+        const longForwardedFor = "2001:0db8:85a3:0000:0000:8a2e:0370:7334, 198.51.100.1";
+
+        await writeAuditLog(fakeTx, {
+            actorId: "sa-1",
+            action: "LOGIN_SUCCESS",
+            entityType: "user",
+            entityId: "u-1",
+            ipAddress: longForwardedFor,
+        });
+
+        expect(values).toHaveBeenCalledWith(
+            expect.objectContaining({
+                ipAddress: longForwardedFor.slice(0, 45),
+            }),
+        );
+    });
 });
