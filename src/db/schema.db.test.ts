@@ -24,7 +24,7 @@ import {
 import { seedDatabase } from "./seed";
 import { writeAuditLog } from "@/lib/audit";
 import { authorize, createDrizzleAuthorizeDeps } from "@/lib/auth/authorize";
-import { authorizeInTransaction, lockGovernanceScope } from "@/lib/auth/tx-guards";
+import { lockGovernanceScope, runAuthorizedTransaction } from "@/lib/auth/tx-guards";
 import { consumeVerificationOtp, issueVerificationOtp } from "@/lib/auth/otp";
 import { hashPassword, normalizeDefaultPassword, verifyPassword } from "@/lib/auth/password";
 import {
@@ -73,6 +73,97 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
     afterAll(async () => {
         await conn.client.end({ timeout: 5 });
     });
+
+    async function withDisposableDb(
+        prefix: string,
+        run: (dbUrl: string) => Promise<void>,
+    ): Promise<void> {
+        const databaseName = `${prefix}_${randomUUID().replaceAll("-", "")}`;
+        const url = new URL(directUrl!);
+        url.pathname = `/${databaseName}`;
+        let created = false;
+        const errors: unknown[] = [];
+        try {
+            await conn.client.unsafe(`CREATE DATABASE "${databaseName}"`);
+            created = true;
+            await run(url.toString());
+        } catch (error) {
+            errors.push(error);
+        } finally {
+            if (created) {
+                try {
+                    await conn.client.unsafe(`DROP DATABASE "${databaseName}" WITH (FORCE)`);
+                } catch (error) {
+                    errors.push(error);
+                }
+            }
+        }
+        if (errors.length === 1) {
+            throw errors[0];
+        }
+        if (errors.length > 1) {
+            throw new AggregateError(errors, `Disposable DB test (${prefix}) or cleanup failed.`);
+        }
+    }
+
+    function createOrderedRunner(a: DbConnection, b: DbConnection, aPid: number, bPid: number) {
+        async function raw<T, U>(
+            first: (tx: DbTransaction) => Promise<T>,
+            second: () => Promise<U>,
+        ): Promise<[T, U]> {
+            let pending: Promise<PromiseSettledResult<U>> | undefined;
+            let settled = false;
+            try {
+                const firstResult = await a.db.transaction(async (tx) => {
+                    await tx.execute(sql`SET LOCAL statement_timeout = '10s'`);
+                    const result = await first(tx);
+                    pending = second().then(
+                        (value): PromiseSettledResult<U> => {
+                            settled = true;
+                            return { status: "fulfilled", value };
+                        },
+                        (reason): PromiseSettledResult<U> => {
+                            settled = true;
+                            return { status: "rejected", reason };
+                        },
+                    );
+
+                    const deadline = Date.now() + 5_000;
+                    while (Date.now() < deadline && !settled) {
+                        const [row] = await conn.client<{ blocked: boolean }[]>`
+                            SELECT ${aPid}::int = ANY(pg_blocking_pids(${bPid}::int)) AS blocked
+                        `;
+                        if (row.blocked) {
+                            return result;
+                        }
+                        await new Promise((resolve) => setTimeout(resolve, 10));
+                    }
+                    throw new Error("Expected database transaction serialization was not observed.");
+                });
+                const secondResult = await pending!;
+                if (secondResult.status === "rejected") {
+                    throw secondResult.reason;
+                }
+                return [firstResult, secondResult.value];
+            } finally {
+                // The first transaction has released its locks even when the assertion fails.
+                await pending;
+            }
+        }
+
+        const ordered = <T, U>(
+            first: (tx: DbTransaction) => Promise<T>,
+            second: (tx: DbTransaction) => Promise<U>,
+        ) =>
+            raw(first, () =>
+                b.db.transaction(async (other) => {
+                    await other.execute(sql`SET LOCAL statement_timeout = '10s'`);
+                    return second(other);
+                }),
+            );
+
+        return Object.assign(ordered, { raw });
+    }
 
     it("enables RLS with zero anon/authenticated policies on all 21 tables", async () => {
         const tables = await conn.client<{ tablename: string; rowsecurity: boolean }[]>`
@@ -440,71 +531,19 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
 
     it("serializes verification-token transactions across independent connections", async () => {
         // Committed synthetic fixtures must never be written to the configured database.
-        const databaseName = `sycomp_otp_${randomUUID().replaceAll("-", "")}`;
-        const url = new URL(directUrl!);
-        url.pathname = `/${databaseName}`;
-        let created = false;
-        const connections: DbConnection[] = [];
-        const errors: unknown[] = [];
+        await withDisposableDb("sycomp_otp", async (dbUrl) => {
+            const a = createDb(dbUrl, { max: 1 });
+            const b = createDb(dbUrl, { max: 1 });
+            const errors: unknown[] = [];
+            try {
+                await migrate(a.db, { migrationsFolder: "./drizzle" });
 
-        try {
-            await conn.client.unsafe(`CREATE DATABASE "${databaseName}"`);
-            created = true;
-            const a = createDb(url.toString(), { max: 1 });
-            connections.push(a);
-            const b = createDb(url.toString(), { max: 1 });
-            connections.push(b);
-            await migrate(a.db, { migrationsFolder: "./drizzle" });
+                const [{ pid: aPid }] = await a.client<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+                const [{ pid: bPid }] = await b.client<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+                expect(aPid).not.toBe(bPid);
 
-            const [{ pid: aPid }] = await a.client<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
-            const [{ pid: bPid }] = await b.client<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
-            expect(aPid).not.toBe(bPid);
-
-            // Observe PostgreSQL's blocking relationship, rather than scheduling by sleeps.
-            async function ordered<T, U>(
-                first: (tx: DbTransaction) => Promise<T>,
-                second: (tx: DbTransaction) => Promise<U>,
-            ): Promise<[T, U]> {
-                let pending: Promise<PromiseSettledResult<U>> | undefined;
-                let settled = false;
-                try {
-                    const firstResult = await a.db.transaction(async (tx) => {
-                        await tx.execute(sql`SET LOCAL statement_timeout = '10s'`);
-                        const result = await first(tx);
-                        pending = b.db.transaction(async (other) => {
-                            await other.execute(sql`SET LOCAL statement_timeout = '10s'`);
-                            return second(other);
-                        }).then(
-                            (value): PromiseSettledResult<U> => {
-                                settled = true;
-                                return { status: "fulfilled", value };
-                            },
-                            (reason): PromiseSettledResult<U> => {
-                                settled = true;
-                                return { status: "rejected", reason };
-                            },
-                        );
-                        const deadline = Date.now() + 5_000;
-                        while (Date.now() < deadline && !settled) {
-                            const [row] = await conn.client<{ blocked: boolean }[]>`
-                                SELECT ${aPid}::int = ANY(pg_blocking_pids(${bPid}::int)) AS blocked
-                            `;
-                            if (row.blocked) {
-                                return result;
-                            }
-                        }
-                        throw new Error("Expected database transaction serialization was not observed.");
-                    });
-                    const secondResult = await pending!;
-                    if (secondResult.status === "rejected") {
-                        throw secondResult.reason;
-                    }
-                    return [firstResult, secondResult.value];
-                } finally {
-                    // The first transaction has released its locks even when the assertion fails.
-                    await pending;
-                }
-            }
+                // Observe PostgreSQL's blocking relationship, rather than scheduling by sleeps.
+                const ordered = createOrderedRunner(a, b, aPid, bPid);
 
             const passwordHash = await hashPassword("TestPass1234!");
             const [user, otherUser] = await a.db.insert(users).values([
@@ -608,29 +647,23 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
                 .resolves.toEqual({ ok: false, reason: "INVALID_OR_EXPIRED" });
             expect(await activeTokens()).toEqual([{ id: reset.tokenId, purpose: "PASSWORD_RESET" }]);
             expect(await activeTokens(otherUser.id)).toEqual([{ id: independent.tokenId, purpose: input.purpose }]);
-        } catch (error) {
-            errors.push(error);
-        } finally {
-            const closed = await Promise.allSettled(connections.map(({ client }) => client.end({ timeout: 5 })));
-            for (const result of closed) {
-                if (result.status === "rejected") {
-                    errors.push(result.reason);
+            } catch (error) {
+                errors.push(error);
+            } finally {
+                const closed = await Promise.allSettled([a, b].map(({ client }) => client.end({ timeout: 5 })));
+                for (const result of closed) {
+                    if (result.status === "rejected") {
+                        errors.push(result.reason);
+                    }
                 }
             }
-            if (created) {
-                try {
-                    await conn.client.unsafe(`DROP DATABASE "${databaseName}" WITH (FORCE)`);
-                } catch (error) {
-                    errors.push(error);
-                }
+            if (errors.length === 1) {
+                throw errors[0];
             }
-        }
-        if (errors.length === 1) {
-            throw errors[0];
-        }
-        if (errors.length > 1) {
-            throw new AggregateError(errors, "Verification-token integration or cleanup failed.");
-        }
+            if (errors.length > 1) {
+                throw new AggregateError(errors, "Verification-token integration or connection close failed.");
+            }
+        });
     }, 60_000);
 
     it("enforces createDrizzleAuthorizeDeps queries including cross-event and cross-term isCommitteeHead isolation", async () => {
@@ -815,10 +848,9 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
                 expect(await deps.hasActiveAppointment!(plainMember.id, term1.id)).toBe(false);
 
                 expect(await deps.isCommitteeHead!(headOfficer.id, commEv1.id, term1.id, ev1.id)).toBe(true);
-                expect(await deps.isCommitteeHead!(headOfficer.id, commEv1.id, term1.id)).toBe(true);
                 expect(await deps.isCommitteeHead!(headOfficer.id, commEv1.id, term1.id, ev2.id)).toBe(false);
                 expect(await deps.isCommitteeHead!(headOfficer.id, commEv1.id, term2.id, ev1.id)).toBe(false);
-                expect(await deps.isCommitteeHead!(headOfficer.id, commTerm2.id, term1.id)).toBe(false);
+                expect(await deps.isCommitteeHead!(headOfficer.id, commTerm2.id, term1.id, evTerm2.id)).toBe(false);
                 expect(await deps.isCommitteeHead!(headOfficer.id, commTerm2.id, term2.id, evTerm2.id)).toBe(false);
                 expect(await deps.isCommitteeHead!(plainMember.id, commEv1.id, term1.id, ev1.id)).toBe(false);
 
@@ -837,8 +869,11 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
                     ),
                 ).rejects.toMatchObject({ status: 403, code: "COMMITTEE_HEAD_REQUIRED" });
 
-                expect(await deps.isTaskAssignee!(headOfficer.id, task.id)).toBe(true);
-                expect(await deps.isTaskAssignee!(plainMember.id, task.id)).toBe(false);
+                expect(await deps.isTaskAssignee!(headOfficer.id, task.id, term1.id, ev1.id)).toBe(true);
+                expect(await deps.isTaskAssignee!(headOfficer.id, task.id, term2.id, ev1.id)).toBe(false);
+                expect(await deps.isTaskAssignee!(headOfficer.id, task.id, term1.id, ev2.id)).toBe(false);
+                expect(await deps.isTaskAssignee!(headOfficer.id, task.id, term1.id, null)).toBe(false);
+                expect(await deps.isTaskAssignee!(plainMember.id, task.id, term1.id, ev1.id)).toBe(false);
 
                 expect(await deps.isTargetActiveOfficer!(exec.id, term1.id)).toBe(true);
                 expect(await deps.isTargetActiveOfficer!(plainMember.id, term1.id)).toBe(false);
@@ -958,46 +993,34 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
     });
 
     it("seeds database idempotently across repeated seedDatabase() runs", async () => {
-        const databaseName = `sycomp_seed_${randomUUID().replaceAll("-", "")}`;
-        const url = new URL(directUrl!);
-        url.pathname = `/${databaseName}`;
-        let created = false;
-        let verifyConn: DbConnection | undefined;
+        await withDisposableDb("sycomp_seed", async (dbUrl) => {
+            const verifyConn = createDb(dbUrl, { max: 1 });
+            try {
+                await migrate(verifyConn.db, { migrationsFolder: "./drizzle" });
 
-        try {
-            await conn.client.unsafe(`CREATE DATABASE "${databaseName}"`);
-            created = true;
+                await seedDatabase(dbUrl);
+                await seedDatabase(dbUrl);
 
-            verifyConn = createDb(url.toString(), { max: 1 });
-            await migrate(verifyConn.db, { migrationsFolder: "./drizzle" });
+                const allUsers = await verifyConn.db.select().from(users);
+                const allTerms = await verifyConn.db.select().from(academicTerms);
+                const allDocTypes = await verifyConn.db.select().from(documentTypes);
+                const allAppointments = await verifyConn.db.select().from(officerAppointments);
 
-            await seedDatabase(url.toString());
-            await seedDatabase(url.toString());
+                expect(allUsers).toHaveLength(5);
+                expect(allTerms).toHaveLength(1);
+                expect(allTerms[0]).toMatchObject({ code: "AY2026-2027-S1", status: "ACTIVE" });
+                expect(allDocTypes).toHaveLength(4);
+                expect(allAppointments).toHaveLength(2);
 
-            const allUsers = await verifyConn.db.select().from(users);
-            const allTerms = await verifyConn.db.select().from(academicTerms);
-            const allDocTypes = await verifyConn.db.select().from(documentTypes);
-            const allAppointments = await verifyConn.db.select().from(officerAppointments);
-
-            expect(allUsers).toHaveLength(5);
-            expect(allTerms).toHaveLength(1);
-            expect(allTerms[0]).toMatchObject({ code: "AY2026-2027-S1", status: "ACTIVE" });
-            expect(allDocTypes).toHaveLength(4);
-            expect(allAppointments).toHaveLength(2);
-
-            const admin = allUsers.find((u) => u.studentIdNumber === "ADMIN-0001");
-            expect(admin).toBeDefined();
-            expect(
-                await verifyPassword(normalizeDefaultPassword("Adviser", "ADMIN-0001"), admin!.passwordHash),
-            ).toBe(true);
-        } finally {
-            if (verifyConn) {
+                const admin = allUsers.find((u) => u.studentIdNumber === "ADMIN-0001");
+                expect(admin).toBeDefined();
+                expect(
+                    await verifyPassword(normalizeDefaultPassword("Adviser", "ADMIN-0001"), admin!.passwordHash),
+                ).toBe(true);
+            } finally {
                 await verifyConn.client.end({ timeout: 5 });
             }
-            if (created) {
-                await conn.client.unsafe(`DROP DATABASE "${databaseName}" WITH (FORCE)`);
-            }
-        }
+        });
     }, 60_000);
 
     it("enforces WP05 event publication content and completed metadata checks across fresh and upgraded databases", async () => {
@@ -1009,22 +1032,6 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
                 .filter(Boolean);
             for (const stmt of statements) {
                 await client.unsafe(stmt);
-            }
-        };
-
-        const withDisposableDb = async (prefix: string, run: (dbUrl: string) => Promise<void>) => {
-            const databaseName = `${prefix}_${randomUUID().replaceAll("-", "")}`;
-            const url = new URL(directUrl!);
-            url.pathname = `/${databaseName}`;
-            let created = false;
-            try {
-                await conn.client.unsafe(`CREATE DATABASE "${databaseName}"`);
-                created = true;
-                await run(url.toString());
-            } finally {
-                if (created) {
-                    await conn.client.unsafe(`DROP DATABASE "${databaseName}" WITH (FORCE)`);
-                }
             }
         };
 
@@ -1360,79 +1367,18 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
     }, 60_000);
 
     it("serializes WP02 governance transactions across connections with durable ACCOUNT_HOLD revocation and atomic audit rollbacks", async () => {
-        const databaseName = `sycomp_wp02_${randomUUID().replaceAll("-", "")}`;
-        const url = new URL(directUrl!);
-        url.pathname = `/${databaseName}`;
-        let created = false;
-        const connections: DbConnection[] = [];
-        const errors: unknown[] = [];
+        await withDisposableDb("sycomp_wp02", async (dbUrl) => {
+            const a = createDb(dbUrl, { max: 1 });
+            // max: 1 proves post-rollback session revocation never self-deadlocks on a 1-slot pool.
+            const b = createDb(dbUrl, { max: 1 });
+            const errors: unknown[] = [];
+            try {
+                await migrate(a.db, { migrationsFolder: "./drizzle" });
+                await b.client.unsafe("SET statement_timeout = '10s'");
 
-        try {
-            await conn.client.unsafe(`CREATE DATABASE "${databaseName}"`);
-            created = true;
-            const a = createDb(url.toString(), { max: 1 });
-            connections.push(a);
-            // max: 2 so Connection B keeps one slot for out-of-tx session revocation while tx holds a slot.
-            const b = createDb(url.toString(), { max: 2 });
-            connections.push(b);
-            await migrate(a.db, { migrationsFolder: "./drizzle" });
-
-            const [{ pid: aPid }] = await a.client<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
-
-            async function orderedWithTxPid<T, U>(
-                first: (tx: DbTransaction) => Promise<T>,
-                second: (tx: DbTransaction) => Promise<U>,
-            ): Promise<[T, U]> {
-                let pending: Promise<PromiseSettledResult<U>> | undefined;
-                let settled = false;
-                let bTxPid: number | undefined;
-                try {
-                    const firstResult = await a.db.transaction(async (tx) => {
-                        await tx.execute(sql`SET LOCAL statement_timeout = '10s'`);
-                        const result = await first(tx);
-                        pending = b.db
-                            .transaction(async (other) => {
-                                await other.execute(sql`SET LOCAL statement_timeout = '10s'`);
-                                const [pidRow] = await other.execute<{ pid: number }>(
-                                    sql`SELECT pg_backend_pid() AS pid`,
-                                );
-                                bTxPid = pidRow.pid;
-                                return second(other);
-                            })
-                            .then(
-                                (value): PromiseSettledResult<U> => {
-                                    settled = true;
-                                    return { status: "fulfilled", value };
-                                },
-                                (reason): PromiseSettledResult<U> => {
-                                    settled = true;
-                                    return { status: "rejected", reason };
-                                },
-                            );
-
-                        const deadline = Date.now() + 5_000;
-                        while (Date.now() < deadline && !settled) {
-                            if (bTxPid !== undefined) {
-                                const [row] = await conn.client<{ blocked: boolean }[]>`
-                                    SELECT ${aPid}::int = ANY(pg_blocking_pids(${bTxPid}::int)) AS blocked
-                                `;
-                                if (row.blocked) {
-                                    return result;
-                                }
-                            }
-                            await new Promise((resolve) => setTimeout(resolve, 10));
-                        }
-                        throw new Error("Expected governance row lock serialization was not observed.");
-                    });
-                    const secondResult = await pending!;
-                    if (secondResult.status === "rejected") {
-                        throw secondResult.reason;
-                    }
-                    return [firstResult, secondResult.value];
-                } finally {
-                    await pending;
-                }
-            }
+                const [{ pid: aPid }] = await a.client<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+                const [{ pid: bPid }] = await b.client<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+                const orderedWithTxPid = createOrderedRunner(a, b, aPid, bPid);
 
             const pwHash = await hashPassword("TestPass1234!");
             const [admin, exec, officer, headOfficer] = await a.db
@@ -1514,37 +1460,53 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
                 },
             ]);
 
-            const [ev] = await a.db
+            const [ev, evActive] = await a.db
                 .insert(events)
-                .values({
-                    academicTermId: term1.id,
-                    title: "Published Governance Event",
-                    slug: "gov-event",
-                    descriptionHtml: "<p>Gov</p>",
-                    venue: "Auditorium",
-                    publicSummary: "Governance concurrency check.",
-                    startAt: new Date("2027-02-01T08:00:00Z"),
-                    endAt: new Date("2027-02-01T12:00:00Z"),
-                    status: "PUBLISHED",
-                    publishedBy: exec.id,
-                    publishedAt: new Date("2027-01-20T08:00:00Z"),
-                    createdBy: exec.id,
-                })
+                .values([
+                    {
+                        academicTermId: term1.id,
+                        title: "Published Governance Event",
+                        slug: "gov-event",
+                        descriptionHtml: "<p>Gov</p>",
+                        venue: "Auditorium",
+                        publicSummary: "Governance concurrency check.",
+                        startAt: new Date("2027-02-01T08:00:00Z"),
+                        endAt: new Date("2027-02-01T12:00:00Z"),
+                        status: "PUBLISHED",
+                        publishedBy: exec.id,
+                        publishedAt: new Date("2027-01-20T08:00:00Z"),
+                        createdBy: exec.id,
+                    },
+                    {
+                        academicTermId: term1.id,
+                        title: "Active Committee Governance Event",
+                        slug: "gov-event-active",
+                        descriptionHtml: "<p>Gov Active</p>",
+                        venue: "Room 201",
+                        publicSummary: "Appointment-end concurrency check.",
+                        startAt: new Date("2027-02-05T08:00:00Z"),
+                        endAt: new Date("2027-02-05T12:00:00Z"),
+                        status: "PUBLISHED",
+                        publishedBy: exec.id,
+                        publishedAt: new Date("2027-01-20T08:00:00Z"),
+                        createdBy: exec.id,
+                    },
+                ])
                 .returning();
 
-            const [committee] = await a.db
+            const [committeeActive] = await a.db
                 .insert(eventCommittees)
                 .values({
-                    eventId: ev.id,
+                    eventId: evActive.id,
                     name: "Programs",
                     headUserId: headOfficer.id,
                     createdBy: exec.id,
                 })
                 .returning();
 
-            // 1. Event completion (FOR UPDATE) blocks child committee creation (FOR SHARE + authorizeInTransaction)
+            // 1. Event completion (FOR UPDATE) blocks child committee creation (FOR SHARE + runAuthorizedTransaction)
             await expect(
-                orderedWithTxPid(
+                orderedWithTxPid.raw(
                     async (tx) => {
                         await lockGovernanceScope(tx, {
                             academicTerms: [{ id: term1.id, mode: "share" }],
@@ -1555,27 +1517,31 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
                             .set({ status: "COMPLETED", completedBy: exec.id, completedAt: new Date() })
                             .where(eq(events.id, ev.id));
                     },
-                    async (tx) => {
-                        await authorizeInTransaction(b.db, tx, {
-                            actorUserId: exec.id,
-                            permission: "committee:manage",
-                            academicTermId: term1.id,
-                            eventId: ev.id,
-                        });
-                        await tx.insert(eventCommittees).values({
-                            eventId: ev.id,
-                            name: "Late Committee",
-                            headUserId: officer.id,
-                            createdBy: exec.id,
-                        });
-                    },
+                    () =>
+                        runAuthorizedTransaction(
+                            b.db,
+                            {
+                                actorUserId: exec.id,
+                                permission: "committee:manage",
+                                academicTermId: term1.id,
+                                eventId: ev.id,
+                            },
+                            async (bTx) => {
+                                await bTx.insert(eventCommittees).values({
+                                    eventId: ev.id,
+                                    name: "Late Committee",
+                                    headUserId: officer.id,
+                                    createdBy: exec.id,
+                                });
+                            },
+                        ),
                 ),
             ).rejects.toMatchObject({ status: 409, code: "RESOURCE_LOCKED" });
-            expect(await a.db.select().from(eventCommittees).where(eq(eventCommittees.eventId, ev.id))).toHaveLength(1);
+            expect(await a.db.select().from(eventCommittees).where(eq(eventCommittees.eventId, ev.id))).toHaveLength(0);
 
-            // 2. Officer appointment end + role downgrade blocks contextual Committee Head write
+            // 2a. Ending officer appointment on a PUBLISHED event blocks Committee Head write with COMMITTEE_HEAD_REQUIRED
             await expect(
-                orderedWithTxPid(
+                orderedWithTxPid.raw(
                     async (tx) => {
                         await lockGovernanceScope(tx, {
                             users: [{ id: headOfficer.id, mode: "update" }],
@@ -1589,24 +1555,50 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
                                     eq(officerAppointments.academicTermId, term1.id),
                                 ),
                             );
+                    },
+                    () =>
+                        runAuthorizedTransaction(
+                            b.db,
+                            {
+                                actorUserId: headOfficer.id,
+                                permission: "task:committee:manage",
+                                academicTermId: term1.id,
+                                eventId: evActive.id,
+                                resource: { committeeId: committeeActive.id },
+                            },
+                            async () => undefined,
+                        ),
+                ),
+            ).rejects.toMatchObject({ status: 403, code: "COMMITTEE_HEAD_REQUIRED" });
+
+            // 2b. Role downgrade to MEMBER blocks operational write at Stage 3 (FORBIDDEN)
+            await expect(
+                orderedWithTxPid.raw(
+                    async (tx) => {
+                        await lockGovernanceScope(tx, {
+                            users: [{ id: headOfficer.id, mode: "update" }],
+                        });
                         await tx
                             .update(users)
                             .set({ systemRole: "MEMBER" })
                             .where(eq(users.id, headOfficer.id));
                     },
-                    async (tx) => {
-                        await authorizeInTransaction(b.db, tx, {
-                            actorUserId: headOfficer.id,
-                            permission: "task:committee:manage",
-                            academicTermId: term1.id,
-                            eventId: ev.id,
-                            resource: { committeeId: committee.id },
-                        });
-                    },
+                    () =>
+                        runAuthorizedTransaction(
+                            b.db,
+                            {
+                                actorUserId: headOfficer.id,
+                                permission: "task:committee:manage",
+                                academicTermId: term1.id,
+                                eventId: evActive.id,
+                                resource: { committeeId: committeeActive.id },
+                            },
+                            async () => undefined,
+                        ),
                 ),
             ).rejects.toMatchObject({ status: 403, code: "FORBIDDEN" });
 
-            // 3. Account disable blocks operational write AND durably revokes sessions outside rolled-back tx
+            // 3. Account disable blocks operational write AND durably revokes sessions on max: 1 pool
             const officerSession = await createSession(a.db, {
                 userId: officer.id,
                 roleTierSnapshot: officer.systemRole,
@@ -1614,7 +1606,7 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
             expect(await getSessionFromToken(a.db, officerSession.token)).not.toBeNull();
 
             await expect(
-                orderedWithTxPid(
+                orderedWithTxPid.raw(
                     async (tx) => {
                         await lockGovernanceScope(tx, {
                             users: [{ id: officer.id, mode: "update" }],
@@ -1629,13 +1621,16 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
                             })
                             .where(eq(users.id, officer.id));
                     },
-                    async (tx) => {
-                        await authorizeInTransaction(b.db, tx, {
-                            actorUserId: officer.id,
-                            permission: "event:proposal:create",
-                            academicTermId: term1.id,
-                        });
-                    },
+                    () =>
+                        runAuthorizedTransaction(
+                            b.db,
+                            {
+                                actorUserId: officer.id,
+                                permission: "event:proposal:create",
+                                academicTermId: term1.id,
+                            },
+                            async () => undefined,
+                        ),
                 ),
             ).rejects.toMatchObject({ status: 403, code: "ACCOUNT_HOLD" });
 
@@ -1647,9 +1642,9 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
                 .where(eq(userSessions.id, officerSession.sessionId));
             expect(revokedRow.revokedAt).not.toBeNull();
 
-            // 4. Term close (FOR UPDATE) blocks non-attendance operational write (FOR SHARE + authorizeInTransaction)
+            // 4. Term close (FOR UPDATE) blocks non-attendance operational write (FOR SHARE + runAuthorizedTransaction)
             await expect(
-                orderedWithTxPid(
+                orderedWithTxPid.raw(
                     async (tx) => {
                         await lockGovernanceScope(tx, {
                             academicTerms: [{ id: term1.id, mode: "update" }],
@@ -1659,22 +1654,26 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
                             .set({ status: "CLOSED", closedAt: new Date() })
                             .where(eq(academicTerms.id, term1.id));
                     },
-                    async (tx) => {
-                        await authorizeInTransaction(b.db, tx, {
-                            actorUserId: exec.id,
-                            permission: "event:proposal:create",
-                            academicTermId: term1.id,
-                        });
-                        await tx.insert(events).values({
-                            academicTermId: term1.id,
-                            title: "Blocked Proposal",
-                            slug: "blocked-proposal",
-                            descriptionHtml: "<p>Blocked</p>",
-                            startAt: new Date("2027-03-01T08:00:00Z"),
-                            endAt: new Date("2027-03-01T10:00:00Z"),
-                            createdBy: exec.id,
-                        });
-                    },
+                    () =>
+                        runAuthorizedTransaction(
+                            b.db,
+                            {
+                                actorUserId: exec.id,
+                                permission: "event:proposal:create",
+                                academicTermId: term1.id,
+                            },
+                            async (bTx) => {
+                                await bTx.insert(events).values({
+                                    academicTermId: term1.id,
+                                    title: "Blocked Proposal",
+                                    slug: "blocked-proposal",
+                                    descriptionHtml: "<p>Blocked</p>",
+                                    startAt: new Date("2027-03-01T08:00:00Z"),
+                                    endAt: new Date("2027-03-01T10:00:00Z"),
+                                    createdBy: exec.id,
+                                });
+                            },
+                        ),
                 ),
             ).rejects.toMatchObject({ status: 409, code: "RESOURCE_LOCKED" });
             expect(await a.db.select().from(events).where(eq(events.slug, "blocked-proposal"))).toHaveLength(0);
@@ -1752,28 +1751,22 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
                     { isolationLevel: "repeatable read" },
                 ),
             ).rejects.toThrow(/READ COMMITTED/);
-        } catch (error) {
-            errors.push(error);
-        } finally {
-            const closed = await Promise.allSettled(connections.map(({ client }) => client.end({ timeout: 5 })));
-            for (const result of closed) {
-                if (result.status === "rejected") {
-                    errors.push(result.reason);
+            } catch (error) {
+                errors.push(error);
+            } finally {
+                const closed = await Promise.allSettled([a, b].map(({ client }) => client.end({ timeout: 5 })));
+                for (const result of closed) {
+                    if (result.status === "rejected") {
+                        errors.push(result.reason);
+                    }
                 }
             }
-            if (created) {
-                try {
-                    await conn.client.unsafe(`DROP DATABASE "${databaseName}" WITH (FORCE)`);
-                } catch (error) {
-                    errors.push(error);
-                }
+            if (errors.length === 1) {
+                throw errors[0];
             }
-        }
-        if (errors.length === 1) {
-            throw errors[0];
-        }
-        if (errors.length > 1) {
-            throw new AggregateError(errors, "WP02 concurrency integration or cleanup failed.");
-        }
+            if (errors.length > 1) {
+                throw new AggregateError(errors, "WP02 concurrency integration or connection close failed.");
+            }
+        });
     }, 60_000);
 });

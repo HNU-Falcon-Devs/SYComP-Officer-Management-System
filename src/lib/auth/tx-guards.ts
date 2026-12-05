@@ -1,4 +1,4 @@
-import { eq, sql } from "drizzle-orm";
+import { asc, eq, inArray, sql } from "drizzle-orm";
 import type { Permission } from "@/config/permissions";
 import type { Database, DbTransaction } from "@/db";
 import { academicTerms, events, meetings, users } from "@/db/schema";
@@ -6,9 +6,11 @@ import {
     AuthorizationError,
     authorize,
     createDrizzleAuthorizeDeps,
+    type AuthorizeDeps,
     type AuthorizeResourceContext,
     type AuthorizeSuccess,
 } from "./authorize";
+import { revokeAllUserSessions } from "./session";
 
 export type LockMode = "share" | "update";
 
@@ -31,21 +33,69 @@ export interface LockedGovernanceScope {
     usersById: ReadonlyMap<string, typeof users.$inferSelect>;
 }
 
+function normalizeId(id: string): string {
+    return id.trim().toLowerCase();
+}
+
+function optionalNormalizedId(id: string | undefined): string | undefined {
+    if (!id) {
+        return undefined;
+    }
+    const normalized = normalizeId(id);
+    return normalized || undefined;
+}
+
 function normalizeTargets(targets: readonly LockTarget[] | undefined): { id: string; mode: LockMode }[] {
     if (!targets || targets.length === 0) {
         return [];
     }
     const byId = new Map<string, LockMode>();
     for (const target of targets) {
+        const id = normalizeId(target.id);
+        if (!id) {
+            continue;
+        }
         const mode = target.mode ?? "share";
-        const existing = byId.get(target.id);
+        const existing = byId.get(id);
         if (!existing || mode === "update") {
-            byId.set(target.id, existing === "update" ? "update" : mode);
+            byId.set(id, existing === "update" ? "update" : mode);
         }
     }
     return Array.from(byId, ([id, mode]) => ({ id, mode })).sort((a, b) =>
         a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
     );
+}
+
+async function lockTableRows<T extends { id: string }>(
+    targets: readonly LockTarget[] | undefined,
+    lockBatch: (ids: string[], mode: LockMode) => Promise<T[]>,
+): Promise<Map<string, T>> {
+    const byId = new Map<string, T>();
+    const normalized = normalizeTargets(targets);
+    if (normalized.length === 0) {
+        return byId;
+    }
+
+    const firstMode = normalized[0].mode;
+    const uniformMode = normalized.every((target) => target.mode === firstMode);
+    if (uniformMode) {
+        const rows = await lockBatch(
+            normalized.map((target) => target.id),
+            firstMode,
+        );
+        for (const row of rows) {
+            byId.set(row.id, row);
+        }
+        return byId;
+    }
+
+    for (const target of normalized) {
+        const rows = await lockBatch([target.id], target.mode);
+        for (const row of rows) {
+            byId.set(row.id, row);
+        }
+    }
+    return byId;
 }
 
 /**
@@ -65,53 +115,41 @@ export async function lockGovernanceScope(
         throw new Error("Governance row locking requires READ COMMITTED transaction semantics.");
     }
 
-    const termsById = new Map<string, typeof academicTerms.$inferSelect>();
-    for (const target of normalizeTargets(spec.academicTerms)) {
-        const [row] = await tx
+    const termsById = await lockTableRows(spec.academicTerms, (ids, mode) =>
+        tx
             .select()
             .from(academicTerms)
-            .where(eq(academicTerms.id, target.id))
-            .for(target.mode);
-        if (row) {
-            termsById.set(row.id, row);
-        }
-    }
+            .where(ids.length === 1 ? eq(academicTerms.id, ids[0]) : inArray(academicTerms.id, ids))
+            .orderBy(asc(academicTerms.id))
+            .for(mode),
+    );
 
-    const eventsById = new Map<string, typeof events.$inferSelect>();
-    for (const target of normalizeTargets(spec.events)) {
-        const [row] = await tx
+    const eventsById = await lockTableRows(spec.events, (ids, mode) =>
+        tx
             .select()
             .from(events)
-            .where(eq(events.id, target.id))
-            .for(target.mode);
-        if (row) {
-            eventsById.set(row.id, row);
-        }
-    }
+            .where(ids.length === 1 ? eq(events.id, ids[0]) : inArray(events.id, ids))
+            .orderBy(asc(events.id))
+            .for(mode),
+    );
 
-    const meetingsById = new Map<string, typeof meetings.$inferSelect>();
-    for (const target of normalizeTargets(spec.meetings)) {
-        const [row] = await tx
+    const meetingsById = await lockTableRows(spec.meetings, (ids, mode) =>
+        tx
             .select()
             .from(meetings)
-            .where(eq(meetings.id, target.id))
-            .for(target.mode);
-        if (row) {
-            meetingsById.set(row.id, row);
-        }
-    }
+            .where(ids.length === 1 ? eq(meetings.id, ids[0]) : inArray(meetings.id, ids))
+            .orderBy(asc(meetings.id))
+            .for(mode),
+    );
 
-    const usersById = new Map<string, typeof users.$inferSelect>();
-    for (const target of normalizeTargets(spec.users)) {
-        const [row] = await tx
+    const usersById = await lockTableRows(spec.users, (ids, mode) =>
+        tx
             .select()
             .from(users)
-            .where(eq(users.id, target.id))
-            .for(target.mode);
-        if (row) {
-            usersById.set(row.id, row);
-        }
-    }
+            .where(ids.length === 1 ? eq(users.id, ids[0]) : inArray(users.id, ids))
+            .orderBy(asc(users.id))
+            .for(mode),
+    );
 
     return {
         termsById,
@@ -153,61 +191,56 @@ export interface AuthorizeInTransactionResult {
     targetUser: typeof users.$inferSelect | undefined;
 }
 
-/**
- * Locks governance rows inside `tx`, derives fresh lifecycle context from committed rows,
- * and runs `authorize()` with durable out-of-transaction session revocation on `db`.
- */
-// Requires db pool max >= 2 (default 5) so out-of-tx session revocation does not starve while tx holds a connection.
-export async function authorizeInTransaction(
-    db: Database,
+async function authorizeLockedScope(
     tx: DbTransaction,
     params: AuthorizeInTransactionParams,
+    onAccountHold: (actorId: string) => void,
 ): Promise<AuthorizeInTransactionResult> {
-    if (!params.actorUserId) {
+    const actorUserId = optionalNormalizedId(params.actorUserId ?? undefined);
+    if (!actorUserId) {
         throw new AuthorizationError(401, "UNAUTHENTICATED", "Authentication required.");
     }
 
+    const academicTermId = optionalNormalizedId(params.academicTermId);
+    const eventId = optionalNormalizedId(params.eventId);
+    const meetingId = optionalNormalizedId(params.meetingId);
+    const targetUserId = optionalNormalizedId(params.targetUserId);
+
     const userTargets: LockTarget[] = [
-        { id: params.actorUserId, mode: params.actorLockMode ?? "share" },
-        ...(params.targetUserId
-            ? [{ id: params.targetUserId, mode: params.targetUserLockMode ?? "share" }]
-            : []),
+        { id: actorUserId, mode: params.actorLockMode ?? "share" },
+        ...(targetUserId ? [{ id: targetUserId, mode: params.targetUserLockMode ?? "share" }] : []),
         ...(params.extraLocks?.users ?? []),
     ];
 
     const scope = await lockGovernanceScope(tx, {
         academicTerms: [
-            ...(params.academicTermId
-                ? [{ id: params.academicTermId, mode: params.academicTermLockMode ?? "share" }]
+            ...(academicTermId
+                ? [{ id: academicTermId, mode: params.academicTermLockMode ?? "share" }]
                 : []),
             ...(params.extraLocks?.academicTerms ?? []),
         ],
         events: [
-            ...(params.eventId
-                ? [{ id: params.eventId, mode: params.eventLockMode ?? "share" }]
-                : []),
+            ...(eventId ? [{ id: eventId, mode: params.eventLockMode ?? "share" }] : []),
             ...(params.extraLocks?.events ?? []),
         ],
         meetings: [
-            ...(params.meetingId
-                ? [{ id: params.meetingId, mode: params.meetingLockMode ?? "share" }]
-                : []),
+            ...(meetingId ? [{ id: meetingId, mode: params.meetingLockMode ?? "share" }] : []),
             ...(params.extraLocks?.meetings ?? []),
         ],
         users: userTargets,
     });
 
-    const actor = scope.usersById.get(params.actorUserId);
+    const actor = scope.usersById.get(actorUserId);
     if (!actor) {
         throw new AuthorizationError(401, "UNAUTHENTICATED", "Authentication required.");
     }
 
-    const term = params.academicTermId ? scope.termsById.get(params.academicTermId) : undefined;
-    const event = params.eventId ? scope.eventsById.get(params.eventId) : undefined;
-    const meeting = params.meetingId ? scope.meetingsById.get(params.meetingId) : undefined;
-    const targetUser = params.targetUserId ? scope.usersById.get(params.targetUserId) : undefined;
+    const term = academicTermId ? scope.termsById.get(academicTermId) : undefined;
+    const event = eventId ? scope.eventsById.get(eventId) : undefined;
+    const meeting = meetingId ? scope.meetingsById.get(meetingId) : undefined;
+    const targetUser = targetUserId ? scope.usersById.get(targetUserId) : undefined;
 
-    if (event && params.academicTermId && event.academicTermId !== params.academicTermId) {
+    if (event && academicTermId && event.academicTermId !== academicTermId) {
         throw new AuthorizationError(
             403,
             "FORBIDDEN",
@@ -215,7 +248,7 @@ export async function authorizeInTransaction(
         );
     }
 
-    if (meeting && params.academicTermId && meeting.academicTermId !== params.academicTermId) {
+    if (meeting && academicTermId && meeting.academicTermId !== academicTermId) {
         throw new AuthorizationError(
             403,
             "FORBIDDEN",
@@ -227,14 +260,30 @@ export async function authorizeInTransaction(
         committeeId: params.resource?.committeeId,
         taskId: params.resource?.taskId,
         ownerUserId: params.resource?.ownerUserId,
-        academicTermId: params.academicTermId,
-        termStatus: params.academicTermId ? term?.status : params.resource?.termStatus,
-        eventId: params.eventId,
-        eventStatus: params.eventId ? event?.status : params.resource?.eventStatus,
-        meetingStatus: params.meetingId ? meeting?.status : params.resource?.meetingStatus,
-        targetUserId: params.targetUserId,
+        academicTermId,
+        termStatus: academicTermId ? term?.status : params.resource?.termStatus,
+        eventId,
+        eventStatus: eventId ? event?.status : params.resource?.eventStatus,
+        meetingId,
+        meetingStatus: meetingId ? meeting?.status : params.resource?.meetingStatus,
+        targetUserId,
         targetSystemRole: targetUser?.systemRole,
         targetAccountStatus: targetUser?.accountStatus,
+    };
+
+    const baseDeps = createDrizzleAuthorizeDeps(tx);
+    const deps: AuthorizeDeps = {
+        ...baseDeps,
+        // Defer session revocation until after tx rolls back so a 1-slot pool cannot self-deadlock.
+        revokeAllUserSessions: async (userId) => {
+            onAccountHold(userId);
+        },
+        ...(targetUser?.systemRole === "MEMBER"
+            ? {
+                  isTargetActiveOfficer: async (uid, termId) =>
+                      Boolean(termId && (await baseDeps.hasActiveAppointment!(uid, termId))),
+              }
+            : {}),
     };
 
     const auth = await authorize(
@@ -245,7 +294,7 @@ export async function authorizeInTransaction(
         },
         params.permission,
         resourceContext,
-        createDrizzleAuthorizeDeps(tx, { sessionRevokeExecutor: db }),
+        deps,
     );
 
     return {
@@ -257,4 +306,30 @@ export async function authorizeInTransaction(
         meeting,
         targetUser,
     };
+}
+
+/**
+ * Runs `work` inside a `db.transaction` after locking governance rows and authorizing the actor.
+ * If authorization fails with `ACCOUNT_HOLD`, revokes all user sessions on `db` after the
+ * transaction rolls back and releases its pool connection.
+ */
+export async function runAuthorizedTransaction<T>(
+    db: Database,
+    params: AuthorizeInTransactionParams,
+    work: (tx: DbTransaction, ctx: AuthorizeInTransactionResult) => Promise<T>,
+): Promise<T> {
+    let heldActorId: string | null = null;
+    try {
+        return await db.transaction(async (tx) => {
+            const ctx = await authorizeLockedScope(tx, params, (id) => {
+                heldActorId = id;
+            });
+            return work(tx, ctx);
+        });
+    } catch (error) {
+        if (heldActorId) {
+            await revokeAllUserSessions(db, heldActorId);
+        }
+        throw error;
+    }
 }

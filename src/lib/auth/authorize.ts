@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import {
     PERMISSIONS,
     type AccountStatus,
@@ -11,6 +11,7 @@ import {
     events,
     officerAppointments,
     taskAssignees,
+    tasks,
     users,
 } from "@/db/schema";
 import { toSessionActorDto, type SessionActorDto, type UserRecordLike } from "./dto";
@@ -48,6 +49,7 @@ export interface AuthorizeResourceContext {
     meetingStatus?: "SCHEDULED" | "ONGOING" | "COMPLETED" | "CANCELLED" | null;
     academicTermId?: string;
     eventId?: string;
+    meetingId?: string;
     committeeId?: string | null;
     taskId?: string;
     ownerUserId?: string;
@@ -63,9 +65,14 @@ export interface AuthorizeDeps {
         userId: string,
         committeeId: string,
         academicTermId: string,
-        eventId?: string,
+        eventId: string,
     ) => Promise<boolean>;
-    isTaskAssignee?: (userId: string, taskId: string) => Promise<boolean>;
+    isTaskAssignee?: (
+        userId: string,
+        taskId: string,
+        academicTermId: string,
+        eventId: string | null,
+    ) => Promise<boolean>;
     isTargetActiveOfficer?: (targetUserId: string, academicTermId?: string) => Promise<boolean>;
 }
 
@@ -76,17 +83,9 @@ export interface AuthorizeSuccess {
     reason: string | null;
 }
 
-export interface CreateDrizzleAuthorizeDepsOptions {
-    sessionRevokeExecutor?: DbExecutor;
-}
-
-export function createDrizzleAuthorizeDeps(
-    executor: DbExecutor,
-    options?: CreateDrizzleAuthorizeDepsOptions,
-): AuthorizeDeps {
-    const sessionRevokeExecutor = options?.sessionRevokeExecutor ?? executor;
+export function createDrizzleAuthorizeDeps(executor: DbExecutor): AuthorizeDeps {
     return {
-        revokeAllUserSessions: (userId) => revokeAllUserSessions(sessionRevokeExecutor, userId),
+        revokeAllUserSessions: (userId) => revokeAllUserSessions(executor, userId),
 
         hasActiveAppointment: async (userId, academicTermId) => {
             const [row] = await executor
@@ -104,19 +103,18 @@ export function createDrizzleAuthorizeDeps(
         },
 
         isCommitteeHead: async (userId, committeeId, academicTermId, eventId) => {
-            const conditions = [
-                eq(eventCommittees.id, committeeId),
-                eq(eventCommittees.headUserId, userId),
-                eq(events.academicTermId, academicTermId),
-            ];
-            if (eventId) {
-                conditions.push(eq(eventCommittees.eventId, eventId));
-            }
             const [committee] = await executor
                 .select({ id: eventCommittees.id })
                 .from(eventCommittees)
                 .innerJoin(events, eq(eventCommittees.eventId, events.id))
-                .where(and(...conditions))
+                .where(
+                    and(
+                        eq(eventCommittees.id, committeeId),
+                        eq(eventCommittees.headUserId, userId),
+                        eq(events.academicTermId, academicTermId),
+                        eq(eventCommittees.eventId, eventId),
+                    ),
+                )
                 .limit(1);
             if (!committee) {
                 return false;
@@ -135,11 +133,19 @@ export function createDrizzleAuthorizeDeps(
             return Boolean(appointment);
         },
 
-        isTaskAssignee: async (userId, taskId) => {
+        isTaskAssignee: async (userId, taskId, academicTermId, eventId) => {
             const [row] = await executor
                 .select({ taskId: taskAssignees.taskId })
                 .from(taskAssignees)
-                .where(and(eq(taskAssignees.taskId, taskId), eq(taskAssignees.userId, userId)))
+                .innerJoin(tasks, eq(taskAssignees.taskId, tasks.id))
+                .where(
+                    and(
+                        eq(taskAssignees.taskId, taskId),
+                        eq(taskAssignees.userId, userId),
+                        eq(tasks.academicTermId, academicTermId),
+                        eventId === null ? isNull(tasks.eventId) : eq(tasks.eventId, eventId),
+                    ),
+                )
                 .limit(1);
             return Boolean(row);
         },
@@ -181,8 +187,11 @@ function hasMutationContext(permission: Permission, resource: AuthorizeResourceC
     const hasEvent = Boolean(resource.eventStatus);
     const hasMeeting = Boolean(resource.meetingStatus);
 
-    if ((resource.academicTermId && !resource.termStatus) ||
-        (resource.eventId && !hasEvent)) {
+    if (
+        (resource.academicTermId && !resource.termStatus) ||
+        (resource.eventId && !hasEvent) ||
+        (resource.meetingId && !hasMeeting)
+    ) {
         return false;
     }
 
@@ -356,7 +365,13 @@ export async function authorize(
         }
 
         if (permission === "committee:members:manage" || permission === "task:committee:manage" || permission === "task:review:complete") {
-            if (!resource.committeeId || !resource.academicTermId || !resource.eventStatus || !deps.isCommitteeHead) {
+            if (
+                !resource.committeeId ||
+                !resource.academicTermId ||
+                !resource.eventId ||
+                !resource.eventStatus ||
+                !deps.isCommitteeHead
+            ) {
                 throw new AuthorizationError(
                     403,
                     "COMMITTEE_HEAD_REQUIRED",
@@ -379,10 +394,21 @@ export async function authorize(
         }
 
         if (permission === "task:assignee:progress") {
-            if (!resource.taskId || !deps.isTaskAssignee) {
+            const expectedEventId = resource.eventStatus === null ? null : resource.eventId;
+            if (
+                !resource.taskId ||
+                !resource.academicTermId ||
+                expectedEventId === undefined ||
+                !deps.isTaskAssignee
+            ) {
                 throw new AuthorizationError(403, "FORBIDDEN", "Task assignee verification required.");
             }
-            const assigned = await deps.isTaskAssignee(actor.id, resource.taskId);
+            const assigned = await deps.isTaskAssignee(
+                actor.id,
+                resource.taskId,
+                resource.academicTermId,
+                expectedEventId,
+            );
             if (!assigned) {
                 throw new AuthorizationError(
                     403,

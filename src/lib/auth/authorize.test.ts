@@ -97,8 +97,19 @@ describe("authorize() 6-stage RBAC pipeline", () => {
             });
         }
 
-        // Committee Head boundary (verifies eventId is forwarded too)
         const isCommitteeHead = vi.fn(async (_uid: string, cid: string) => cid === "committee-a");
+
+        for (const perm of ["committee:members:manage", "task:committee:manage", "task:review:complete"] as const) {
+            await expect(
+                authorize(
+                    { actor: officer },
+                    perm,
+                    { ...eventContext, committeeId: "committee-a" },
+                    { isCommitteeHead },
+                ),
+            ).rejects.toMatchObject({ status: 403, code: "COMMITTEE_HEAD_REQUIRED" });
+        }
+        expect(isCommitteeHead).not.toHaveBeenCalled();
 
         await expect(
             authorize(
@@ -127,6 +138,43 @@ describe("authorize() 6-stage RBAC pipeline", () => {
             "committee-a",
             termContext.academicTermId,
             "event-1",
+        );
+
+        const isTaskAssignee = vi.fn(async () => true);
+        await expect(
+            authorize(
+                { actor: officer },
+                "task:assignee:progress",
+                { ...eventContext, taskId: "task-1" },
+                { isTaskAssignee },
+            ),
+        ).rejects.toMatchObject({ status: 403, code: "FORBIDDEN" });
+        expect(isTaskAssignee).not.toHaveBeenCalled();
+
+        await authorize(
+            { actor: officer },
+            "task:assignee:progress",
+            { ...eventContext, eventId: "event-1", taskId: "task-1" },
+            { isTaskAssignee },
+        );
+        expect(isTaskAssignee).toHaveBeenLastCalledWith(
+            officer.id,
+            "task-1",
+            termContext.academicTermId,
+            "event-1",
+        );
+
+        await authorize(
+            { actor: officer },
+            "task:assignee:progress",
+            { ...termContext, eventStatus: null, taskId: "task-2" },
+            { isTaskAssignee },
+        );
+        expect(isTaskAssignee).toHaveBeenLastCalledWith(
+            officer.id,
+            "task-2",
+            termContext.academicTermId,
+            null,
         );
     });
 
@@ -480,6 +528,23 @@ describe("authorize() 6-stage RBAC pipeline", () => {
         }
         await expect(authorize({ actor }, "checkpoint:manage", { ...eventContext, meetingStatus: "SCHEDULED" }))
             .rejects.toMatchObject({ status: 403 });
+        await expect(authorize({ actor }, "checkpoint:manage", { ...eventContext, meetingId: "meeting-1" }))
+            .rejects.toMatchObject({ status: 403 });
+        await expect(
+            authorize({ actor }, "attendance:scan", {
+                ...eventContext,
+                meetingId: "meeting-1",
+                targetUserId: "member-1",
+                targetSystemRole: "MEMBER",
+                targetAccountStatus: "ACTIVE",
+            }),
+        ).rejects.toMatchObject({ status: 403 });
+        await expect(
+            authorize({ actor, reason: "Late attendance sheet verified by committee head." }, "attendance:override", {
+                ...eventContext,
+                meetingId: "meeting-1",
+            }),
+        ).rejects.toMatchObject({ status: 403 });
         await expect(authorize({ actor }, "task:general:manage", { ...termContext, eventId: "event-1", eventStatus: null }))
             .rejects.toMatchObject({ status: 403 });
         const superAdmin = makeActor({ systemRole: "SUPER_ADMIN" });
