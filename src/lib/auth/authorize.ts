@@ -72,12 +72,21 @@ export interface AuthorizeDeps {
 export interface AuthorizeSuccess {
     actor: SessionActorDto;
     isBreakGlass: boolean;
+    isHistoricalOverride: boolean;
     reason: string | null;
 }
 
-export function createDrizzleAuthorizeDeps(executor: DbExecutor): AuthorizeDeps {
+export interface CreateDrizzleAuthorizeDepsOptions {
+    sessionRevokeExecutor?: DbExecutor;
+}
+
+export function createDrizzleAuthorizeDeps(
+    executor: DbExecutor,
+    options?: CreateDrizzleAuthorizeDepsOptions,
+): AuthorizeDeps {
+    const sessionRevokeExecutor = options?.sessionRevokeExecutor ?? executor;
     return {
-        revokeAllUserSessions: (userId) => revokeAllUserSessions(executor, userId),
+        revokeAllUserSessions: (userId) => revokeAllUserSessions(sessionRevokeExecutor, userId),
 
         hasActiveAppointment: async (userId, academicTermId) => {
             const [row] = await executor
@@ -241,6 +250,7 @@ export async function authorize(
     const rule = PERMISSIONS[permission];
     const reason = ctx.reason?.trim() || null;
     let isBreakGlass = false;
+    let isHistoricalOverride = false;
 
     if (rule.nativeRoles.includes(actor.systemRole)) {
         // Allowed natively at Layer 1
@@ -277,31 +287,32 @@ export async function authorize(
             resource.meetingStatus === "COMPLETED" || resource.meetingStatus === "CANCELLED";
 
         if (isTermLocked || isEventLocked || isMeetingLocked) {
-            if (!isBreakGlass && actor.systemRole === "SUPER_ADMIN" && ctx.breakGlass === true) {
-                if (!reason || reason.length < 10) {
-                    throw new AuthorizationError(
-                        400,
-                        "BREAK_GLASS_REASON_REQUIRED",
-                        "SUPER_ADMIN break-glass override requires break_glass: true and a reason of at least 10 characters.",
-                    );
-                }
-                isBreakGlass = true;
+            const isPermanentLock =
+                resource.eventStatus === "REJECTED" ||
+                resource.meetingStatus === "CANCELLED" ||
+                !rule.allowHistoricalOverride;
+
+            if (isPermanentLock) {
+                throw new AuthorizationError(
+                    409,
+                    "RESOURCE_LOCKED",
+                    "Record is permanently locked and cannot be modified.",
+                );
             }
 
-            const allowHistoricalExecOverride =
-                Boolean(rule.allowExecutiveHistoricalOverride) &&
-                actor.systemRole === "EXECUTIVE" &&
-                Boolean(reason && reason.length >= 10) &&
-                resource.eventStatus !== "REJECTED" &&
-                resource.meetingStatus !== "CANCELLED";
+            const allowExecHistorical =
+                actor.systemRole === "EXECUTIVE" && Boolean(reason && reason.length >= 10);
+            const allowSuperAdminHistorical = actor.systemRole === "SUPER_ADMIN" && isBreakGlass;
 
-            if (!isBreakGlass && !allowHistoricalExecOverride) {
+            if (!allowExecHistorical && !allowSuperAdminHistorical) {
                 throw new AuthorizationError(
                     409,
                     "RESOURCE_LOCKED",
                     "Record is locked because its term, event, or meeting is closed or completed.",
                 );
             }
+
+            isHistoricalOverride = true;
         }
         if (!hasMutationContext(permission, resource)) {
             throw new AuthorizationError(403, "FORBIDDEN", "Required lifecycle context is missing or inconsistent.");
@@ -417,6 +428,7 @@ export async function authorize(
     return {
         actor: toSessionActorDto(actor),
         isBreakGlass,
+        isHistoricalOverride,
         reason,
     };
 }

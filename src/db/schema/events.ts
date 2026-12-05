@@ -50,8 +50,16 @@ export const events = pgTable(
             sql`${t.status} <> 'PUBLISHED' OR (${t.publishedBy} IS NOT NULL AND ${t.publishedAt} IS NOT NULL)`,
         ),
         check(
+            "events_publication_content_chk",
+            sql`${t.status} NOT IN ('PUBLISHED', 'COMPLETED') OR (${t.venue} IS NOT NULL AND ${t.venue} ~ '[^[:space:]\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\uFEFF]' AND ${t.publicSummary} IS NOT NULL AND ${t.publicSummary} ~ '[^[:space:]\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\uFEFF]')`,
+        ),
+        check(
             "events_completed_meta_chk",
             sql`${t.status} <> 'COMPLETED' OR (${t.completedBy} IS NOT NULL AND ${t.completedAt} IS NOT NULL)`,
+        ),
+        check(
+            "events_completed_published_meta_chk",
+            sql`${t.status} <> 'COMPLETED' OR (${t.publishedBy} IS NOT NULL AND ${t.publishedAt} IS NOT NULL)`,
         ),
         unique("events_term_slug_uq").on(t.academicTermId, t.slug),
         index("events_term_status_idx").on(t.academicTermId, t.status),

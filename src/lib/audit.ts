@@ -45,6 +45,7 @@ export interface WriteAuditLogInput {
     reason?: string | null;
     ipAddress?: string | null;
     breakGlass?: boolean;
+    historicalOverride?: boolean;
 }
 
 export async function writeAuditLog(executor: DbExecutor, entry: WriteAuditLogInput) {
@@ -53,14 +54,18 @@ export async function writeAuditLog(executor: DbExecutor, entry: WriteAuditLogIn
     if (entry.breakGlass && (!trimmedReason || trimmedReason.length < 10)) {
         throw new Error("Break-glass audit entries require a reason of at least 10 characters.");
     }
+    if (entry.historicalOverride && (!trimmedReason || trimmedReason.length < 10)) {
+        throw new Error("Historical override audit entries require a reason of at least 10 characters.");
+    }
 
     const beforeState = redactAuditState(entry.beforeState);
     let afterState = redactAuditState(entry.afterState);
 
-    if (entry.breakGlass) {
+    if (entry.breakGlass || entry.historicalOverride) {
         afterState = {
             ...(afterState ?? {}),
-            break_glass: true,
+            ...(entry.breakGlass ? { break_glass: true } : {}),
+            ...(entry.historicalOverride ? { historical_override: true } : {}),
         };
     }
 

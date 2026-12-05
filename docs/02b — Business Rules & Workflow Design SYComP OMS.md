@@ -17,7 +17,7 @@ These rules apply globally across every module and must be enforced at the servi
   2. Global System Tier (`Super Admin` -> `Executive` -> `Officer` -> `Member`).
   3. Event-Scoped Context (`Committee Head` grants scoped write permissions strictly inside that specific committee).
 * **`BR-SYS-04` (Mandatory Audit Trail):** Every state transition, approval, override, attendance edit, account status change, or role change writes an append-only audit entry containing `actor_id`, `action`, `entity_type`, `entity_id`, `before_state`, `after_state`, optional/mandatory `reason`, and `timestamp`.
-* **`BR-SYS-05` (Historical Immutability):** Once an Academic Term is `Closed` or an Event/Meeting is `Completed`, operational mutations (tasks, committees, attendance scans) are locked. Only a `Super Admin` or `Executive` override with a logged audit reason may correct historical attendance or archive metadata.
+* **`BR-SYS-05` (Historical Immutability):** Once an Academic Term is `Closed` or an Event/Meeting is `Completed`, operational mutations (tasks, committees, checkpoints, attendance scans, documents, announcements, and term/appointment governance) are locked. In v1, historical corrections are explicitly allowlisted to `attendance:override` on existing checkpoints of `Completed` events/meetings and `Closed` terms (requiring an `Executive` reason of at least 10 characters, or an audited `Super Admin` break-glass override with `break_glass: true` and a 10+ character reason); archive-metadata edits are deferred. `Rejected` events, `Cancelled` meetings, and `Closed`-term `officer_appointments` are permanently non-overridable.
 
 ---
 

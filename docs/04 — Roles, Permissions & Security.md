@@ -45,7 +45,7 @@ SYComP OMS evaluates authorization in strict sequential order (`BR-SYS-03`):
 * **Native System Custody:** `SUPER_ADMIN` holds exclusive authority over academic term creation/activation/closure (`BR-TERM-01`), bulk masterlist provisioning (`FR-AUTH-01`), account lifecycle transitions (`ACTIVE`/`NEEDS_REVIEW`/`DISABLED`), officer appointment management (`FR-ORG-02`), administrative password resets (`BR-ACCT-03`), and system configuration.
 
 
-* **Universal Break-Glass Override (`BG`):** `SUPER_ADMIN` is permitted direct break-glass override access across all operational modules (event approvals/publishing, committee management, tasks, meetings, attendance checkpoints/overrides, document approvals, and announcements) as well as locked historical records (`BR-SYS-05`).
+* **Scoped Break-Glass Override (`BG`):** `SUPER_ADMIN` is permitted audited break-glass override access across active operational modules (event approvals/publishing, committee management, tasks, meetings, attendance checkpoints/overrides, document approvals, and announcements) as well as the explicit v1 historical allowlist (`attendance:override` on `COMPLETED` events/meetings and `CLOSED` terms, per `BR-SYS-05`). Break-glass **never** bypasses permanent non-overridable locks (`REJECTED` events, `CANCELLED` meetings, `CLOSED`-term `officer_appointments`, or non-allowlisted operational/governance mutations on frozen records).
 
 
 * **Mandatory Safeguards on Break-Glass Actions:**
@@ -141,10 +141,12 @@ SYComP OMS evaluates authorization in strict sequential order (`BR-SYS-03`):
 
 Even when a user passes role checks, the service layer enforces lifecycle locks:
 
-* **`academic_terms.status = 'CLOSED'`:** All term-scoped tables become strictly read-only. Modifications require an audited `SUPER_ADMIN` break-glass or `EXECUTIVE` historical correction with a mandatory `reason`.
-* **`events.status = 'COMPLETED'`:** Locks `event_committees`, `event_committee_members`, `tasks`, `task_assignees`, `attendance_checkpoints`, and QR scanning for that event.
-* **`meetings.status = 'COMPLETED'` or `'CANCELLED'`:** Locks meeting metadata, minutes edits, and checkpoint scans.
-* **`events.status = 'REJECTED'`:** Permanently read-only historical record.
+* **Explicit v1 Historical Allowlist (`attendance:override` only):** On `CLOSED` academic terms, `COMPLETED` events, and `COMPLETED` meetings, only `attendance:override` (modifying existing checkpoint attendance records) is permitted — either natively by `EXECUTIVE` with a mandatory `reason` ($\ge 10$ characters, tagged `historical_override: true` in `audit_logs`) or by `SUPER_ADMIN` via break-glass (`break_glass: true`, `reason` $\ge 10$ characters, tagged both `break_glass: true` and `historical_override: true`). Archive-metadata edits are deferred.
+* **Permanent Non-Overridable Locks (HTTP `409 RESOURCE_LOCKED`, even for `SUPER_ADMIN` break-glass):**
+  * `academic_terms.status = 'CLOSED'`: freezes `term:manage`, `appointment:manage`, `masterlist:import`, `event:proposal:create`, `document:upload`, `announcement:publish`, and all operational mutations outside the explicit `attendance:override` allowlist.
+  * `events.status = 'COMPLETED'`: permanently locks `event_committees`, `event_committee_members`, `tasks`, `task_assignees`, `attendance_checkpoints`, `documents`, event lifecycle mutations, and QR `attendance:scan` for that event.
+  * `meetings.status = 'COMPLETED'`: permanently locks meeting metadata, minutes edits, `attendance_checkpoints`, and QR `attendance:scan`.
+  * `events.status = 'REJECTED'` and `meetings.status = 'CANCELLED'`: permanently read-only across all mutations, including `attendance:override`.
 
 
 
@@ -243,9 +245,10 @@ Incoming Request
   │       └─ Otherwise ────────────────────────────────────────────────► 403 Forbidden
   │
   ├─► 4. Temporal & State Lock Check (BR-SYS-05)
-  │       └─ Term CLOSED / Event COMPLETED / Meeting COMPLETED
-  │            ├─ Audited override allowed & reason present ───────────► Continue
-  │            └─ Otherwise ───────────────────────────────────────────► 409 Conflict
+  │       └─ Term CLOSED / Event COMPLETED|REJECTED / Meeting COMPLETED|CANCELLED
+  │            ├─ Permanent lock (REJECTED/CANCELLED or non-allowlisted) ──► 409 Conflict
+  │            ├─ Allowlisted (`attendance:override`) + valid override ───► Continue (Tag historical_override)
+  │            └─ Otherwise ─────────────────────────────────────────────► 409 Conflict
   │
   ├─► 5. Contextual & Resource-Level Check (BR-SYS-03 Step 3)
   │       ├─ Member portal query: enforce WHERE user_id = actor.id
@@ -398,7 +401,7 @@ Every high-impact mutation writes an immutable `audit_logs` record inside the sa
 | `EVENT_PUBLISHED` / `EVENT_UNPUBLISHED` / `EVENT_COMPLETED` | `EXECUTIVE` | Break-Glass | **Yes** *(Unpublish/BG)* | `status`, timestamps, `break_glass` |
 | `COMMITTEE_CREATED` / `COMMITTEE_HEAD_ASSIGNED` | `EXECUTIVE` | Break-Glass | **Yes** *(BG only)* | `committee_id`, old/new `head_user_id`, `break_glass` |
 | `CHECKPOINT_CREATED` / `CHECKPOINT_STATE_CHANGED` | `EXECUTIVE` | Break-Glass | **Yes** *(BG only)* | `checkpoint_id`, `audience_scope`, `status`, `break_glass` |
-| `ATTENDANCE_MANUAL_CREATED` / `ATTENDANCE_OVERRIDDEN` | `EXECUTIVE` | Break-Glass | **Yes** | `checkpoint_id`, `user_id`, before/after `status`, `break_glass` |
+| `ATTENDANCE_MANUAL_CREATED` / `ATTENDANCE_OVERRIDDEN` | `EXECUTIVE` | Break-Glass | **Yes** | `checkpoint_id`, `user_id`, before/after `status`, `break_glass`, `historical_override` |
 | `DOCUMENT_APPROVED` / `DOCUMENT_ARCHIVED` | `EXECUTIVE` | Break-Glass | **Yes** *(BG only)* | `document_id`, before/after `status`, `break_glass` |
 | `ANNOUNCEMENT_PUBLISHED` / `ANNOUNCEMENT_ARCHIVED` | `EXECUTIVE` | Break-Glass | **Yes** *(BG only)* | `announcement_id`, `audience`, `status`, `break_glass` |
 | `MEETING_CANCELLED` / `MEETING_COMPLETED` | `EXECUTIVE` | Break-Glass | **Yes** *(Cancel/BG)* | `meeting_id`, before/after `status`, `break_glass`

@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -20,7 +22,9 @@ import {
     verificationTokens,
 } from "./schema";
 import { seedDatabase } from "./seed";
+import { writeAuditLog } from "@/lib/audit";
 import { authorize, createDrizzleAuthorizeDeps } from "@/lib/auth/authorize";
+import { authorizeInTransaction, lockGovernanceScope } from "@/lib/auth/tx-guards";
 import { consumeVerificationOtp, issueVerificationOtp } from "@/lib/auth/otp";
 import { hashPassword, normalizeDefaultPassword, verifyPassword } from "@/lib/auth/password";
 import {
@@ -729,6 +733,8 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
                             title: "Term 1 Event 1",
                             slug: `t1e1-${randomUUID().slice(0, 6)}`,
                             descriptionHtml: "<p>1</p>",
+                            venue: "HNU Main Auditorium",
+                            publicSummary: "Term 1 opening assembly.",
                             startAt: new Date("2027-02-01T08:00:00Z"),
                             endAt: new Date("2027-02-01T12:00:00Z"),
                             status: "PUBLISHED",
@@ -741,6 +747,8 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
                             title: "Term 1 Event 2",
                             slug: `t1e2-${randomUUID().slice(0, 6)}`,
                             descriptionHtml: "<p>2</p>",
+                            venue: "CCS AVR",
+                            publicSummary: "Term 1 technical workshop.",
                             startAt: new Date("2027-02-02T08:00:00Z"),
                             endAt: new Date("2027-02-02T12:00:00Z"),
                             status: "PUBLISHED",
@@ -753,6 +761,8 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
                             title: "Term 2 Event",
                             slug: `t2e1-${randomUUID().slice(0, 6)}`,
                             descriptionHtml: "<p>3</p>",
+                            venue: "Online (Zoom)",
+                            publicSummary: "Term 2 general orientation.",
                             startAt: new Date("2027-07-01T08:00:00Z"),
                             endAt: new Date("2027-07-01T12:00:00Z"),
                             status: "PUBLISHED",
@@ -987,6 +997,783 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
             if (created) {
                 await conn.client.unsafe(`DROP DATABASE "${databaseName}" WITH (FORCE)`);
             }
+        }
+    }, 60_000);
+
+    it("enforces WP05 event publication content and completed metadata checks across fresh and upgraded databases", async () => {
+        const applyMigrationFile = async (client: DbConnection["client"], fileName: string) => {
+            const sqlText = readFileSync(join(process.cwd(), "drizzle", fileName), "utf8");
+            const statements = sqlText
+                .split("--> statement-breakpoint")
+                .map((s) => s.trim())
+                .filter(Boolean);
+            for (const stmt of statements) {
+                await client.unsafe(stmt);
+            }
+        };
+
+        const withDisposableDb = async (prefix: string, run: (dbUrl: string) => Promise<void>) => {
+            const databaseName = `${prefix}_${randomUUID().replaceAll("-", "")}`;
+            const url = new URL(directUrl!);
+            url.pathname = `/${databaseName}`;
+            let created = false;
+            try {
+                await conn.client.unsafe(`CREATE DATABASE "${databaseName}"`);
+                created = true;
+                await run(url.toString());
+            } finally {
+                if (created) {
+                    await conn.client.unsafe(`DROP DATABASE "${databaseName}" WITH (FORCE)`);
+                }
+            }
+        };
+
+        // 1. Fresh migration + positive/negative INSERT and UPDATE checks
+        await withDisposableDb("sycomp_wp05", async (dbUrl) => {
+            const testConn = createDb(dbUrl, { max: 1 });
+            try {
+                await migrate(testConn.db, { migrationsFolder: "./drizzle" });
+                const pwHash = await hashPassword("TestPass1234!");
+                const [exec] = await testConn.db
+                    .insert(users)
+                    .values({
+                        studentIdNumber: "WP05-01",
+                        firstName: "Pub",
+                        lastName: "Check",
+                        fullName: "Pub Check",
+                        passwordHash: pwHash,
+                        systemRole: "EXECUTIVE",
+                    })
+                    .returning();
+                const [term] = await testConn.db
+                    .insert(academicTerms)
+                    .values({
+                        code: "WP05-T1",
+                        name: "WP05 Term 1",
+                        startDate: "2027-01-01",
+                        endDate: "2027-05-01",
+                        status: "ACTIVE",
+                        createdBy: exec.id,
+                    })
+                    .returning();
+
+                const baseDates = {
+                    startAt: new Date("2027-02-01T08:00:00Z"),
+                    endAt: new Date("2027-02-01T12:00:00Z"),
+                };
+                const now = new Date("2027-01-15T00:00:00Z");
+
+                // Pre-publication statuses allow NULL venue & publicSummary
+                for (const status of ["DRAFT", "PENDING_REVIEW", "NEEDS_REVISION", "REJECTED", "APPROVED"] as const) {
+                    const [inserted] = await testConn.db
+                        .insert(events)
+                        .values({
+                            academicTermId: term.id,
+                            title: `Event ${status}`,
+                            slug: `ev-${status.toLowerCase()}`,
+                            descriptionHtml: "<p>Desc</p>",
+                            venue: null,
+                            publicSummary: null,
+                            status,
+                            createdBy: exec.id,
+                            ...baseDates,
+                        })
+                        .returning();
+                    expect(inserted.status).toBe(status);
+                }
+
+                // Positive PUBLISHED and COMPLETED
+                const [pubEv] = await testConn.db
+                    .insert(events)
+                    .values({
+                        academicTermId: term.id,
+                        title: "Valid Published",
+                        slug: "valid-published",
+                        descriptionHtml: "<p>Pub</p>",
+                        venue: "Main Hall",
+                        publicSummary: "Open to all BSCS and BSIT students.",
+                        status: "PUBLISHED",
+                        publishedBy: exec.id,
+                        publishedAt: now,
+                        createdBy: exec.id,
+                        ...baseDates,
+                    })
+                    .returning();
+                expect(pubEv.status).toBe("PUBLISHED");
+
+                const [compEv] = await testConn.db
+                    .update(events)
+                    .set({ status: "COMPLETED", completedBy: exec.id, completedAt: now })
+                    .where(eq(events.id, pubEv.id))
+                    .returning();
+                expect(compEv.status).toBe("COMPLETED");
+
+                // Negative INSERT & UPDATE for blank / Unicode-whitespace venue & publicSummary
+                const invalidStrings = [null, "", "   ", "\t\n", "\u00A0"] as const;
+                for (const targetStatus of ["PUBLISHED", "COMPLETED"] as const) {
+                    for (const bad of invalidStrings) {
+                        for (const field of ["venue", "publicSummary"] as const) {
+                            await expect(
+                                testConn.db.insert(events).values({
+                                    academicTermId: term.id,
+                                    title: "Bad Insert",
+                                    slug: `bad-ins-${randomUUID().slice(0, 8)}`,
+                                    descriptionHtml: "<p>Bad</p>",
+                                    venue: field === "venue" ? bad : "Main Hall",
+                                    publicSummary: field === "publicSummary" ? bad : "Valid summary.",
+                                    status: targetStatus,
+                                    publishedBy: exec.id,
+                                    publishedAt: now,
+                                    completedBy: targetStatus === "COMPLETED" ? exec.id : null,
+                                    completedAt: targetStatus === "COMPLETED" ? now : null,
+                                    createdBy: exec.id,
+                                    ...baseDates,
+                                }),
+                            ).rejects.toThrow();
+
+                            await expect(
+                                testConn.db
+                                    .update(events)
+                                    .set({
+                                        status: targetStatus,
+                                        venue: field === "venue" ? bad : "Main Hall",
+                                        publicSummary: field === "publicSummary" ? bad : "Valid summary.",
+                                        publishedBy: exec.id,
+                                        publishedAt: now,
+                                        completedBy: targetStatus === "COMPLETED" ? exec.id : null,
+                                        completedAt: targetStatus === "COMPLETED" ? now : null,
+                                    })
+                                    .where(eq(events.id, compEv.id)),
+                            ).rejects.toThrow();
+                        }
+                    }
+                }
+
+                // Negative INSERT & UPDATE for COMPLETED missing publishedBy or publishedAt
+                for (const missingField of ["publishedBy", "publishedAt"] as const) {
+                    await expect(
+                        testConn.db.insert(events).values({
+                            academicTermId: term.id,
+                            title: "Missing Pub Meta",
+                            slug: `bad-meta-${randomUUID().slice(0, 8)}`,
+                            descriptionHtml: "<p>Bad</p>",
+                            venue: "Main Hall",
+                            publicSummary: "Valid summary.",
+                            status: "COMPLETED",
+                            publishedBy: missingField === "publishedBy" ? null : exec.id,
+                            publishedAt: missingField === "publishedAt" ? null : now,
+                            completedBy: exec.id,
+                            completedAt: now,
+                            createdBy: exec.id,
+                            ...baseDates,
+                        }),
+                    ).rejects.toThrow();
+
+                    await expect(
+                        testConn.db
+                            .update(events)
+                            .set({
+                                [missingField]: null,
+                            })
+                            .where(eq(events.id, compEv.id)),
+                    ).rejects.toThrow();
+                }
+            } finally {
+                await testConn.client.end({ timeout: 5 });
+            }
+        });
+
+        // 2. Populated compatible upgrade succeeds without mutating pre-existing rows
+        await withDisposableDb("sycomp_wp05_compat", async (dbUrl) => {
+            const testConn = createDb(dbUrl, { max: 1 });
+            try {
+                await applyMigrationFile(testConn.client, "0000_lush_the_fury.sql");
+                await applyMigrationFile(testConn.client, "0001_security_hardening.sql");
+                const pwHash = await hashPassword("TestPass1234!");
+                const [exec] = await testConn.db
+                    .insert(users)
+                    .values({
+                        studentIdNumber: "WP05-C1",
+                        firstName: "Compat",
+                        lastName: "User",
+                        fullName: "Compat User",
+                        passwordHash: pwHash,
+                        systemRole: "EXECUTIVE",
+                    })
+                    .returning();
+                const [term] = await testConn.db
+                    .insert(academicTerms)
+                    .values({
+                        code: "WP05-TC",
+                        name: "WP05 Compat Term",
+                        startDate: "2027-01-01",
+                        endDate: "2027-05-01",
+                        status: "ACTIVE",
+                        createdBy: exec.id,
+                    })
+                    .returning();
+                const now = new Date("2027-01-15T00:00:00Z");
+                await testConn.db.insert(events).values([
+                    {
+                        academicTermId: term.id,
+                        title: "Draft Row",
+                        slug: "draft-row",
+                        descriptionHtml: "<p>D</p>",
+                        status: "DRAFT",
+                        createdBy: exec.id,
+                        startAt: new Date("2027-02-01T08:00:00Z"),
+                        endAt: new Date("2027-02-01T10:00:00Z"),
+                    },
+                    {
+                        academicTermId: term.id,
+                        title: "Published Row",
+                        slug: "published-row",
+                        descriptionHtml: "<p>P</p>",
+                        venue: "Room 301",
+                        publicSummary: "Compatible published event.",
+                        status: "PUBLISHED",
+                        publishedBy: exec.id,
+                        publishedAt: now,
+                        createdBy: exec.id,
+                        startAt: new Date("2027-02-02T08:00:00Z"),
+                        endAt: new Date("2027-02-02T10:00:00Z"),
+                    },
+                    {
+                        academicTermId: term.id,
+                        title: "Completed Row",
+                        slug: "completed-row",
+                        descriptionHtml: "<p>C</p>",
+                        venue: "Gymnasium",
+                        publicSummary: "Compatible completed event.",
+                        status: "COMPLETED",
+                        publishedBy: exec.id,
+                        publishedAt: now,
+                        completedBy: exec.id,
+                        completedAt: now,
+                        createdBy: exec.id,
+                        startAt: new Date("2027-02-03T08:00:00Z"),
+                        endAt: new Date("2027-02-03T10:00:00Z"),
+                    },
+                ]);
+
+                await applyMigrationFile(testConn.client, "0002_next_magma.sql");
+                const rows = await testConn.db.select().from(events);
+                expect(rows).toHaveLength(3);
+            } finally {
+                await testConn.client.end({ timeout: 5 });
+            }
+        });
+
+        // 3. Incompatible existing rows fail closed without silent backfill
+        for (const [scenario, prefix] of [
+            ["whitespace_published", "sycomp_wp05_ws"],
+            ["missing_pub_meta_completed", "sycomp_wp05_meta"],
+        ] as const) {
+            await withDisposableDb(prefix, async (dbUrl) => {
+                const testConn = createDb(dbUrl, { max: 1 });
+                try {
+                    await applyMigrationFile(testConn.client, "0000_lush_the_fury.sql");
+                    await applyMigrationFile(testConn.client, "0001_security_hardening.sql");
+                    const pwHash = await hashPassword("TestPass1234!");
+                    const [exec] = await testConn.db
+                        .insert(users)
+                        .values({
+                            studentIdNumber: "WP05-INC",
+                            firstName: "Incompat",
+                            lastName: "User",
+                            fullName: "Incompat User",
+                            passwordHash: pwHash,
+                            systemRole: "EXECUTIVE",
+                        })
+                        .returning();
+                    const [term] = await testConn.db
+                        .insert(academicTerms)
+                        .values({
+                            code: "WP05-TI",
+                            name: "WP05 Incompat Term",
+                            startDate: "2027-01-01",
+                            endDate: "2027-05-01",
+                            status: "ACTIVE",
+                            createdBy: exec.id,
+                        })
+                        .returning();
+                    const now = new Date("2027-01-15T00:00:00Z");
+
+                    const [badRow] = await testConn.db
+                        .insert(events)
+                        .values(
+                            scenario === "whitespace_published"
+                                ? {
+                                      academicTermId: term.id,
+                                      title: "Bad Published",
+                                      slug: "bad-published",
+                                      descriptionHtml: "<p>Bad</p>",
+                                      venue: "\u00A0  ",
+                                      publicSummary: "Has summary",
+                                      status: "PUBLISHED",
+                                      publishedBy: exec.id,
+                                      publishedAt: now,
+                                      createdBy: exec.id,
+                                      startAt: new Date("2027-02-01T08:00:00Z"),
+                                      endAt: new Date("2027-02-01T10:00:00Z"),
+                                  }
+                                : {
+                                      academicTermId: term.id,
+                                      title: "Bad Completed",
+                                      slug: "bad-completed",
+                                      descriptionHtml: "<p>Bad</p>",
+                                      venue: "Main Hall",
+                                      publicSummary: "Has summary",
+                                      status: "COMPLETED",
+                                      publishedBy: null,
+                                      publishedAt: null,
+                                      completedBy: exec.id,
+                                      completedAt: now,
+                                      createdBy: exec.id,
+                                      startAt: new Date("2027-02-01T08:00:00Z"),
+                                      endAt: new Date("2027-02-01T10:00:00Z"),
+                                  },
+                        )
+                        .returning();
+
+                    let migrationErr: unknown;
+                    try {
+                        await applyMigrationFile(testConn.client, "0002_next_magma.sql");
+                    } catch (err) {
+                        migrationErr = err;
+                    }
+                    expect(migrationErr).toBeDefined();
+                    expect((migrationErr as { code?: string })?.code).toBe("23514");
+
+                    // Existing row remains untouched
+                    const [afterRow] = await testConn.db
+                        .select()
+                        .from(events)
+                        .where(eq(events.id, badRow.id));
+                    expect(afterRow.venue).toBe(badRow.venue);
+                    expect(afterRow.publishedAt).toEqual(badRow.publishedAt);
+                } finally {
+                    await testConn.client.end({ timeout: 5 });
+                }
+            });
+        }
+    }, 60_000);
+
+    it("serializes WP02 governance transactions across connections with durable ACCOUNT_HOLD revocation and atomic audit rollbacks", async () => {
+        const databaseName = `sycomp_wp02_${randomUUID().replaceAll("-", "")}`;
+        const url = new URL(directUrl!);
+        url.pathname = `/${databaseName}`;
+        let created = false;
+        const connections: DbConnection[] = [];
+        const errors: unknown[] = [];
+
+        try {
+            await conn.client.unsafe(`CREATE DATABASE "${databaseName}"`);
+            created = true;
+            const a = createDb(url.toString(), { max: 1 });
+            connections.push(a);
+            // max: 2 so Connection B keeps one slot for out-of-tx session revocation while tx holds a slot.
+            const b = createDb(url.toString(), { max: 2 });
+            connections.push(b);
+            await migrate(a.db, { migrationsFolder: "./drizzle" });
+
+            const [{ pid: aPid }] = await a.client<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+
+            async function orderedWithTxPid<T, U>(
+                first: (tx: DbTransaction) => Promise<T>,
+                second: (tx: DbTransaction) => Promise<U>,
+            ): Promise<[T, U]> {
+                let pending: Promise<PromiseSettledResult<U>> | undefined;
+                let settled = false;
+                let bTxPid: number | undefined;
+                try {
+                    const firstResult = await a.db.transaction(async (tx) => {
+                        await tx.execute(sql`SET LOCAL statement_timeout = '10s'`);
+                        const result = await first(tx);
+                        pending = b.db
+                            .transaction(async (other) => {
+                                await other.execute(sql`SET LOCAL statement_timeout = '10s'`);
+                                const [pidRow] = await other.execute<{ pid: number }>(
+                                    sql`SELECT pg_backend_pid() AS pid`,
+                                );
+                                bTxPid = pidRow.pid;
+                                return second(other);
+                            })
+                            .then(
+                                (value): PromiseSettledResult<U> => {
+                                    settled = true;
+                                    return { status: "fulfilled", value };
+                                },
+                                (reason): PromiseSettledResult<U> => {
+                                    settled = true;
+                                    return { status: "rejected", reason };
+                                },
+                            );
+
+                        const deadline = Date.now() + 5_000;
+                        while (Date.now() < deadline && !settled) {
+                            if (bTxPid !== undefined) {
+                                const [row] = await conn.client<{ blocked: boolean }[]>`
+                                    SELECT ${aPid}::int = ANY(pg_blocking_pids(${bTxPid}::int)) AS blocked
+                                `;
+                                if (row.blocked) {
+                                    return result;
+                                }
+                            }
+                            await new Promise((resolve) => setTimeout(resolve, 10));
+                        }
+                        throw new Error("Expected governance row lock serialization was not observed.");
+                    });
+                    const secondResult = await pending!;
+                    if (secondResult.status === "rejected") {
+                        throw secondResult.reason;
+                    }
+                    return [firstResult, secondResult.value];
+                } finally {
+                    await pending;
+                }
+            }
+
+            const pwHash = await hashPassword("TestPass1234!");
+            const [admin, exec, officer, headOfficer] = await a.db
+                .insert(users)
+                .values([
+                    {
+                        studentIdNumber: "WP02-A",
+                        firstName: "Admin",
+                        lastName: "One",
+                        fullName: "Admin One",
+                        passwordHash: pwHash,
+                        systemRole: "SUPER_ADMIN",
+                    },
+                    {
+                        studentIdNumber: "WP02-E",
+                        firstName: "Exec",
+                        lastName: "One",
+                        fullName: "Exec One",
+                        passwordHash: pwHash,
+                        systemRole: "EXECUTIVE",
+                    },
+                    {
+                        studentIdNumber: "WP02-O",
+                        firstName: "Officer",
+                        lastName: "One",
+                        fullName: "Officer One",
+                        passwordHash: pwHash,
+                        systemRole: "OFFICER",
+                    },
+                    {
+                        studentIdNumber: "WP02-H",
+                        firstName: "Head",
+                        lastName: "One",
+                        fullName: "Head One",
+                        passwordHash: pwHash,
+                        systemRole: "OFFICER",
+                    },
+                ])
+                .returning();
+
+            const [term1, term2] = await a.db
+                .insert(academicTerms)
+                .values([
+                    {
+                        code: "WP02-T1",
+                        name: "WP02 Term 1",
+                        startDate: "2027-01-01",
+                        endDate: "2027-05-01",
+                        status: "ACTIVE",
+                        createdBy: admin.id,
+                    },
+                    {
+                        code: "WP02-T2",
+                        name: "WP02 Term 2",
+                        startDate: "2027-06-01",
+                        endDate: "2027-10-01",
+                        status: "DRAFT",
+                        createdBy: admin.id,
+                    },
+                ])
+                .returning();
+
+            await a.db.insert(officerAppointments).values([
+                {
+                    userId: officer.id,
+                    academicTermId: term1.id,
+                    positionTitle: "Officer",
+                    grantedSystemRole: "OFFICER",
+                    isCurrent: true,
+                    appointedBy: admin.id,
+                },
+                {
+                    userId: headOfficer.id,
+                    academicTermId: term1.id,
+                    positionTitle: "Committee Lead",
+                    grantedSystemRole: "OFFICER",
+                    isCurrent: true,
+                    appointedBy: admin.id,
+                },
+            ]);
+
+            const [ev] = await a.db
+                .insert(events)
+                .values({
+                    academicTermId: term1.id,
+                    title: "Published Governance Event",
+                    slug: "gov-event",
+                    descriptionHtml: "<p>Gov</p>",
+                    venue: "Auditorium",
+                    publicSummary: "Governance concurrency check.",
+                    startAt: new Date("2027-02-01T08:00:00Z"),
+                    endAt: new Date("2027-02-01T12:00:00Z"),
+                    status: "PUBLISHED",
+                    publishedBy: exec.id,
+                    publishedAt: new Date("2027-01-20T08:00:00Z"),
+                    createdBy: exec.id,
+                })
+                .returning();
+
+            const [committee] = await a.db
+                .insert(eventCommittees)
+                .values({
+                    eventId: ev.id,
+                    name: "Programs",
+                    headUserId: headOfficer.id,
+                    createdBy: exec.id,
+                })
+                .returning();
+
+            // 1. Event completion (FOR UPDATE) blocks child committee creation (FOR SHARE + authorizeInTransaction)
+            await expect(
+                orderedWithTxPid(
+                    async (tx) => {
+                        await lockGovernanceScope(tx, {
+                            academicTerms: [{ id: term1.id, mode: "share" }],
+                            events: [{ id: ev.id, mode: "update" }],
+                        });
+                        await tx
+                            .update(events)
+                            .set({ status: "COMPLETED", completedBy: exec.id, completedAt: new Date() })
+                            .where(eq(events.id, ev.id));
+                    },
+                    async (tx) => {
+                        await authorizeInTransaction(b.db, tx, {
+                            actorUserId: exec.id,
+                            permission: "committee:manage",
+                            academicTermId: term1.id,
+                            eventId: ev.id,
+                        });
+                        await tx.insert(eventCommittees).values({
+                            eventId: ev.id,
+                            name: "Late Committee",
+                            headUserId: officer.id,
+                            createdBy: exec.id,
+                        });
+                    },
+                ),
+            ).rejects.toMatchObject({ status: 409, code: "RESOURCE_LOCKED" });
+            expect(await a.db.select().from(eventCommittees).where(eq(eventCommittees.eventId, ev.id))).toHaveLength(1);
+
+            // 2. Officer appointment end + role downgrade blocks contextual Committee Head write
+            await expect(
+                orderedWithTxPid(
+                    async (tx) => {
+                        await lockGovernanceScope(tx, {
+                            users: [{ id: headOfficer.id, mode: "update" }],
+                        });
+                        await tx
+                            .update(officerAppointments)
+                            .set({ isCurrent: false, endedAt: new Date() })
+                            .where(
+                                and(
+                                    eq(officerAppointments.userId, headOfficer.id),
+                                    eq(officerAppointments.academicTermId, term1.id),
+                                ),
+                            );
+                        await tx
+                            .update(users)
+                            .set({ systemRole: "MEMBER" })
+                            .where(eq(users.id, headOfficer.id));
+                    },
+                    async (tx) => {
+                        await authorizeInTransaction(b.db, tx, {
+                            actorUserId: headOfficer.id,
+                            permission: "task:committee:manage",
+                            academicTermId: term1.id,
+                            eventId: ev.id,
+                            resource: { committeeId: committee.id },
+                        });
+                    },
+                ),
+            ).rejects.toMatchObject({ status: 403, code: "FORBIDDEN" });
+
+            // 3. Account disable blocks operational write AND durably revokes sessions outside rolled-back tx
+            const officerSession = await createSession(a.db, {
+                userId: officer.id,
+                roleTierSnapshot: officer.systemRole,
+            });
+            expect(await getSessionFromToken(a.db, officerSession.token)).not.toBeNull();
+
+            await expect(
+                orderedWithTxPid(
+                    async (tx) => {
+                        await lockGovernanceScope(tx, {
+                            users: [{ id: officer.id, mode: "update" }],
+                        });
+                        await tx
+                            .update(users)
+                            .set({
+                                accountStatus: "DISABLED",
+                                disabledAt: new Date(),
+                                disabledBy: admin.id,
+                                statusReason: "Mid-term hold",
+                            })
+                            .where(eq(users.id, officer.id));
+                    },
+                    async (tx) => {
+                        await authorizeInTransaction(b.db, tx, {
+                            actorUserId: officer.id,
+                            permission: "event:proposal:create",
+                            academicTermId: term1.id,
+                        });
+                    },
+                ),
+            ).rejects.toMatchObject({ status: 403, code: "ACCOUNT_HOLD" });
+
+            // Session revocation executed on root b.db survived B's transaction rollback
+            expect(await getSessionFromToken(a.db, officerSession.token)).toBeNull();
+            const [revokedRow] = await a.db
+                .select({ revokedAt: userSessions.revokedAt })
+                .from(userSessions)
+                .where(eq(userSessions.id, officerSession.sessionId));
+            expect(revokedRow.revokedAt).not.toBeNull();
+
+            // 4. Term close (FOR UPDATE) blocks non-attendance operational write (FOR SHARE + authorizeInTransaction)
+            await expect(
+                orderedWithTxPid(
+                    async (tx) => {
+                        await lockGovernanceScope(tx, {
+                            academicTerms: [{ id: term1.id, mode: "update" }],
+                        });
+                        await tx
+                            .update(academicTerms)
+                            .set({ status: "CLOSED", closedAt: new Date() })
+                            .where(eq(academicTerms.id, term1.id));
+                    },
+                    async (tx) => {
+                        await authorizeInTransaction(b.db, tx, {
+                            actorUserId: exec.id,
+                            permission: "event:proposal:create",
+                            academicTermId: term1.id,
+                        });
+                        await tx.insert(events).values({
+                            academicTermId: term1.id,
+                            title: "Blocked Proposal",
+                            slug: "blocked-proposal",
+                            descriptionHtml: "<p>Blocked</p>",
+                            startAt: new Date("2027-03-01T08:00:00Z"),
+                            endAt: new Date("2027-03-01T10:00:00Z"),
+                            createdBy: exec.id,
+                        });
+                    },
+                ),
+            ).rejects.toMatchObject({ status: 409, code: "RESOURCE_LOCKED" });
+            expect(await a.db.select().from(events).where(eq(events.slug, "blocked-proposal"))).toHaveLength(0);
+
+            // 5. Atomic state + writeAuditLog rollback (both mid-tx throw and invalid historicalOverride audit)
+            await expect(
+                a.db.transaction(async (tx) => {
+                    const [task] = await tx
+                        .insert(tasks)
+                        .values({
+                            academicTermId: term2.id,
+                            title: "Rollback Task 1",
+                            createdBy: exec.id,
+                        })
+                        .returning();
+                    await writeAuditLog(tx, {
+                        actorId: exec.id,
+                        action: "TASK_CREATED",
+                        entityType: "task",
+                        entityId: task.id,
+                        afterState: { title: task.title },
+                    });
+                    throw new Error("Simulated failure after audit insert");
+                }),
+            ).rejects.toThrow(/Simulated failure/);
+
+            await expect(
+                a.db.transaction(async (tx) => {
+                    const [task] = await tx
+                        .insert(tasks)
+                        .values({
+                            academicTermId: term2.id,
+                            title: "Rollback Task 2",
+                            createdBy: exec.id,
+                        })
+                        .returning();
+                    await writeAuditLog(tx, {
+                        actorId: exec.id,
+                        action: "TASK_CREATED",
+                        entityType: "task",
+                        entityId: task.id,
+                        historicalOverride: true,
+                        reason: "short",
+                    });
+                }),
+            ).rejects.toThrow(/10 characters/);
+
+            expect(await a.db.select().from(tasks)).toHaveLength(0);
+            expect(await a.db.select().from(auditLogs)).toHaveLength(0);
+
+            // 6. Deadlock-free canonical ID ordering across opposite input orders
+            const [scopeA, scopeB] = await orderedWithTxPid(
+                (tx) =>
+                    lockGovernanceScope(tx, {
+                        users: [
+                            { id: admin.id, mode: "update" },
+                            { id: exec.id, mode: "update" },
+                        ],
+                    }),
+                (tx) =>
+                    lockGovernanceScope(tx, {
+                        users: [
+                            { id: exec.id, mode: "update" },
+                            { id: admin.id, mode: "update" },
+                        ],
+                    }),
+            );
+            expect(scopeA.usersById.size).toBe(2);
+            expect(scopeB.usersById.size).toBe(2);
+
+            // 7. Rejects non-READ COMMITTED transactions
+            await expect(
+                a.db.transaction(
+                    (tx) => lockGovernanceScope(tx, { academicTerms: [{ id: term1.id }] }),
+                    { isolationLevel: "repeatable read" },
+                ),
+            ).rejects.toThrow(/READ COMMITTED/);
+        } catch (error) {
+            errors.push(error);
+        } finally {
+            const closed = await Promise.allSettled(connections.map(({ client }) => client.end({ timeout: 5 })));
+            for (const result of closed) {
+                if (result.status === "rejected") {
+                    errors.push(result.reason);
+                }
+            }
+            if (created) {
+                try {
+                    await conn.client.unsafe(`DROP DATABASE "${databaseName}" WITH (FORCE)`);
+                } catch (error) {
+                    errors.push(error);
+                }
+            }
+        }
+        if (errors.length === 1) {
+            throw errors[0];
+        }
+        if (errors.length > 1) {
+            throw new AggregateError(errors, "WP02 concurrency integration or cleanup failed.");
         }
     }, 60_000);
 });

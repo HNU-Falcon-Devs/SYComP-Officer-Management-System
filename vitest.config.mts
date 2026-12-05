@@ -9,6 +9,7 @@ export default defineConfig({
     },
     test: {
         environment: "node",
+        fileParallelism: false,
         setupFiles: ["./src/test/vitest-setup.ts"],
         include: ["src/**/*.test.ts", "src/**/*.test.tsx"],
         passWithNoTests: false,
