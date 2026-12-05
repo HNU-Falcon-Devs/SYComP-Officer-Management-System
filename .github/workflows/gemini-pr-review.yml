@@ -57,7 +57,6 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-      security-events: write
 
     steps:
       - name: Check Gemini API key
@@ -93,7 +92,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPOSITORY: ${{ github.repository }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+          WORKFLOW_RUN_PULL_REQUESTS_JSON: ${{ toJSON(github.event.workflow_run.pull_requests) }}
           META_PATH: ${{ runner.temp }}/gemini-pr-review/meta.json
           PROMPT_PATH: ${{ runner.temp }}/gemini-pr-review/prompt.txt
         run: |
@@ -109,11 +108,23 @@ jobs:
           GEMINI_CLI_VERSION: ${{ vars.GEMINI_CLI_VERSION || '0.72.0' }}
         run: npm install --silent --no-audit --global "@google/gemini-cli@${GEMINI_CLI_VERSION}"
 
+      - name: Verify PR snapshot before provider call
+        id: pre_provider_check
+        if: >-
+          steps.check_secret.outputs.configured == 'true' &&
+          steps.prepare.outputs.has_reviewable_diff == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          META_PATH: ${{ runner.temp }}/gemini-pr-review/meta.json
+        run: node .github/scripts/gemini-pr-review.mjs check-freshness
+
       - name: Run isolated Gemini PR quality review
         id: gemini_review
         if: >-
           steps.check_secret.outputs.configured == 'true' &&
-          steps.prepare.outputs.has_reviewable_diff == 'true'
+          steps.prepare.outputs.has_reviewable_diff == 'true' &&
+          steps.pre_provider_check.outputs.is_fresh == 'true'
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
@@ -122,35 +133,16 @@ jobs:
           SANDBOX_DIR: ${{ runner.temp }}/gemini-sandbox
         run: node .github/scripts/gemini-pr-review.mjs run-gemini
 
-      - name: Build private quality SARIF
-        id: build_sarif
+      - name: Post fixed safe PR status comment
         if: >-
           steps.check_secret.outputs.configured == 'true' &&
-          steps.prepare.outputs.has_reviewable_diff == 'true'
-        env:
-          META_PATH: ${{ runner.temp }}/gemini-pr-review/meta.json
-          RAW_OUTPUT_PATH: ${{ runner.temp }}/gemini-pr-review/raw-output.json
-          SARIF_OUTPUT_PATH: ${{ runner.temp }}/gemini-pr-review/quality.sarif
-          STATUS_PATH: ${{ runner.temp }}/gemini-pr-review/status.json
-        run: node .github/scripts/gemini-pr-review.mjs build-sarif
-
-      - name: Upload private quality SARIF
-        if: steps.build_sarif.outputs.sarif_ready == 'true'
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          sarif_file: ${{ runner.temp }}/gemini-pr-review/quality.sarif
-          category: gemini-pr-quality-review
-          commit_sha: ${{ steps.prepare.outputs.head_sha }}
-          ref: refs/heads/${{ steps.prepare.outputs.head_ref }}
-          wait-for-processing: true
-
-      - name: Post fixed safe PR status comment
-        if: steps.build_sarif.outputs.sarif_ready == 'true'
+          steps.prepare.outputs.has_reviewable_diff == 'true' &&
+          steps.pre_provider_check.outputs.is_fresh == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPOSITORY: ${{ github.repository }}
           META_PATH: ${{ runner.temp }}/gemini-pr-review/meta.json
-          STATUS_PATH: ${{ runner.temp }}/gemini-pr-review/status.json
+          RAW_OUTPUT_PATH: ${{ runner.temp }}/gemini-pr-review/raw-output.json
         run: node .github/scripts/gemini-pr-review.mjs publish
 
       - name: Cleanup temporary files

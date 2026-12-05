@@ -4,7 +4,6 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 import {
-    buildSarifReport,
     extractJsonPayload,
     setGithubOutput,
     writeReadOnlyGeminiSettings,
@@ -14,7 +13,6 @@ export { extractJsonPayload, setGithubOutput, writeReadOnlyGeminiSettings };
 
 const MAX_DIFF_CHARS = 80_000;
 const MAX_QUALITY_FINDINGS = 15;
-const REVIEW_MARKER_PREFIX = "<!-- sycomp-gemini-quality-review:sha=";
 const ALLOWED_AUTHOR_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 
 export const ALLOWED_CATEGORIES = [
@@ -25,55 +23,7 @@ export const ALLOWED_CATEGORIES = [
     "performance",
 ];
 
-export const QUALITY_RULES = [
-    {
-        id: "SYCOMP-QUAL-BUG",
-        name: "CodeQualityBug",
-        shortDescription: "Potential correctness bug or edge-case defect",
-        fullDescription: "Potential logic error, unhandled edge case, or runtime failure risk.",
-        defaultLevel: "note",
-    },
-    {
-        id: "SYCOMP-QUAL-MAINT",
-        name: "CodeQualityMaintainability",
-        shortDescription: "Maintainability or code clarity improvement",
-        fullDescription: "Opportunity to simplify control flow, reduce duplication, or improve readability.",
-        defaultLevel: "note",
-    },
-    {
-        id: "SYCOMP-QUAL-CONV",
-        name: "CodeQualityConventions",
-        shortDescription: "Repository convention mismatch",
-        fullDescription: "Deviation from documented repository conventions or UI/boundary guidelines.",
-        defaultLevel: "note",
-    },
-    {
-        id: "SYCOMP-QUAL-TESTS",
-        name: "CodeQualityTests",
-        shortDescription: "Missing or incomplete test coverage",
-        fullDescription: "Changed logic lacks focused unit or integration test assertions.",
-        defaultLevel: "note",
-    },
-    {
-        id: "SYCOMP-QUAL-PERF",
-        name: "CodeQualityPerformance",
-        shortDescription: "Code performance or unnecessary work",
-        fullDescription: "Avoidable repeated work, N+1 query pattern, or unbounded allocation.",
-        defaultLevel: "note",
-    },
-];
-
-const CATEGORY_TO_RULE_ID = {
-    bug: "SYCOMP-QUAL-BUG",
-    maintainability: "SYCOMP-QUAL-MAINT",
-    conventions: "SYCOMP-QUAL-CONV",
-    tests: "SYCOMP-QUAL-TESTS",
-    performance: "SYCOMP-QUAL-PERF",
-};
-
-const RULE_ID_TO_CATEGORY = Object.fromEntries(
-    Object.entries(CATEGORY_TO_RULE_ID).map(([category, ruleId]) => [ruleId, category]),
-);
+const ALLOWED_CATEGORY_SET = new Set(ALLOWED_CATEGORIES);
 
 const IGNORED_PATH_PATTERNS = [
     /^pnpm-lock\.yaml$/,
@@ -317,16 +267,19 @@ export function extractReviewPayload(rawText) {
     );
 }
 
-export function buildQualitySarifAndCounts(rawReview, diffLineContents) {
+export function summarizeQualityCounts(rawReview, diffLineContents) {
     const source =
         rawReview && typeof rawReview === "object" && !Array.isArray(rawReview) ? rawReview : {};
     const rawComments = Array.isArray(source.comments) ? source.comments : [];
     const diffMap =
         diffLineContents && typeof diffLineContents === "object" ? diffLineContents : {};
 
-    const findings = [];
+    const categoryCounts = Object.fromEntries(ALLOWED_CATEGORIES.map((cat) => [cat, 0]));
+    const seen = new Set();
+    let totalFindings = 0;
+
     for (const item of rawComments) {
-        if (findings.length >= MAX_QUALITY_FINDINGS) {
+        if (totalFindings >= MAX_QUALITY_FINDINGS) {
             break;
         }
         if (!item || typeof item !== "object") {
@@ -335,8 +288,7 @@ export function buildQualitySarifAndCounts(rawReview, diffLineContents) {
 
         const category =
             typeof item.category === "string" ? item.category.trim().toLowerCase() : "";
-        const ruleId = CATEGORY_TO_RULE_ID[category];
-        if (!ruleId) {
+        if (!ALLOWED_CATEGORY_SET.has(category)) {
             continue;
         }
 
@@ -363,38 +315,20 @@ export function buildQualitySarifAndCounts(rawReview, diffLineContents) {
             continue;
         }
 
-        findings.push({
-            rule_id: ruleId,
-            path: normalizedPath,
-            start_line: lineNumber,
-            end_line: lineNumber,
-            message: cleanBody,
-        });
-    }
-
-    const sarif = buildSarifReport(findings, process.cwd(), {
-        rules: QUALITY_RULES,
-        defaultRuleId: "SYCOMP-QUAL-MAINT",
-        toolName: "SYComP Gemini PR Quality Review",
-        informationUri: "https://github.com/google-gemini/gemini-cli",
-        includeSecurityTags: false,
-        diffLinesMap: diffMap,
-    });
-
-    const categoryCounts = Object.fromEntries(ALLOWED_CATEGORIES.map((cat) => [cat, 0]));
-    const results = sarif.runs?.[0]?.results ?? [];
-    for (const result of results) {
-        const category = RULE_ID_TO_CATEGORY[result.ruleId];
-        if (category) {
-            categoryCounts[category] += 1;
+        const dedupeKey = `${category}:${normalizedPath}:${lineNumber}`;
+        if (seen.has(dedupeKey)) {
+            continue;
         }
+        seen.add(dedupeKey);
+        categoryCounts[category] += 1;
+        totalFindings += 1;
     }
 
-    return {
-        sarif,
-        categoryCounts,
-        totalFindings: results.length,
-    };
+    return { categoryCounts, totalFindings };
+}
+
+export function formatSnapshotMarker(baseSha, headSha) {
+    return `<!-- sycomp-gemini-quality-review:base=${baseSha}:head=${headSha} -->`;
 }
 
 export function formatFixedPrStatusBody({
@@ -435,9 +369,9 @@ export function formatFixedPrStatusBody({
         `- ${coverageLine}`,
         `- Findings recorded: ${safeTotal} (${countParts.join(", ")})`,
         "",
-        "Detailed code quality notes are uploaded to the maintainer-only Code Scanning report (category: `gemini-pr-quality-review`).",
+        "Detailed model output is withheld from public PR channels pending an approved maintainer-private destination.",
         "",
-        `${REVIEW_MARKER_PREFIX}${safeHead} -->`,
+        formatSnapshotMarker(safeBase, safeHead),
     ].join("\n");
 }
 
@@ -461,10 +395,47 @@ async function githubRequest(url, token, options = {}, fetchImpl = fetch) {
     return response.json();
 }
 
+export function resolveValidationSnapshot({ workflowRunPullRequests, headSha }) {
+    let prs = workflowRunPullRequests;
+    if (typeof workflowRunPullRequests === "string") {
+        try {
+            prs = JSON.parse(workflowRunPullRequests);
+        } catch {
+            return { ok: false, reason: "invalid pull request association payload" };
+        }
+    }
+
+    if (!Array.isArray(prs) || prs.length === 0) {
+        return { ok: false, reason: "missing pull request association" };
+    }
+    if (prs.length !== 1) {
+        return { ok: false, reason: "ambiguous pull request association" };
+    }
+
+    const pr = prs[0];
+    if (!pr || !Number.isInteger(pr.number) || pr.number <= 0) {
+        return { ok: false, reason: "invalid pull request number" };
+    }
+    if (typeof pr.base?.sha !== "string" || pr.base.sha.trim().length === 0) {
+        return { ok: false, reason: "missing base SHA" };
+    }
+    if (typeof pr.head?.sha !== "string" || pr.head.sha !== headSha) {
+        return { ok: false, reason: "head SHA mismatch" };
+    }
+
+    return {
+        ok: true,
+        prNumber: String(pr.number),
+        baseSha: pr.base.sha,
+        headSha: pr.head.sha,
+        headRef: typeof pr.head?.ref === "string" ? pr.head.ref : "",
+    };
+}
+
 export async function verifyPullRequestFreshness({
     repository,
     prNumber,
-    expectedBaseSha = "",
+    expectedBaseSha,
     expectedHeadSha,
     token,
     fetchImpl = fetch,
@@ -490,36 +461,22 @@ export async function verifyPullRequestFreshness({
     if (pr.head?.sha !== expectedHeadSha) {
         return { fresh: false, reason: "head SHA moved" };
     }
-    if (expectedBaseSha && pr.base?.sha !== expectedBaseSha) {
+    if (!expectedBaseSha || pr.base?.sha !== expectedBaseSha) {
         return { fresh: false, reason: "base SHA moved" };
     }
 
     return { fresh: true, pr };
 }
 
-export async function resolvePrNumberForWorkflowRun({
+async function hasExistingReviewForSnapshot(
     repository,
+    prNumber,
+    baseSha,
     headSha,
-    initialPrNumber = "",
     token,
     fetchImpl = fetch,
-}) {
-    if (initialPrNumber && String(initialPrNumber).trim().length > 0) {
-        return String(initialPrNumber).trim();
-    }
-
-    const pullsUrl = `https://api.github.com/repos/${repository}/pulls?state=open&per_page=30`;
-    const pulls = await githubRequest(pullsUrl, token, {}, fetchImpl);
-    if (!Array.isArray(pulls)) {
-        return null;
-    }
-
-    const match = pulls.find((pr) => pr?.head?.sha === headSha);
-    return match ? String(match.number) : null;
-}
-
-async function hasExistingReviewForSha(repository, prNumber, headSha, token, fetchImpl = fetch) {
-    const marker = `${REVIEW_MARKER_PREFIX}${headSha} -->`;
+) {
+    const marker = formatSnapshotMarker(baseSha, headSha);
     const reviewsUrl = `https://api.github.com/repos/${repository}/pulls/${prNumber}/reviews`;
     const existingReviews = await githubRequest(`${reviewsUrl}?per_page=100`, token, {}, fetchImpl);
     return (
@@ -566,52 +523,41 @@ async function runPrepare() {
     const token = process.env.GITHUB_TOKEN;
     const repository = process.env.REPOSITORY;
     const headSha = process.env.HEAD_SHA;
+    const workflowRunPullRequests = process.env.WORKFLOW_RUN_PULL_REQUESTS_JSON;
     const metaPath = process.env.META_PATH;
     const promptPath = process.env.PROMPT_PATH;
 
-    if (!token || !repository || !headSha || !metaPath || !promptPath) {
+    if (!token || !repository || !headSha || !workflowRunPullRequests || !metaPath || !promptPath) {
         throw new Error("Missing required prepare environment variables.");
     }
 
     mkdirSync(path.dirname(metaPath), { recursive: true });
     mkdirSync(path.dirname(promptPath), { recursive: true });
 
-    const prNumber = await resolvePrNumberForWorkflowRun({
-        repository,
-        headSha,
-        initialPrNumber: process.env.PR_NUMBER || "",
-        token,
-    });
-    if (!prNumber) {
+    const snapshot = resolveValidationSnapshot({ workflowRunPullRequests, headSha });
+    if (!snapshot.ok) {
         setGithubOutput("has_reviewable_diff", "false");
-        console.log("No matching open pull request found for head commit; skipping.");
+        console.log(`Skipping PR review prepare: ${snapshot.reason}.`);
         return;
     }
 
-    const freshness = await verifyPullRequestFreshness({
+    const { prNumber, baseSha } = snapshot;
+    const preFreshness = await verifyPullRequestFreshness({
         repository,
         prNumber,
-        expectedBaseSha: "",
+        expectedBaseSha: baseSha,
         expectedHeadSha: headSha,
         token,
     });
-    if (!freshness.fresh) {
+    if (!preFreshness.fresh) {
         setGithubOutput("has_reviewable_diff", "false");
-        console.log(`Skipping PR #${prNumber}: ${freshness.reason}.`);
+        console.log(`Skipping PR #${prNumber}: ${preFreshness.reason}.`);
         return;
     }
 
-    const baseSha = freshness.pr.base?.sha;
-    const headRef = freshness.pr.head?.ref;
-    if (!baseSha || !headRef) {
+    if (await hasExistingReviewForSnapshot(repository, prNumber, baseSha, headSha, token)) {
         setGithubOutput("has_reviewable_diff", "false");
-        console.log("Missing base SHA or head ref on PR payload; skipping.");
-        return;
-    }
-
-    if (await hasExistingReviewForSha(repository, prNumber, headSha, token)) {
-        setGithubOutput("has_reviewable_diff", "false");
-        console.log(`Review already exists for commit ${headSha}; skipping.`);
+        console.log(`Review already exists for snapshot ${baseSha}..${headSha}; skipping.`);
         return;
     }
 
@@ -649,11 +595,25 @@ async function runPrepare() {
         return;
     }
 
+    const postFreshness = await verifyPullRequestFreshness({
+        repository,
+        prNumber,
+        expectedBaseSha: baseSha,
+        expectedHeadSha: headSha,
+        token,
+    });
+    if (!postFreshness.fresh) {
+        setGithubOutput("has_reviewable_diff", "false");
+        console.log(`Skipping PR #${prNumber} after diff collection: ${postFreshness.reason}.`);
+        return;
+    }
+
     const diffTruncated = filteredDiff.length > MAX_DIFF_CHARS;
     const boundedDiff = diffTruncated
         ? `${filteredDiff.slice(0, MAX_DIFF_CHARS)}\n... [diff truncated at ${MAX_DIFF_CHARS} chars]`
         : filteredDiff;
 
+    const headRef = postFreshness.pr.head?.ref || snapshot.headRef;
     const promptText = buildPrReviewPrompt({ prNumber, headRef, boundedDiff, diffTruncated });
     const meta = {
         prNumber,
@@ -671,12 +631,58 @@ async function runPrepare() {
     writeFileSync(promptPath, promptText, "utf8");
     setGithubOutput("has_reviewable_diff", "true");
     setGithubOutput("pr_number", prNumber);
-    setGithubOutput("head_ref", headRef);
     setGithubOutput("head_sha", headSha);
     setGithubOutput("base_sha", baseSha);
     console.log(
         `Prepared redacted PR diff context (${includedFiles.length} included, ${omittedFileCount} omitted, ${redactionCount} redaction(s)).`,
     );
+}
+
+export async function runCheckFreshnessWithDeps({
+    env = process.env,
+    fetchImpl = fetch,
+    setOutput = setGithubOutput,
+} = {}) {
+    const token = env.GITHUB_TOKEN;
+    const repository = env.REPOSITORY;
+    const metaPath = env.META_PATH;
+
+    if (!token || !repository || !metaPath) {
+        throw new Error("Missing required check-freshness environment variables.");
+    }
+
+    const meta = JSON.parse(readFileSync(metaPath, "utf8"));
+    const freshness = await verifyPullRequestFreshness({
+        repository,
+        prNumber: meta.prNumber,
+        expectedBaseSha: meta.baseSha,
+        expectedHeadSha: meta.headSha,
+        token,
+        fetchImpl,
+    });
+    if (!freshness.fresh) {
+        setOutput("is_fresh", "false");
+        console.log(`PR snapshot drifted before provider call (${freshness.reason}); skipping.`);
+        return { fresh: false, reason: freshness.reason };
+    }
+
+    if (
+        await hasExistingReviewForSnapshot(
+            repository,
+            meta.prNumber,
+            meta.baseSha,
+            meta.headSha,
+            token,
+            fetchImpl,
+        )
+    ) {
+        setOutput("is_fresh", "false");
+        console.log(`Review already exists for snapshot ${meta.baseSha}..${meta.headSha}; skipping.`);
+        return { fresh: false, reason: "already reviewed" };
+    }
+
+    setOutput("is_fresh", "true");
+    return { fresh: true };
 }
 
 function runGeminiIsolated() {
@@ -727,14 +733,14 @@ function runGeminiIsolated() {
     console.log("Gemini PR review output captured.");
 }
 
-function runBuildSarif() {
-    const metaPath = process.env.META_PATH;
-    const rawOutputPath = process.env.RAW_OUTPUT_PATH;
-    const sarifOutputPath = process.env.SARIF_OUTPUT_PATH;
-    const statusPath = process.env.STATUS_PATH;
+export async function runPublishWithDeps({ env = process.env, fetchImpl = fetch } = {}) {
+    const token = env.GITHUB_TOKEN;
+    const repository = env.REPOSITORY;
+    const metaPath = env.META_PATH;
+    const rawOutputPath = env.RAW_OUTPUT_PATH;
 
-    if (!metaPath || !rawOutputPath || !sarifOutputPath || !statusPath) {
-        throw new Error("Missing required build-sarif environment variables.");
+    if (!token || !repository || !metaPath || !rawOutputPath) {
+        throw new Error("Missing required publish environment variables.");
     }
 
     const meta = JSON.parse(readFileSync(metaPath, "utf8"));
@@ -744,35 +750,7 @@ function runBuildSarif() {
         throw new Error("PR quality review failed at stage=parse.");
     }
 
-    const { sarif, categoryCounts, totalFindings } = buildQualitySarifAndCounts(
-        parsed,
-        meta.diffLineContents,
-    );
-
-    mkdirSync(path.dirname(sarifOutputPath), { recursive: true });
-    mkdirSync(path.dirname(statusPath), { recursive: true });
-    writeFileSync(sarifOutputPath, `${JSON.stringify(sarif, null, 2)}\n`, "utf8");
-    writeFileSync(
-        statusPath,
-        `${JSON.stringify({ categoryCounts, totalFindings }, null, 2)}\n`,
-        "utf8",
-    );
-    setGithubOutput("sarif_ready", "true");
-    console.log(`Built private quality SARIF with ${totalFindings} finding(s).`);
-}
-
-export async function runPublishWithDeps({ env = process.env, fetchImpl = fetch } = {}) {
-    const token = env.GITHUB_TOKEN;
-    const repository = env.REPOSITORY;
-    const metaPath = env.META_PATH;
-    const statusPath = env.STATUS_PATH;
-
-    if (!token || !repository || !metaPath || !statusPath) {
-        throw new Error("Missing required publish environment variables.");
-    }
-
-    const meta = JSON.parse(readFileSync(metaPath, "utf8"));
-    const status = JSON.parse(readFileSync(statusPath, "utf8"));
+    const { categoryCounts, totalFindings } = summarizeQualityCounts(parsed, meta.diffLineContents);
 
     const freshness = await verifyPullRequestFreshness({
         repository,
@@ -787,8 +765,17 @@ export async function runPublishWithDeps({ env = process.env, fetchImpl = fetch 
         return { published: false, reason: freshness.reason };
     }
 
-    if (await hasExistingReviewForSha(repository, meta.prNumber, meta.headSha, token, fetchImpl)) {
-        console.log(`Review already exists for commit ${meta.headSha}; skipping.`);
+    if (
+        await hasExistingReviewForSnapshot(
+            repository,
+            meta.prNumber,
+            meta.baseSha,
+            meta.headSha,
+            token,
+            fetchImpl,
+        )
+    ) {
+        console.log(`Review already exists for snapshot ${meta.baseSha}..${meta.headSha}; skipping.`);
         return { published: false, reason: "already reviewed" };
     }
 
@@ -797,8 +784,8 @@ export async function runPublishWithDeps({ env = process.env, fetchImpl = fetch 
         baseSha: meta.baseSha,
         diffTruncated: meta.diffTruncated,
         omittedFileCount: meta.omittedFileCount,
-        categoryCounts: status.categoryCounts,
-        totalFindings: status.totalFindings,
+        categoryCounts,
+        totalFindings,
     });
 
     const reviewsUrl = `https://api.github.com/repos/${repository}/pulls/${meta.prNumber}/reviews`;
@@ -828,19 +815,19 @@ async function main() {
         await runPrepare();
         return;
     }
-    if (command === "run-gemini") {
-        runGeminiIsolated();
+    if (command === "check-freshness") {
+        await runCheckFreshnessWithDeps();
         return;
     }
-    if (command === "build-sarif") {
-        runBuildSarif();
+    if (command === "run-gemini") {
+        runGeminiIsolated();
         return;
     }
     if (command === "publish") {
         await runPublishWithDeps();
         return;
     }
-    throw new Error("Usage: node gemini-pr-review.mjs <prepare|run-gemini|build-sarif|publish>");
+    throw new Error("Usage: node gemini-pr-review.mjs <prepare|check-freshness|run-gemini|publish>");
 }
 
 const isDirectExecution =

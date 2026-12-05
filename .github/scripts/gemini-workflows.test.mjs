@@ -7,16 +7,20 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
-    buildQualitySarifAndCounts,
     extractJsonPayload,
     extractReviewPayload,
     filterAndRedactUnifiedDiff,
     formatFixedPrStatusBody,
+    formatSnapshotMarker,
     parseDiffRightLineContents,
     parseDiffRightLines,
+    resolveValidationSnapshot,
+    runCheckFreshnessWithDeps,
     runPublishWithDeps,
     stripEmojis,
+    summarizeQualityCounts,
     verifyPullRequestFreshness,
+    writeReadOnlyGeminiSettings,
 } from "./gemini-pr-review.mjs";
 import {
     buildSarifReport,
@@ -119,7 +123,7 @@ describe("parseDiffRightLines & rename diff handling", () => {
     });
 });
 
-describe("filterAndRedactUnifiedDiff", () => {
+describe("filterAndRedactUnifiedDiff & sandbox settings", () => {
     it("drops sensitive or unauthorized files without leaking names and redacts secrets", () => {
         const fakeGoogleKey = `AIza${"A".repeat(30)}`;
         const fakeGhToken = `ghp_${"B".repeat(30)}`;
@@ -162,6 +166,27 @@ describe("filterAndRedactUnifiedDiff", () => {
         assert.equal(result.filteredDiff.includes("supersecretpw"), false);
         assert.equal(result.filteredDiff.includes("very-long-secret-value"), false);
         assert.match(result.filteredDiff, /\[REDACTED\]/);
+    });
+
+    it("locks PR sandbox settings with zero tools enabled and telemetry disabled", () => {
+        const tmpDir = mkdtempSync(path.join(os.tmpdir(), "sycomp-settings-test-"));
+        try {
+            const settingsPath = writeReadOnlyGeminiSettings(tmpDir, {
+                maxSessionTurns: 1,
+                allowReadTools: false,
+                contextFiles: [],
+            });
+            const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+            assert.deepEqual(settings.tools.core, []);
+            assert.equal(settings.tools.exclude.includes("read_file"), true);
+            assert.equal(settings.tools.exclude.includes("run_shell_command"), true);
+            assert.equal(settings.tools.exclude.includes("write_file"), true);
+            assert.equal(settings.tools.exclude.includes("web_fetch"), true);
+            assert.equal(settings.security.blockGitExtensions, true);
+            assert.equal(settings.telemetry.enabled, false);
+        } finally {
+            rmSync(tmpDir, { recursive: true, force: true });
+        }
     });
 });
 
@@ -206,8 +231,8 @@ describe("extractJsonPayload", () => {
     });
 });
 
-describe("public output boundary & SARIF quality review", () => {
-    it("never leaks hostile LLM text into the fixed public PR status body", () => {
+describe("public output boundary & fixed counts", () => {
+    it("withholds all model text from public PR comments and emits fixed snapshot markers", () => {
         const diffLineContents = {
             "src/app/api/route.ts": {
                 "10": "export async function GET() {",
@@ -241,7 +266,7 @@ describe("public output boundary & SARIF quality review", () => {
             ],
         };
 
-        const { sarif, categoryCounts, totalFindings } = buildQualitySarifAndCounts(
+        const { categoryCounts, totalFindings } = summarizeQualityCounts(
             hostileModelOutput,
             diffLineContents,
         );
@@ -254,8 +279,6 @@ describe("public output boundary & SARIF quality review", () => {
             tests: 0,
             performance: 0,
         });
-        assert.equal(sarif.runs[0].results[0].level, "note");
-        assert.equal(sarif.runs[0].results[0].ruleId, "SYCOMP-QUAL-BUG");
 
         const publicBody = formatFixedPrStatusBody({
             headSha: "1234567890abcdef1234567890abcdef12345678",
@@ -268,16 +291,23 @@ describe("public output boundary & SARIF quality review", () => {
 
         assert.doesNotMatch(
             publicBody,
-            /SECRET_TOKEN_LEAK|CWE-862|ADMIN_PASSWORD_XYZ|AUTH_BYPASS_DETAILS|HOSTILE_INLINE_NOTE|🚀/,
+            /SECRET_TOKEN_LEAK|CWE-862|ADMIN_PASSWORD_XYZ|AUTH_BYPASS_DETAILS|HOSTILE_INLINE_NOTE|🚀|Code Scanning/,
         );
         assert.match(publicBody, /Coverage: Partial \(2 file\(s\) omitted by policy\)/);
         assert.match(publicBody, /Findings recorded: 1 \(bug: 1, maintainability: 0, conventions: 0, tests: 0, performance: 0\)/);
-        assert.match(publicBody, /<!-- sycomp-gemini-quality-review:sha=1234567890abcdef1234567890abcdef12345678 -->/);
+        assert.match(
+            publicBody,
+            /withheld from public PR channels pending an approved maintainer-private destination/,
+        );
+        assert.match(
+            publicBody,
+            /<!-- sycomp-gemini-quality-review:base=abcdef1234567890abcdef1234567890abcdef12:head=1234567890abcdef1234567890abcdef12345678 -->/,
+        );
         assert.equal(stripEmojis("No emojis 👍🎉"), "No emojis");
     });
 });
 
-describe("verifyPullRequestFreshness & mocked publish", () => {
+describe("resolveValidationSnapshot, pre-provider freshness & mocked publish", () => {
     const basePr = {
         state: "open",
         draft: false,
@@ -292,6 +322,50 @@ describe("verifyPullRequestFreshness & mocked publish", () => {
         status: 200,
         json: async () => prPayload,
         text: async () => JSON.stringify(prPayload),
+    });
+
+    it("fails closed on missing, invalid, ambiguous, or mismatched Validation PR associations", () => {
+        assert.equal(resolveValidationSnapshot({ workflowRunPullRequests: null, headSha: "head222" }).ok, false);
+        assert.equal(resolveValidationSnapshot({ workflowRunPullRequests: "[]", headSha: "head222" }).ok, false);
+        assert.equal(resolveValidationSnapshot({ workflowRunPullRequests: "{bad", headSha: "head222" }).ok, false);
+        assert.equal(
+            resolveValidationSnapshot({
+                workflowRunPullRequests: [
+                    { number: 18, base: { sha: "base111" }, head: { sha: "head222" } },
+                    { number: 19, base: { sha: "base111" }, head: { sha: "head222" } },
+                ],
+                headSha: "head222",
+            }).ok,
+            false,
+        );
+        assert.equal(
+            resolveValidationSnapshot({
+                workflowRunPullRequests: [{ number: 18, base: { sha: "" }, head: { sha: "head222" } }],
+                headSha: "head222",
+            }).ok,
+            false,
+        );
+        assert.equal(
+            resolveValidationSnapshot({
+                workflowRunPullRequests: [{ number: 18, base: { sha: "base111" }, head: { sha: "other" } }],
+                headSha: "head222",
+            }).ok,
+            false,
+        );
+
+        const valid = resolveValidationSnapshot({
+            workflowRunPullRequests: JSON.stringify([
+                { number: 18, base: { sha: "base111" }, head: { sha: "head222", ref: "feat/test" } },
+            ]),
+            headSha: "head222",
+        });
+        assert.deepEqual(valid, {
+            ok: true,
+            prNumber: "18",
+            baseSha: "base111",
+            headSha: "head222",
+            headRef: "feat/test",
+        });
     });
 
     it("accepts open collaborator PR matching expected SHAs and rejects stale/closed/draft/fork PRs", async () => {
@@ -325,11 +399,68 @@ describe("verifyPullRequestFreshness & mocked publish", () => {
         }
     });
 
-    it("aborts publish when PR snapshot is stale and posts fixed COMMENT body when fresh", async () => {
+    it("blocks provider invocation via check-freshness when base, head, PR state, or dedupe drifts", async () => {
+        const tmpDir = mkdtempSync(path.join(os.tmpdir(), "sycomp-fresh-test-"));
+        try {
+            const metaPath = path.join(tmpDir, "meta.json");
+            writeFileSync(
+                metaPath,
+                JSON.stringify({ prNumber: "18", baseSha: "base111", headSha: "head222" }),
+            );
+
+            const checkWith = async (prPayload, reviewsPayload = []) => {
+                const outputs = {};
+                const res = await runCheckFreshnessWithDeps({
+                    env: { GITHUB_TOKEN: "tok", REPOSITORY: "org/repo", META_PATH: metaPath },
+                    fetchImpl: async (url) => {
+                        if (url.endsWith("/pulls/18")) {
+                            return makeMockFetch(prPayload)();
+                        }
+                        if (url.includes("/reviews")) {
+                            return makeMockFetch(reviewsPayload)();
+                        }
+                        throw new Error(`Unexpected fetch: ${url}`);
+                    },
+                    setOutput: (k, v) => {
+                        outputs[k] = v;
+                    },
+                });
+                return { res, outputs };
+            };
+
+            const staleBase = await checkWith({ ...basePr, base: { sha: "base-moved" } });
+            assert.equal(staleBase.res.fresh, false);
+            assert.equal(staleBase.outputs.is_fresh, "false");
+
+            const staleHead = await checkWith({ ...basePr, head: { ...basePr.head, sha: "head-moved" } });
+            assert.equal(staleHead.res.fresh, false);
+            assert.equal(staleHead.outputs.is_fresh, "false");
+
+            const closedPr = await checkWith({ ...basePr, state: "closed" });
+            assert.equal(closedPr.res.fresh, false);
+            assert.equal(closedPr.outputs.is_fresh, "false");
+
+            const alreadyReviewed = await checkWith(basePr, [
+                { body: formatSnapshotMarker("base111", "head222") },
+            ]);
+            assert.equal(alreadyReviewed.res.fresh, false);
+            assert.equal(alreadyReviewed.outputs.is_fresh, "false");
+
+            const fresh = await checkWith(basePr, [
+                { body: formatSnapshotMarker("oldbase", "head222") },
+            ]);
+            assert.equal(fresh.res.fresh, true);
+            assert.equal(fresh.outputs.is_fresh, "true");
+        } finally {
+            rmSync(tmpDir, { recursive: true, force: true });
+        }
+    });
+
+    it("aborts publish on stale base/head or duplicate snapshot and posts fixed COMMENT body when fresh", async () => {
         const tmpDir = mkdtempSync(path.join(os.tmpdir(), "sycomp-publish-test-"));
         try {
             const metaPath = path.join(tmpDir, "meta.json");
-            const statusPath = path.join(tmpDir, "status.json");
+            const rawOutputPath = path.join(tmpDir, "raw-output.json");
             writeFileSync(
                 metaPath,
                 JSON.stringify({
@@ -338,28 +469,54 @@ describe("verifyPullRequestFreshness & mocked publish", () => {
                     baseSha: "base111",
                     diffTruncated: false,
                     omittedFileCount: 0,
+                    diffLineContents: {
+                        "src/a.ts": { "10": "const x = 1;" },
+                    },
                 }),
             );
             writeFileSync(
-                statusPath,
+                rawOutputPath,
                 JSON.stringify({
-                    categoryCounts: { bug: 0, maintainability: 1, conventions: 0, tests: 0, performance: 0 },
-                    totalFindings: 1,
+                    response: JSON.stringify({
+                        summary: "HOSTILE_SUMMARY_SHOULD_NOT_PUBLISH",
+                        general_feedback: ["HOSTILE_FEEDBACK"],
+                        comments: [
+                            { path: "src/a.ts", line: 10, category: "maintainability", body: "HOSTILE_COMMENT" },
+                            { path: "src/a.ts", line: 10, category: "security", body: "HIDDEN_SEC" },
+                        ],
+                    }),
                 }),
             );
 
             const posted = [];
-            const staleFetch = async (url, options) => {
-                if (options?.method === "POST") {
-                    posted.push(url);
-                }
-                return makeMockFetch({ ...basePr, head: { ...basePr.head, sha: "newer333" } })();
-            };
-            const staleRes = await runPublishWithDeps({
-                env: { GITHUB_TOKEN: "tok", REPOSITORY: "org/repo", META_PATH: metaPath, STATUS_PATH: statusPath },
-                fetchImpl: staleFetch,
+            const staleBaseRes = await runPublishWithDeps({
+                env: { GITHUB_TOKEN: "tok", REPOSITORY: "org/repo", META_PATH: metaPath, RAW_OUTPUT_PATH: rawOutputPath },
+                fetchImpl: async (url, options = {}) => {
+                    if (options.method === "POST") {
+                        posted.push(url);
+                    }
+                    return makeMockFetch({ ...basePr, base: { sha: "base999" } })();
+                },
             });
-            assert.equal(staleRes.published, false);
+            assert.equal(staleBaseRes.published, false);
+            assert.equal(posted.length, 0);
+
+            const dupRes = await runPublishWithDeps({
+                env: { GITHUB_TOKEN: "tok", REPOSITORY: "org/repo", META_PATH: metaPath, RAW_OUTPUT_PATH: rawOutputPath },
+                fetchImpl: async (url, options = {}) => {
+                    if (url.endsWith("/pulls/18")) {
+                        return makeMockFetch(basePr)();
+                    }
+                    if (url.includes("/reviews") && (!options.method || options.method === "GET")) {
+                        return makeMockFetch([{ body: formatSnapshotMarker("base111", "head222") }])();
+                    }
+                    if (options.method === "POST") {
+                        posted.push(url);
+                    }
+                    throw new Error(`Unexpected fetch: ${url}`);
+                },
+            });
+            assert.equal(dupRes.published, false);
             assert.equal(posted.length, 0);
 
             const freshFetch = async (url, options = {}) => {
@@ -367,7 +524,8 @@ describe("verifyPullRequestFreshness & mocked publish", () => {
                     return makeMockFetch(basePr)();
                 }
                 if (url.includes("/reviews") && (!options.method || options.method === "GET")) {
-                    return makeMockFetch([])();
+                    // Existing review for a different base SHA should NOT suppress the new base snapshot.
+                    return makeMockFetch([{ body: formatSnapshotMarker("oldbase", "head222") }])();
                 }
                 if (options.method === "POST") {
                     posted.push(JSON.parse(options.body));
@@ -376,7 +534,7 @@ describe("verifyPullRequestFreshness & mocked publish", () => {
                 throw new Error(`Unexpected fetch: ${url}`);
             };
             const freshRes = await runPublishWithDeps({
-                env: { GITHUB_TOKEN: "tok", REPOSITORY: "org/repo", META_PATH: metaPath, STATUS_PATH: statusPath },
+                env: { GITHUB_TOKEN: "tok", REPOSITORY: "org/repo", META_PATH: metaPath, RAW_OUTPUT_PATH: rawOutputPath },
                 fetchImpl: freshFetch,
             });
             assert.equal(freshRes.published, true);
@@ -384,6 +542,9 @@ describe("verifyPullRequestFreshness & mocked publish", () => {
             assert.equal(posted[0].event, "COMMENT");
             assert.deepEqual(posted[0].comments, []);
             assert.match(posted[0].body, /Coverage: Complete/);
+            assert.match(posted[0].body, /maintainability: 1/);
+            assert.match(posted[0].body, /base=base111:head=head222/);
+            assert.doesNotMatch(posted[0].body, /HOSTILE_SUMMARY|HOSTILE_FEEDBACK|HOSTILE_COMMENT|HIDDEN_SEC/);
         } finally {
             rmSync(tmpDir, { recursive: true, force: true });
         }
@@ -513,7 +674,7 @@ describe("workflow security guardrails", () => {
         }
     });
 
-    it("keeps gemini-pr-review.yml on trusted workflow_run, default-off, isolated, and GitHub-owned", () => {
+    it("keeps gemini-pr-review.yml on trusted workflow_run, default-off, isolated, without PR SARIF", () => {
         const yaml = readFileSync(path.join(WORKFLOWS_DIR, "gemini-pr-review.yml"), "utf8");
         assert.match(yaml, /workflow_run:/);
         assert.doesNotMatch(yaml, /^\s*pull_request:/m);
@@ -523,15 +684,19 @@ describe("workflow security guardrails", () => {
         assert.doesNotMatch(yaml, /upload-artifact/);
         assert.doesNotMatch(yaml, /issues:\s*write/);
         assert.doesNotMatch(yaml, /contents:\s*write/);
+        assert.doesNotMatch(yaml, /security-events:\s*write/);
+        assert.doesNotMatch(yaml, /upload-sarif/);
         assert.match(yaml, /vars\.ENABLE_GEMINI_PR_REVIEW\s*==\s*'true'/);
         assert.match(yaml, /head_repository\.full_name\s*==\s*github\.repository/);
-        assert.match(yaml, /security-events:\s*write/);
+        assert.match(yaml, /WORKFLOW_RUN_PULL_REQUESTS_JSON/);
+        assert.match(yaml, /check-freshness/);
+        assert.match(yaml, /steps\.pre_provider_check\.outputs\.is_fresh\s*==\s*'true'/);
 
         // Ensure run-gemini step does not receive GITHUB_TOKEN.
         const geminiStepStart = yaml.indexOf("name: Run isolated Gemini PR quality review");
-        const buildSarifStart = yaml.indexOf("name: Build private quality SARIF");
-        assert.ok(geminiStepStart !== -1 && buildSarifStart > geminiStepStart);
-        const geminiStepBlock = yaml.slice(geminiStepStart, buildSarifStart);
+        const publishStepStart = yaml.indexOf("name: Post fixed safe PR status comment");
+        assert.ok(geminiStepStart !== -1 && publishStepStart > geminiStepStart);
+        const geminiStepBlock = yaml.slice(geminiStepStart, publishStepStart);
         assert.doesNotMatch(geminiStepBlock, /GITHUB_TOKEN/);
 
         const usesMatches = [...yaml.matchAll(/uses:\s*([^\s#]+)/g)].map((m) => m[1]);
