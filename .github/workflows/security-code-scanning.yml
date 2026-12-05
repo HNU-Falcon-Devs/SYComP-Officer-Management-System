@@ -1,0 +1,118 @@
+name: Security Code Scanning
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "drizzle/**"
+      - "next.config.*"
+      - "package.json"
+      - ".github/workflows/security-code-scanning.yml"
+      - ".github/scripts/gemini-security-sarif.mjs"
+  schedule:
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  codeql:
+    name: CodeQL Analysis
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: javascript-typescript
+          queries: security-extended
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: "/language:javascript-typescript"
+
+  gemini-security-audit:
+    name: Gemini Security Audit (Private SARIF)
+    if: github.ref == 'refs/heads/main' && vars.ENABLE_GEMINI_SECURITY_AUDIT == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - name: Check Gemini API key
+        id: check_secret
+        env:
+          HAS_GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY != '' }}
+        run: |
+          if [[ "${HAS_GEMINI_API_KEY}" == "true" ]]; then
+            echo "configured=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "configured=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice title=Gemini Security Audit skipped::GEMINI_API_KEY secret is not configured."
+          fi
+
+      - name: Checkout repository
+        if: steps.check_secret.outputs.configured == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        if: steps.check_secret.outputs.configured == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Install pinned Gemini CLI
+        if: steps.check_secret.outputs.configured == 'true'
+        env:
+          GEMINI_CLI_VERSION: ${{ vars.GEMINI_CLI_VERSION || '0.72.0' }}
+        run: npm install --silent --no-audit --global "@google/gemini-cli@${GEMINI_CLI_VERSION}"
+
+      - name: Run silent Gemini security audit
+        id: audit
+        if: steps.check_secret.outputs.configured == 'true'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          SARIF_OUTPUT_PATH: ${{ runner.temp }}/gemini-security.sarif
+        run: |
+          rm -rf .gemini
+          node .github/scripts/gemini-security-sarif.mjs
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: >-
+          steps.check_secret.outputs.configured == 'true' &&
+          steps.audit.outputs.sarif_ready == 'true'
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: ${{ runner.temp }}/gemini-security.sarif
+          category: gemini-security-audit
+          wait-for-processing: true
+
+      - name: Cleanup temporary files
+        if: always()
+        run: rm -rf .gemini "${RUNNER_TEMP}/gemini-security.sarif"
