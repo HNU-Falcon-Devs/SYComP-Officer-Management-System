@@ -46,6 +46,7 @@ Before editing any file, run `git branch --show-current` to confirm your active 
 4. **Attendance Rules:** Checkpoints are configured/toggled strictly by `EXECUTIVE` (or `SUPER_ADMIN` with `break_glass: true` + `reason >= 10 chars`). Never queue offline QR confirmations in the Service Worker.
 5. **UI & `impeccable` Skill Precedence:** Activate `.agents/skills/impeccable/SKILL.md` ONLY when creating or editing UI under `src/app/` or `src/components/`. `impeccable` governs visual craft and spacing, while `docs/05` strictly overrides on SYComP violet/charcoal Light & Dark tokens, Shadcn/ui primitives, Dual-Shell layout, 2-step QR Verification Card, and **zero emojis** (`lucide-react` icons only).
 6. **Out-of-Scope Guard:** Do NOT build an in-app student attendance dispute queue, peer-to-peer chat, social feeds, LMS features, or online payments.
+7. **Public/Private Coordination Boundary:** This application repository is public. Keep restricted security findings, reproduction harnesses, and sensitive cross-track contract negotiations out of public issues, PRs, commits, and CI outputs; handle them exclusively in the maintainers' private coordination repository when explicitly prompted by a maintainer, and never copy private findings, reproduction details, or private links into public discussions or files. Only maintainer-approved, public-safe conclusions belong in this repository.
 
 ## Mandatory Working Loop
 1. Check `git branch --show-current` and confirm track ownership (`chore/core-*` / `feat/a-*` = `@itsMarchus`; `feat/b-*` = `@Syris-EkzD`).
