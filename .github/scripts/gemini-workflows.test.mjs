@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import {
     containsSecurityDisclosure,
     extractJsonPayload,
+    extractReviewPayload,
     formatReviewBody,
     parseDiffRightLines,
     sanitizeReviewPayload,
@@ -52,6 +53,25 @@ describe("parseDiffRightLines", () => {
             "src/example.ts": [10, 11, 12, 13, 31, 32, 33],
         });
     });
+
+    it("keeps added lines starting with ++ in-hunk and parses non-ASCII paths with tabs", () => {
+        const diff = [
+            "diff --git a/docs/04 — Roles, Permissions & Security.md b/docs/04 — Roles, Permissions & Security.md",
+            "index 1111111..2222222 100644",
+            "--- a/docs/04 — Roles, Permissions & Security.md\t",
+            "+++ b/docs/04 — Roles, Permissions & Security.md\t",
+            "@@ -1,2 +1,4 @@",
+            " # Header",
+            "+++ count",
+            "+next line",
+            " end",
+        ].join("\n");
+
+        const result = parseDiffRightLines(diff);
+        assert.deepEqual(result, {
+            "docs/04 — Roles, Permissions & Security.md": [1, 2, 3, 4],
+        });
+    });
 });
 
 describe("extractJsonPayload", () => {
@@ -79,6 +99,13 @@ describe("extractJsonPayload", () => {
         assert.equal(direct?.summary, "Direct ok");
         assert.equal(extractJsonPayload("not json at all"), null);
         assert.equal(extractFindingsPayload('{"summary":"no findings array"}'), null);
+    });
+
+    it("recovers JSON after earlier braces and rejects non-review objects", () => {
+        const noisy =
+            'Log {foo} and unclosed { before payload {"summary":"Recovered","comments":[]}';
+        assert.equal(extractJsonPayload(noisy)?.summary, "Recovered");
+        assert.equal(extractReviewPayload('{"error":"rate limit"}'), null);
     });
 });
 
@@ -160,6 +187,54 @@ describe("sanitizeReviewPayload & formatting", () => {
         assert.match(formatted, /<!-- sycomp-gemini-quality-review:sha=abc123 -->/);
         assert.equal(stripEmojis("No emojis 👍🎉"), "No emojis");
     });
+
+    it("unwraps fenced suggestions and uses a longer fence when inner backticks exist", () => {
+        const diffLines = { "src/lib/util.ts": [1, 2] };
+        const sanitized = sanitizeReviewPayload(
+            {
+                summary: "Suggestion formatting test",
+                comments: [
+                    {
+                        path: "src/lib/util.ts",
+                        line: 1,
+                        severity: "low",
+                        body: "Fenced suggestion",
+                        suggestion: "```ts\nconst x = 1;\n```",
+                    },
+                    {
+                        path: "src/lib/util.ts",
+                        line: 2,
+                        severity: "low",
+                        body: "Nested backticks",
+                        suggestion: "```md\nhello\n```",
+                    },
+                ],
+            },
+            diffLines,
+        );
+
+        assert.equal(
+            sanitized.comments[0].body,
+            "[LOW] Fenced suggestion\n\n```suggestion\nconst x = 1;\n```",
+        );
+
+        const withInnerFence = sanitizeReviewPayload(
+            {
+                summary: "Inner fence",
+                comments: [
+                    {
+                        path: "src/lib/util.ts",
+                        line: 1,
+                        severity: "low",
+                        body: "Doc example",
+                        suggestion: "before\n```ts\nx\n```\nafter",
+                    },
+                ],
+            },
+            diffLines,
+        );
+        assert.match(withInnerFence.comments[0].body, /````suggestion\nbefore\n```ts\nx\n```\nafter\n````/);
+    });
 });
 
 describe("buildSarifReport & collectSecurityTargetFiles", () => {
@@ -172,6 +247,9 @@ describe("buildSarifReport & collectSecurityTargetFiles", () => {
                 path.join(tmpRoot, "src/app/route.ts"),
                 [
                     "export async function GET() {",
+                    "  return Response.json({ ok: true });",
+                    "}",
+                    "export async function POST() {",
                     "  return Response.json({ ok: true });",
                     "}",
                 ].join("\n"),
@@ -205,6 +283,22 @@ describe("buildSarifReport & collectSecurityTargetFiles", () => {
                         end_line: 1,
                         severity: "high",
                         message: "Duplicate finding should be ignored.",
+                    },
+                    {
+                        rule_id: "SYCOMP-SEC-001",
+                        path: "src/app/route.ts",
+                        start_line: 2,
+                        end_line: 2,
+                        severity: "high",
+                        message: "Unauthenticated GET response.",
+                    },
+                    {
+                        rule_id: "SYCOMP-SEC-001",
+                        path: "src/app/route.ts",
+                        start_line: 5,
+                        end_line: 5,
+                        severity: "high",
+                        message: "Unauthenticated POST response.",
                     },
                     {
                         rule_id: "UNKNOWN-RULE",
@@ -244,19 +338,26 @@ describe("buildSarifReport & collectSecurityTargetFiles", () => {
                 "security",
                 "external/cwe/cwe-862",
             ]);
-            assert.equal(run.results.length, 2);
+            assert.equal(run.results.length, 4);
 
-            const [first, second] = run.results;
+            const [first, secondLine, fifthLine, fallback] = run.results;
             assert.equal(first.ruleId, "SYCOMP-SEC-001");
             assert.equal(first.level, "error");
             assert.equal(first.locations[0].physicalLocation.region.startLine, 1);
-            assert.equal(first.locations[0].physicalLocation.region.endLine, 3);
-            assert.match(first.partialFingerprints.primaryLocationLineHash, /^[a-f0-9]{32}$/);
+            assert.equal(first.locations[0].physicalLocation.region.endLine, 6);
+            assert.match(first.partialFingerprints.primaryLocationLineHash, /^[a-f0-9]{32}:1$/);
 
-            assert.equal(second.ruleId, "SYCOMP-SEC-010");
-            assert.equal(second.level, "note");
-            assert.equal(second.locations[0].physicalLocation.region.startLine, 1);
-            assert.equal(second.locations[0].physicalLocation.region.endLine, 2);
+            assert.match(secondLine.partialFingerprints.primaryLocationLineHash, /^[a-f0-9]{32}:1$/);
+            assert.match(fifthLine.partialFingerprints.primaryLocationLineHash, /^[a-f0-9]{32}:2$/);
+            assert.equal(
+                secondLine.partialFingerprints.primaryLocationLineHash.slice(0, 32),
+                fifthLine.partialFingerprints.primaryLocationLineHash.slice(0, 32),
+            );
+
+            assert.equal(fallback.ruleId, "SYCOMP-SEC-010");
+            assert.equal(fallback.level, "note");
+            assert.equal(fallback.locations[0].physicalLocation.region.startLine, 1);
+            assert.equal(fallback.locations[0].physicalLocation.region.endLine, 2);
 
             const emptySarif = buildSarifReport([], tmpRoot);
             assert.equal(emptySarif.runs[0].results.length, 0);
@@ -305,5 +406,10 @@ describe("workflow security guardrails", () => {
         for (const ref of usesMatches) {
             assert.match(ref, /@[0-9a-f]{40}$/, `Action must be pinned by 40-char SHA: ${ref}`);
         }
+    });
+
+    it("executes workflow script tests inside validation.yml", () => {
+        const yaml = readFileSync(path.join(WORKFLOWS_DIR, "validation.yml"), "utf8");
+        assert.match(yaml, /node --test \.github\/scripts\/gemini-workflows\.test\.mjs/);
     });
 });

@@ -37,7 +37,7 @@ export function parseDiffRightLines(diffText) {
             continue;
         }
 
-        if (line.startsWith("+++ ")) {
+        if (!inHunk && line.startsWith("+++ ")) {
             const target = line.slice(4).trim();
             if (target === "/dev/null") {
                 currentPath = null;
@@ -51,7 +51,7 @@ export function parseDiffRightLines(diffText) {
             continue;
         }
 
-        if (line.startsWith("--- ")) {
+        if (!inHunk && line.startsWith("--- ")) {
             continue;
         }
 
@@ -102,42 +102,55 @@ function tryParseObject(candidate) {
 }
 
 function extractBalancedJsonObject(text) {
-    const start = text.indexOf("{");
-    if (start === -1) {
-        return null;
-    }
+    let searchFrom = 0;
 
-    let depth = 0;
-    let inString = false;
-    let escaped = false;
-
-    for (let i = start; i < text.length; i += 1) {
-        const ch = text[i];
-        if (inString) {
-            if (escaped) {
-                escaped = false;
-            } else if (ch === "\\") {
-                escaped = true;
-            } else if (ch === '"') {
-                inString = false;
-            }
-            continue;
+    while (searchFrom < text.length) {
+        const start = text.indexOf("{", searchFrom);
+        if (start === -1) {
+            return null;
         }
 
-        if (ch === '"') {
-            inString = true;
-        } else if (ch === "{") {
-            depth += 1;
-        } else if (ch === "}") {
-            depth -= 1;
-            if (depth === 0) {
-                const candidate = tryParseObject(text.slice(start, i + 1));
-                if (candidate) {
-                    return candidate;
+        let depth = 0;
+        let inString = false;
+        let escaped = false;
+        let closed = false;
+
+        for (let i = start; i < text.length; i += 1) {
+            const ch = text[i];
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (ch === "\\") {
+                    escaped = true;
+                } else if (ch === '"') {
+                    inString = false;
+                }
+                continue;
+            }
+
+            if (ch === '"') {
+                inString = true;
+            } else if (ch === "{") {
+                depth += 1;
+            } else if (ch === "}") {
+                depth -= 1;
+                if (depth === 0) {
+                    const candidate = tryParseObject(text.slice(start, i + 1));
+                    if (candidate) {
+                        return candidate;
+                    }
+                    searchFrom = i + 1;
+                    closed = true;
+                    break;
                 }
             }
         }
+
+        if (!closed) {
+            searchFrom = start + 1;
+        }
     }
+
     return null;
 }
 
@@ -173,6 +186,21 @@ export function extractJsonPayload(rawText) {
     }
 
     return parsed;
+}
+
+export function extractReviewPayload(rawText) {
+    const parsed = extractJsonPayload(rawText);
+    if (!parsed) {
+        return null;
+    }
+    if (
+        typeof parsed.summary === "string" ||
+        Array.isArray(parsed.comments) ||
+        Array.isArray(parsed.general_feedback)
+    ) {
+        return parsed;
+    }
+    return null;
 }
 
 export function containsSecurityDisclosure(text) {
@@ -291,8 +319,16 @@ export function sanitizeReviewPayload(
             item.suggestion.trim().length > 0 &&
             !containsSecurityDisclosure(item.suggestion)
         ) {
-            const cleanSuggestion = item.suggestion.replace(/\r\n/g, "\n").trimEnd();
-            formattedBody += `\n\n\`\`\`suggestion\n${cleanSuggestion}\n\`\`\``;
+            const cleanSuggestion = item.suggestion
+                .replace(/\r\n/g, "\n")
+                .replace(/^```[^\n]*\n([\s\S]*?)\n```[ \t]*$/, "$1")
+                .trimEnd();
+            if (cleanSuggestion.trim().length > 0) {
+                const backtickRuns = cleanSuggestion.match(/`+/g) || [];
+                const fenceLen = Math.max(3, ...backtickRuns.map((run) => run.length + 1));
+                const fence = "`".repeat(fenceLen);
+                formattedBody += `\n\n${fence}suggestion\n${cleanSuggestion}\n${fence}`;
+            }
         }
 
         comments.push({
@@ -346,7 +382,17 @@ function isIgnoredReviewPath(filePath) {
     return IGNORED_PATH_PATTERNS.some((pattern) => pattern.test(filePath));
 }
 
-function runPrepare() {
+async function hasExistingReviewForSha(repository, prNumber, headSha, token) {
+    const marker = `${REVIEW_MARKER_PREFIX}${headSha} -->`;
+    const reviewsUrl = `https://api.github.com/repos/${repository}/pulls/${prNumber}/reviews`;
+    const existingReviews = await githubRequest(`${reviewsUrl}?per_page=100`, token);
+    return (
+        Array.isArray(existingReviews) &&
+        existingReviews.some((r) => typeof r?.body === "string" && r.body.includes(marker))
+    );
+}
+
+async function runPrepare() {
     const baseSha = process.env.BASE_SHA;
     const headSha = process.env.HEAD_SHA;
     const diffLinesPath = process.env.DIFF_LINES_PATH;
@@ -356,17 +402,33 @@ function runPrepare() {
         throw new Error("Missing BASE_SHA, HEAD_SHA, or DIFF_LINES_PATH.");
     }
 
-    const nameOutput = execFileSync("git", ["diff", "--name-only", `${baseSha}...${headSha}`], {
-        encoding: "utf8",
-    });
+    mkdirSync(path.dirname(diffLinesPath), { recursive: true });
+    mkdirSync(path.dirname(contextPath), { recursive: true });
+
+    const token = process.env.GITHUB_TOKEN;
+    const repository = process.env.REPOSITORY;
+    const prNumber = process.env.PR_NUMBER;
+    if (token && repository && prNumber) {
+        if (await hasExistingReviewForSha(repository, prNumber, headSha, token)) {
+            writeFileSync(diffLinesPath, "{}\n", "utf8");
+            setGithubOutput("has_reviewable_diff", "false");
+            console.log(`Review already exists for commit ${headSha}; skipping.`);
+            return;
+        }
+    }
+
+    const nameOutput = execFileSync(
+        "git",
+        ["-c", "core.quotepath=false", "diff", "--name-only", `${baseSha}...${headSha}`],
+        {
+            encoding: "utf8",
+        },
+    );
 
     const reviewableFiles = nameOutput
         .split(/\r?\n/)
         .map((line) => line.trim())
         .filter((line) => line.length > 0 && !isIgnoredReviewPath(line));
-
-    mkdirSync(path.dirname(diffLinesPath), { recursive: true });
-    mkdirSync(path.dirname(contextPath), { recursive: true });
 
     if (reviewableFiles.length === 0) {
         writeFileSync(diffLinesPath, "{}\n", "utf8");
@@ -377,7 +439,15 @@ function runPrepare() {
 
     const rawDiff = execFileSync(
         "git",
-        ["diff", "--unified=3", `${baseSha}...${headSha}`, "--", ...reviewableFiles],
+        [
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--unified=3",
+            `${baseSha}...${headSha}`,
+            "--",
+            ...reviewableFiles,
+        ],
         { encoding: "utf8", maxBuffer: 15 * 1024 * 1024 },
     );
 
@@ -441,24 +511,16 @@ async function runPublish() {
         throw new Error("Missing required publish environment variables.");
     }
 
-    const marker = `${REVIEW_MARKER_PREFIX}${headSha} -->`;
-    const reviewsUrl = `https://api.github.com/repos/${repository}/pulls/${prNumber}/reviews`;
-    const existingReviews = await githubRequest(`${reviewsUrl}?per_page=100`, token);
-
-    if (
-        Array.isArray(existingReviews) &&
-        existingReviews.some((r) => typeof r?.body === "string" && r.body.includes(marker))
-    ) {
+    if (await hasExistingReviewForSha(repository, prNumber, headSha, token)) {
         console.log(`Review already exists for commit ${headSha}; skipping.`);
         return;
     }
 
-    const rawOutput =
-        existsSync(stdoutLogPath) && readFileSync(stdoutLogPath, "utf8").trim().length > 0
-            ? readFileSync(stdoutLogPath, "utf8")
-            : process.env.GEMINI_RESPONSE || "";
-
-    const parsed = extractJsonPayload(rawOutput);
+    const reviewsUrl = `https://api.github.com/repos/${repository}/pulls/${prNumber}/reviews`;
+    const stdoutLog = existsSync(stdoutLogPath) ? readFileSync(stdoutLogPath, "utf8") : "";
+    const parsed =
+        extractReviewPayload(stdoutLog) ??
+        extractReviewPayload(process.env.GEMINI_RESPONSE || "");
     if (!parsed) {
         throw new Error("PR quality review failed at stage=parse.");
     }
@@ -493,7 +555,7 @@ async function runPublish() {
 async function main() {
     const command = process.argv[2];
     if (command === "prepare") {
-        runPrepare();
+        await runPrepare();
         return;
     }
     if (command === "publish") {

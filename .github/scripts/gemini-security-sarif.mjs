@@ -227,6 +227,7 @@ function resolveSafeRepoFile(repoRoot, rawPath) {
 export function buildSarifReport(findings, repoRoot) {
     const results = [];
     const seenKeys = new Set();
+    const fingerprintCounts = new Map();
     const fileLinesCache = new Map();
 
     for (const item of Array.isArray(findings) ? findings : []) {
@@ -278,10 +279,13 @@ export function buildSarifReport(findings, repoRoot) {
                 : "";
 
         const lineContent = (lines[startLine - 1] ?? "").trim();
-        const lineHash = createHash("sha256")
+        const baseHash = createHash("sha256")
             .update(`${rule.id}:${safeFile.uri}:${lineContent}`)
             .digest("hex")
             .slice(0, 32);
+        const occurrence = (fingerprintCounts.get(baseHash) ?? 0) + 1;
+        fingerprintCounts.set(baseHash, occurrence);
+        const lineHash = `${baseHash}:${occurrence}`;
 
         results.push({
             ruleId: rule.id,
