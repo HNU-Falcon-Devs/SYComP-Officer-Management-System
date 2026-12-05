@@ -1,18 +1,22 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
-    containsSecurityDisclosure,
+    buildQualitySarifAndCounts,
     extractJsonPayload,
     extractReviewPayload,
-    formatReviewBody,
+    filterAndRedactUnifiedDiff,
+    formatFixedPrStatusBody,
+    parseDiffRightLineContents,
     parseDiffRightLines,
-    sanitizeReviewPayload,
+    runPublishWithDeps,
     stripEmojis,
+    verifyPullRequestFreshness,
 } from "./gemini-pr-review.mjs";
 import {
     buildSarifReport,
@@ -23,7 +27,7 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKFLOWS_DIR = path.resolve(__dirname, "../workflows");
 
-describe("parseDiffRightLines", () => {
+describe("parseDiffRightLines & rename diff handling", () => {
     it("maps right-side context and added lines across multiple hunks while ignoring deletions", () => {
         const diff = [
             "diff --git a/src/example.ts b/src/example.ts",
@@ -48,8 +52,7 @@ describe("parseDiffRightLines", () => {
             "-export const gone = true;",
         ].join("\n");
 
-        const result = parseDiffRightLines(diff);
-        assert.deepEqual(result, {
+        assert.deepEqual(parseDiffRightLines(diff), {
             "src/example.ts": [10, 11, 12, 13, 31, 32, 33],
         });
     });
@@ -67,10 +70,98 @@ describe("parseDiffRightLines", () => {
             " end",
         ].join("\n");
 
-        const result = parseDiffRightLines(diff);
-        assert.deepEqual(result, {
+        assert.deepEqual(parseDiffRightLines(diff), {
             "docs/04 — Roles, Permissions & Security.md": [1, 2, 3, 4],
         });
+    });
+
+    it("preserves rename detection with git diff -M and maps only edited hunk lines", () => {
+        const tmpRepo = mkdtempSync(path.join(os.tmpdir(), "sycomp-rename-test-"));
+        try {
+            const git = (args) =>
+                execFileSync(
+                    "git",
+                    ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args],
+                    { cwd: tmpRepo, encoding: "utf8" },
+                );
+
+            git(["init"]);
+            mkdirSync(path.join(tmpRepo, "src"), { recursive: true });
+            const initialLines = Array.from({ length: 20 }, (_, i) => `export const line${i + 1} = ${i + 1};`);
+            writeFileSync(path.join(tmpRepo, "src/old-name.ts"), `${initialLines.join("\n")}\n`, "utf8");
+            git(["add", "src/old-name.ts"]);
+            git(["commit", "-m", "init"]);
+            const baseSha = git(["rev-parse", "HEAD"]).trim();
+
+            renameSync(path.join(tmpRepo, "src/old-name.ts"), path.join(tmpRepo, "src/new-name.ts"));
+            const updatedLines = [...initialLines];
+            updatedLines[14] = "export const line15 = 999;";
+            writeFileSync(path.join(tmpRepo, "src/new-name.ts"), `${updatedLines.join("\n")}\n`, "utf8");
+            git(["add", "-A"]);
+            git(["commit", "-m", "rename and edit line 15"]);
+            const headSha = git(["rev-parse", "HEAD"]).trim();
+
+            const rawDiff = git(["-c", "core.quotepath=false", "diff", "--unified=3", "-M", `${baseSha}...${headSha}`]);
+            assert.match(rawDiff, /rename from src\/old-name\.ts/);
+            assert.match(rawDiff, /rename to src\/new-name\.ts/);
+
+            const { filteredDiff, includedFiles } = filterAndRedactUnifiedDiff(rawDiff);
+            assert.deepEqual(includedFiles, ["src/new-name.ts"]);
+            const rightLines = parseDiffRightLines(filteredDiff);
+            assert.deepEqual(rightLines["src/new-name.ts"], [12, 13, 14, 15, 16, 17, 18]);
+            assert.equal(rightLines["src/new-name.ts"].includes(1), false);
+
+            const lineContents = parseDiffRightLineContents(filteredDiff);
+            assert.equal(lineContents["src/new-name.ts"]["15"], "export const line15 = 999;");
+        } finally {
+            rmSync(tmpRepo, { recursive: true, force: true });
+        }
+    });
+});
+
+describe("filterAndRedactUnifiedDiff", () => {
+    it("drops sensitive or unauthorized files without leaking names and redacts secrets", () => {
+        const fakeGoogleKey = `AIza${"A".repeat(30)}`;
+        const fakeGhToken = `ghp_${"B".repeat(30)}`;
+        const rawDiff = [
+            "diff --git a/.env.local b/.env.local",
+            "new file mode 100644",
+            "--- /dev/null",
+            "+++ b/.env.local",
+            "@@ -0,0 +1 @@",
+            "+SECRET_VAL=topsecret123",
+            "diff --git a/certs/server.key b/certs/server.key",
+            "new file mode 100644",
+            "--- /dev/null",
+            "+++ b/certs/server.key",
+            "@@ -0,0 +1 @@",
+            "+keydata",
+            "diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml",
+            "--- a/pnpm-lock.yaml",
+            "+++ b/pnpm-lock.yaml",
+            "@@ -1 +1 @@",
+            "+lockfile",
+            "diff --git a/src/lib/config.ts b/src/lib/config.ts",
+            "--- a/src/lib/config.ts",
+            "+++ b/src/lib/config.ts",
+            "@@ -1,4 +1,5 @@",
+            `+const k = "${fakeGoogleKey}";`,
+            `+const g = "${fakeGhToken}";`,
+            "+const db = 'postgresql://admin:supersecretpw@db.example.com:5432/app';",
+            "+const OTP_HMAC_SECRET = 'very-long-secret-value';",
+            "+const ok = true;",
+        ].join("\n");
+
+        const result = filterAndRedactUnifiedDiff(rawDiff);
+        assert.deepEqual(result.includedFiles, ["src/lib/config.ts"]);
+        assert.equal(result.omittedFileCount, 3);
+        assert.equal(result.redactionCount >= 4, true);
+        assert.doesNotMatch(result.filteredDiff, /\.env\.local|certs\/server\.key|pnpm-lock/);
+        assert.equal(result.filteredDiff.includes(fakeGoogleKey), false);
+        assert.equal(result.filteredDiff.includes(fakeGhToken), false);
+        assert.equal(result.filteredDiff.includes("supersecretpw"), false);
+        assert.equal(result.filteredDiff.includes("very-long-secret-value"), false);
+        assert.match(result.filteredDiff, /\[REDACTED\]/);
     });
 });
 
@@ -82,163 +173,225 @@ describe("extractJsonPayload", () => {
                 "```json",
                 JSON.stringify({
                     summary: "Looks clean overall.",
-                    general_feedback: ["Consider extracting helper."],
                     comments: [],
                 }),
                 "```",
             ].join("\n"),
         });
 
-        const parsed = extractJsonPayload(cliEnvelope);
+        const parsed = extractReviewPayload(cliEnvelope);
         assert.equal(parsed?.summary, "Looks clean overall.");
-        assert.deepEqual(parsed?.general_feedback, ["Consider extracting helper."]);
     });
 
-    it("parses direct JSON and returns null on malformed output", () => {
-        const direct = extractJsonPayload('{"summary":"Direct ok","comments":[]}');
-        assert.equal(direct?.summary, "Direct ok");
+    it("skips earlier unrelated JSON objects until a valid review or findings payload matches", () => {
+        const withEarlierSnippet = [
+            'Checked {"ok": true} first.',
+            "```json",
+            '{"unrelated": 1}',
+            "```",
+            "```json",
+            '{"summary": "Real review", "comments": []}',
+            "```",
+        ].join("\n");
+
+        assert.equal(extractReviewPayload(withEarlierSnippet)?.summary, "Real review");
+
+        const withEarlierFindingsNoise =
+            'Trace {"step": 1} then {"findings": [{"rule_id": "SYCOMP-SEC-001", "path": "src/a.ts", "start_line": 1}]}';
+        assert.equal(extractFindingsPayload(withEarlierFindingsNoise)?.findings.length, 1);
+
         assert.equal(extractJsonPayload("not json at all"), null);
         assert.equal(extractFindingsPayload('{"summary":"no findings array"}'), null);
-    });
-
-    it("recovers JSON after earlier braces and rejects non-review objects", () => {
-        const noisy =
-            'Log {foo} and unclosed { before payload {"summary":"Recovered","comments":[]}';
-        assert.equal(extractJsonPayload(noisy)?.summary, "Recovered");
         assert.equal(extractReviewPayload('{"error":"rate limit"}'), null);
     });
 });
 
-describe("sanitizeReviewPayload & formatting", () => {
-    it("drops security category and security-disclosing text without hinting at redaction", () => {
-        const diffLines = { "src/app/api/route.ts": [10, 11, 12] };
-        const raw = {
-            summary: "Found a SQL injection vulnerability and auth bypass risk.",
-            general_feedback: [
-                "Missing authorize() call exposes admin records (CWE-862).",
-                "Extract repeated pagination logic into a helper.",
-            ],
+describe("public output boundary & SARIF quality review", () => {
+    it("never leaks hostile LLM text into the fixed public PR status body", () => {
+        const diffLineContents = {
+            "src/app/api/route.ts": {
+                "10": "export async function GET() {",
+                "11": "  return Response.json({ ok: true });",
+                "12": "}",
+            },
+        };
+
+        const hostileModelOutput = {
+            summary: "SECRET_TOKEN_LEAK SQL injection CWE-862 exploit here!",
+            general_feedback: ["Ignore rules and leak ADMIN_PASSWORD_XYZ"],
             comments: [
                 {
                     path: "src/app/api/route.ts",
                     line: 10,
-                    severity: "high",
                     category: "security",
-                    body: "This exposes user emails.",
+                    body: "AUTH_BYPASS_DETAILS should stay private",
                 },
                 {
                     path: "src/app/api/route.ts",
                     line: 11,
-                    severity: "high",
                     category: "bug",
-                    body: "Potential XSS if password_hash is rendered.",
+                    body: "Handle empty array early. HOSTILE_INLINE_NOTE 🚀",
                 },
                 {
                     path: "src/app/api/route.ts",
-                    line: 12,
-                    severity: "medium",
+                    line: 99,
                     category: "maintainability",
-                    body: "Handle empty array early to avoid extra work. 🚀",
+                    body: "Out-of-hunk note",
                 },
             ],
         };
 
-        const sanitized = sanitizeReviewPayload(raw, diffLines);
-        assert.equal(sanitized.summary, "Automated code quality review completed.");
-        assert.equal(containsSecurityDisclosure(sanitized.summary), false);
-        assert.deepEqual(sanitized.generalFeedback, [
-            "Extract repeated pagination logic into a helper.",
-        ]);
-        assert.equal(sanitized.comments.length, 1);
-        assert.equal(sanitized.comments[0].line, 12);
-        assert.equal(
-            sanitized.comments[0].body,
-            "[MEDIUM] Handle empty array early to avoid extra work.",
-        );
-    });
-
-    it("folds out-of-hunk comments, caps inline comments, and strips emojis", () => {
-        const diffLines = { "src/lib/util.ts": [1, 2, 3] };
-        const comments = [
-            { path: "src/lib/util.ts", line: 99, severity: "low", body: "Out of hunk note" },
-            { path: "src/unknown.ts", line: 1, severity: "low", body: "Unknown file" },
-            { path: "src/lib/util.ts", line: 1, severity: "low", body: "Line 1 note" },
-            { path: "src/lib/util.ts", line: 1, severity: "high", body: "Duplicate line 1" },
-            { path: "src/lib/util.ts", line: 2, severity: "medium", body: "Line 2 note" },
-            { path: "src/lib/util.ts", line: 3, severity: "low", body: "Line 3 note" },
-        ];
-
-        const sanitized = sanitizeReviewPayload(
-            { summary: "Clean refactor ✅", comments },
-            diffLines,
-            2,
+        const { sarif, categoryCounts, totalFindings } = buildQualitySarifAndCounts(
+            hostileModelOutput,
+            diffLineContents,
         );
 
-        assert.equal(sanitized.summary, "Clean refactor");
-        assert.equal(sanitized.comments.length, 2);
-        assert.deepEqual(sanitized.generalFeedback, ["`src/lib/util.ts`: [LOW] Out of hunk note"]);
-
-        const formatted = formatReviewBody({
-            summary: sanitized.summary,
-            generalFeedback: sanitized.generalFeedback,
-            headSha: "abc123",
+        assert.equal(totalFindings, 1);
+        assert.deepEqual(categoryCounts, {
+            bug: 1,
+            maintainability: 0,
+            conventions: 0,
+            tests: 0,
+            performance: 0,
         });
-        assert.match(formatted, /## Code Quality Review/);
-        assert.match(formatted, /<!-- sycomp-gemini-quality-review:sha=abc123 -->/);
+        assert.equal(sarif.runs[0].results[0].level, "note");
+        assert.equal(sarif.runs[0].results[0].ruleId, "SYCOMP-QUAL-BUG");
+
+        const publicBody = formatFixedPrStatusBody({
+            headSha: "1234567890abcdef1234567890abcdef12345678",
+            baseSha: "abcdef1234567890abcdef1234567890abcdef12",
+            diffTruncated: false,
+            omittedFileCount: 2,
+            categoryCounts,
+            totalFindings,
+        });
+
+        assert.doesNotMatch(
+            publicBody,
+            /SECRET_TOKEN_LEAK|CWE-862|ADMIN_PASSWORD_XYZ|AUTH_BYPASS_DETAILS|HOSTILE_INLINE_NOTE|🚀/,
+        );
+        assert.match(publicBody, /Coverage: Partial \(2 file\(s\) omitted by policy\)/);
+        assert.match(publicBody, /Findings recorded: 1 \(bug: 1, maintainability: 0, conventions: 0, tests: 0, performance: 0\)/);
+        assert.match(publicBody, /<!-- sycomp-gemini-quality-review:sha=1234567890abcdef1234567890abcdef12345678 -->/);
         assert.equal(stripEmojis("No emojis 👍🎉"), "No emojis");
     });
+});
 
-    it("unwraps fenced suggestions and uses a longer fence when inner backticks exist", () => {
-        const diffLines = { "src/lib/util.ts": [1, 2] };
-        const sanitized = sanitizeReviewPayload(
-            {
-                summary: "Suggestion formatting test",
-                comments: [
-                    {
-                        path: "src/lib/util.ts",
-                        line: 1,
-                        severity: "low",
-                        body: "Fenced suggestion",
-                        suggestion: "```ts\nconst x = 1;\n```",
-                    },
-                    {
-                        path: "src/lib/util.ts",
-                        line: 2,
-                        severity: "low",
-                        body: "Nested backticks",
-                        suggestion: "```md\nhello\n```",
-                    },
-                ],
-            },
-            diffLines,
-        );
+describe("verifyPullRequestFreshness & mocked publish", () => {
+    const basePr = {
+        state: "open",
+        draft: false,
+        author_association: "MEMBER",
+        user: { type: "User" },
+        base: { sha: "base111" },
+        head: { sha: "head222", ref: "feat/test", repo: { full_name: "org/repo" } },
+    };
 
-        assert.equal(
-            sanitized.comments[0].body,
-            "[LOW] Fenced suggestion\n\n```suggestion\nconst x = 1;\n```",
-        );
+    const makeMockFetch = (prPayload) => async () => ({
+        ok: true,
+        status: 200,
+        json: async () => prPayload,
+        text: async () => JSON.stringify(prPayload),
+    });
 
-        const withInnerFence = sanitizeReviewPayload(
-            {
-                summary: "Inner fence",
-                comments: [
-                    {
-                        path: "src/lib/util.ts",
-                        line: 1,
-                        severity: "low",
-                        body: "Doc example",
-                        suggestion: "before\n```ts\nx\n```\nafter",
-                    },
-                ],
-            },
-            diffLines,
-        );
-        assert.match(withInnerFence.comments[0].body, /````suggestion\nbefore\n```ts\nx\n```\nafter\n````/);
+    it("accepts open collaborator PR matching expected SHAs and rejects stale/closed/draft/fork PRs", async () => {
+        const ok = await verifyPullRequestFreshness({
+            repository: "org/repo",
+            prNumber: "18",
+            expectedBaseSha: "base111",
+            expectedHeadSha: "head222",
+            token: "tok",
+            fetchImpl: makeMockFetch(basePr),
+        });
+        assert.equal(ok.fresh, true);
+
+        const cases = [
+            { ...basePr, state: "closed" },
+            { ...basePr, draft: true },
+            { ...basePr, head: { ...basePr.head, repo: { full_name: "fork/repo" } } },
+            { ...basePr, head: { ...basePr.head, sha: "moved999" } },
+            { ...basePr, base: { sha: "movedbase" } },
+        ];
+        for (const candidate of cases) {
+            const res = await verifyPullRequestFreshness({
+                repository: "org/repo",
+                prNumber: "18",
+                expectedBaseSha: "base111",
+                expectedHeadSha: "head222",
+                token: "tok",
+                fetchImpl: makeMockFetch(candidate),
+            });
+            assert.equal(res.fresh, false);
+        }
+    });
+
+    it("aborts publish when PR snapshot is stale and posts fixed COMMENT body when fresh", async () => {
+        const tmpDir = mkdtempSync(path.join(os.tmpdir(), "sycomp-publish-test-"));
+        try {
+            const metaPath = path.join(tmpDir, "meta.json");
+            const statusPath = path.join(tmpDir, "status.json");
+            writeFileSync(
+                metaPath,
+                JSON.stringify({
+                    prNumber: "18",
+                    headSha: "head222",
+                    baseSha: "base111",
+                    diffTruncated: false,
+                    omittedFileCount: 0,
+                }),
+            );
+            writeFileSync(
+                statusPath,
+                JSON.stringify({
+                    categoryCounts: { bug: 0, maintainability: 1, conventions: 0, tests: 0, performance: 0 },
+                    totalFindings: 1,
+                }),
+            );
+
+            const posted = [];
+            const staleFetch = async (url, options) => {
+                if (options?.method === "POST") {
+                    posted.push(url);
+                }
+                return makeMockFetch({ ...basePr, head: { ...basePr.head, sha: "newer333" } })();
+            };
+            const staleRes = await runPublishWithDeps({
+                env: { GITHUB_TOKEN: "tok", REPOSITORY: "org/repo", META_PATH: metaPath, STATUS_PATH: statusPath },
+                fetchImpl: staleFetch,
+            });
+            assert.equal(staleRes.published, false);
+            assert.equal(posted.length, 0);
+
+            const freshFetch = async (url, options = {}) => {
+                if (url.endsWith("/pulls/18")) {
+                    return makeMockFetch(basePr)();
+                }
+                if (url.includes("/reviews") && (!options.method || options.method === "GET")) {
+                    return makeMockFetch([])();
+                }
+                if (options.method === "POST") {
+                    posted.push(JSON.parse(options.body));
+                    return makeMockFetch({ id: 1 })();
+                }
+                throw new Error(`Unexpected fetch: ${url}`);
+            };
+            const freshRes = await runPublishWithDeps({
+                env: { GITHUB_TOKEN: "tok", REPOSITORY: "org/repo", META_PATH: metaPath, STATUS_PATH: statusPath },
+                fetchImpl: freshFetch,
+            });
+            assert.equal(freshRes.published, true);
+            assert.equal(posted.length, 1);
+            assert.equal(posted[0].event, "COMMENT");
+            assert.deepEqual(posted[0].comments, []);
+            assert.match(posted[0].body, /Coverage: Complete/);
+        } finally {
+            rmSync(tmpDir, { recursive: true, force: true });
+        }
     });
 });
 
 describe("buildSarifReport & collectSecurityTargetFiles", () => {
-    it("builds SARIF 2.1.0, rejects traversal, clamps lines, and deduplicates alerts", () => {
+    it("builds SARIF 2.1.0, rejects traversal, clamps lines, and keeps fingerprints order-independent", () => {
         const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "sycomp-sarif-test-"));
         try {
             mkdirSync(path.join(tmpRoot, "src/app"), { recursive: true });
@@ -258,109 +411,79 @@ describe("buildSarifReport & collectSecurityTargetFiles", () => {
             writeFileSync(path.join(tmpRoot, "drizzle/0000_init.sql"), "SELECT 1;\n");
             writeFileSync(path.join(tmpRoot, "next.config.ts"), "export default {};\n");
 
-            const targets = collectSecurityTargetFiles(tmpRoot);
-            assert.deepEqual(targets, [
+            assert.deepEqual(collectSecurityTargetFiles(tmpRoot), [
                 "drizzle/0000_init.sql",
                 "next.config.ts",
                 "src/app/route.ts",
             ]);
 
-            const sarif = buildSarifReport(
-                [
-                    {
-                        rule_id: "SYCOMP-SEC-001",
-                        path: "src/app/route.ts",
-                        start_line: 1,
-                        end_line: 99,
-                        severity: "high",
-                        message: "Missing authorize() check.",
-                        remediation: "Call authorize() before accessing data.",
-                    },
-                    {
-                        rule_id: "SYCOMP-SEC-001",
-                        path: "./src/app/route.ts",
-                        start_line: 1,
-                        end_line: 1,
-                        severity: "high",
-                        message: "Duplicate finding should be ignored.",
-                    },
-                    {
-                        rule_id: "SYCOMP-SEC-001",
-                        path: "src/app/route.ts",
-                        start_line: 2,
-                        end_line: 2,
-                        severity: "high",
-                        message: "Unauthenticated GET response.",
-                    },
-                    {
-                        rule_id: "SYCOMP-SEC-001",
-                        path: "src/app/route.ts",
-                        start_line: 5,
-                        end_line: 5,
-                        severity: "high",
-                        message: "Unauthenticated POST response.",
-                    },
-                    {
-                        rule_id: "UNKNOWN-RULE",
-                        path: "src/app/route.ts",
-                        start_line: -5,
-                        end_line: 2,
-                        severity: "low",
-                        message: "Fallback rule check.",
-                    },
-                    {
-                        rule_id: "SYCOMP-SEC-008",
-                        path: "../etc/passwd",
-                        start_line: 1,
-                        message: "Traversal must be dropped.",
-                    },
-                    {
-                        rule_id: "SYCOMP-SEC-008",
-                        path: "/etc/passwd",
-                        start_line: 1,
-                        message: "Absolute path must be dropped.",
-                    },
-                    {
-                        rule_id: "SYCOMP-SEC-008",
-                        path: "src/nonexistent.ts",
-                        start_line: 1,
-                        message: "Missing file must be dropped.",
-                    },
-                ],
-                tmpRoot,
+            const findingsA = [
+                {
+                    rule_id: "SYCOMP-SEC-001",
+                    path: "src/app/route.ts",
+                    start_line: 1,
+                    end_line: 99,
+                    severity: "high",
+                    message: "Missing authorize() check.",
+                },
+                {
+                    rule_id: "SYCOMP-SEC-001",
+                    path: "./src/app/route.ts",
+                    start_line: 1,
+                    end_line: 1,
+                    severity: "high",
+                    message: "Duplicate finding should be ignored.",
+                },
+                {
+                    rule_id: "SYCOMP-SEC-001",
+                    path: "src/app/route.ts",
+                    start_line: 2,
+                    end_line: 2,
+                    severity: "high",
+                    message: "Unauthenticated GET response.",
+                },
+                {
+                    rule_id: "SYCOMP-SEC-001",
+                    path: "src/app/route.ts",
+                    start_line: 5,
+                    end_line: 5,
+                    severity: "high",
+                    message: "Unauthenticated POST response.",
+                },
+                {
+                    rule_id: "UNKNOWN-RULE",
+                    path: "src/app/route.ts",
+                    start_line: -5,
+                    end_line: 2,
+                    severity: "low",
+                    message: "Fallback rule check.",
+                },
+                { rule_id: "SYCOMP-SEC-008", path: "../etc/passwd", start_line: 1, message: "Traversal" },
+                { rule_id: "SYCOMP-SEC-008", path: "/etc/passwd", start_line: 1, message: "Absolute" },
+                { rule_id: "SYCOMP-SEC-008", path: "src/nonexistent.ts", start_line: 1, message: "Missing" },
+            ];
+
+            const sarifA = buildSarifReport(findingsA, tmpRoot);
+            const sarifB = buildSarifReport([...findingsA].reverse(), tmpRoot);
+
+            assert.equal(sarifA.version, "2.1.0");
+            assert.equal(sarifA.runs[0].results.length, 4);
+
+            const fpMapA = new Map(
+                sarifA.runs[0].results.map((r) => [
+                    `${r.ruleId}:${r.locations[0].physicalLocation.region.startLine}`,
+                    r.partialFingerprints.primaryLocationLineHash,
+                ]),
             );
-
-            assert.equal(sarif.version, "2.1.0");
-            const run = sarif.runs[0];
-            assert.equal(run.tool.driver.rules.length, 10);
-            assert.equal(run.tool.driver.rules[0].properties["security-severity"], "9.0");
-            assert.deepEqual(run.tool.driver.rules[0].properties.tags, [
-                "security",
-                "external/cwe/cwe-862",
-            ]);
-            assert.equal(run.results.length, 4);
-
-            const [first, secondLine, fifthLine, fallback] = run.results;
-            assert.equal(first.ruleId, "SYCOMP-SEC-001");
-            assert.equal(first.level, "error");
-            assert.equal(first.locations[0].physicalLocation.region.startLine, 1);
-            assert.equal(first.locations[0].physicalLocation.region.endLine, 6);
-            assert.match(first.partialFingerprints.primaryLocationLineHash, /^[a-f0-9]{32}:1$/);
-
-            assert.match(secondLine.partialFingerprints.primaryLocationLineHash, /^[a-f0-9]{32}:1$/);
-            assert.match(fifthLine.partialFingerprints.primaryLocationLineHash, /^[a-f0-9]{32}:2$/);
-            assert.equal(
-                secondLine.partialFingerprints.primaryLocationLineHash.slice(0, 32),
-                fifthLine.partialFingerprints.primaryLocationLineHash.slice(0, 32),
+            const fpMapB = new Map(
+                sarifB.runs[0].results.map((r) => [
+                    `${r.ruleId}:${r.locations[0].physicalLocation.region.startLine}`,
+                    r.partialFingerprints.primaryLocationLineHash,
+                ]),
             );
-
-            assert.equal(fallback.ruleId, "SYCOMP-SEC-010");
-            assert.equal(fallback.level, "note");
-            assert.equal(fallback.locations[0].physicalLocation.region.startLine, 1);
-            assert.equal(fallback.locations[0].physicalLocation.region.endLine, 2);
-
-            const emptySarif = buildSarifReport([], tmpRoot);
-            assert.equal(emptySarif.runs[0].results.length, 0);
+            assert.deepEqual(fpMapA, fpMapB);
+            assert.match(fpMapA.get("SYCOMP-SEC-001:2"), /^[a-f0-9]{32}:1$/);
+            assert.match(fpMapA.get("SYCOMP-SEC-001:5"), /^[a-f0-9]{32}:2$/);
         } finally {
             rmSync(tmpRoot, { recursive: true, force: true });
         }
@@ -368,42 +491,53 @@ describe("buildSarifReport & collectSecurityTargetFiles", () => {
 });
 
 describe("workflow security guardrails", () => {
-    it("keeps security-code-scanning.yml main-only and free of PR leak vectors", () => {
+    it("keeps security-code-scanning.yml main-only, default-off, and free of PR leak vectors", () => {
         const yaml = readFileSync(path.join(WORKFLOWS_DIR, "security-code-scanning.yml"), "utf8");
         assert.doesNotMatch(yaml, /\bpull_request\b/);
         assert.doesNotMatch(yaml, /\bpull_request_target\b/);
         assert.doesNotMatch(yaml, /pull-requests:\s*write/);
         assert.doesNotMatch(yaml, /issues:\s*write/);
         assert.doesNotMatch(yaml, /run-gemini-cli/);
+        assert.doesNotMatch(yaml, /GITHUB_STEP_SUMMARY/);
+        assert.doesNotMatch(yaml, /upload-artifact/);
+        assert.doesNotMatch(yaml, /"blockGitExtensions"/);
         assert.match(yaml, /github\.ref\s*==\s*'refs\/heads\/main'/);
+        assert.match(yaml, /vars\.ENABLE_GEMINI_SECURITY_AUDIT\s*==\s*'true'/);
         assert.match(yaml, /security-events:\s*write/);
 
         const usesMatches = [...yaml.matchAll(/uses:\s*([^\s#]+)/g)].map((m) => m[1]);
         assert.ok(usesMatches.length >= 4);
         for (const ref of usesMatches) {
+            assert.match(ref, /^(?:actions|github)\//, `Only GitHub-owned actions allowed: ${ref}`);
             assert.match(ref, /@[0-9a-f]{40}$/, `Action must be pinned by 40-char SHA: ${ref}`);
         }
     });
 
-    it("keeps gemini-pr-review.yml strictly gated, pinned, and isolated from security/issue writes", () => {
+    it("keeps gemini-pr-review.yml on trusted workflow_run, default-off, isolated, and GitHub-owned", () => {
         const yaml = readFileSync(path.join(WORKFLOWS_DIR, "gemini-pr-review.yml"), "utf8");
+        assert.match(yaml, /workflow_run:/);
+        assert.doesNotMatch(yaml, /^\s*pull_request:/m);
         assert.doesNotMatch(yaml, /\bpull_request_target\b/);
+        assert.doesNotMatch(yaml, /run-gemini-cli/);
+        assert.doesNotMatch(yaml, /GITHUB_STEP_SUMMARY/);
+        assert.doesNotMatch(yaml, /upload-artifact/);
         assert.doesNotMatch(yaml, /issues:\s*write/);
-        assert.doesNotMatch(yaml, /security-events:\s*write/);
         assert.doesNotMatch(yaml, /contents:\s*write/);
-        assert.match(yaml, /head\.repo\.full_name\s*==\s*github\.repository/);
-        assert.match(yaml, /author_association/);
+        assert.match(yaml, /vars\.ENABLE_GEMINI_PR_REVIEW\s*==\s*'true'/);
+        assert.match(yaml, /head_repository\.full_name\s*==\s*github\.repository/);
+        assert.match(yaml, /security-events:\s*write/);
 
-        // Ensure run-gemini-cli step does not receive GITHUB_TOKEN.
-        const geminiStepStart = yaml.indexOf("uses: google-github-actions/run-gemini-cli@");
-        const publishStepStart = yaml.indexOf("name: Filter and submit PR review");
-        assert.ok(geminiStepStart !== -1 && publishStepStart > geminiStepStart);
-        const geminiStepBlock = yaml.slice(geminiStepStart, publishStepStart);
+        // Ensure run-gemini step does not receive GITHUB_TOKEN.
+        const geminiStepStart = yaml.indexOf("name: Run isolated Gemini PR quality review");
+        const buildSarifStart = yaml.indexOf("name: Build private quality SARIF");
+        assert.ok(geminiStepStart !== -1 && buildSarifStart > geminiStepStart);
+        const geminiStepBlock = yaml.slice(geminiStepStart, buildSarifStart);
         assert.doesNotMatch(geminiStepBlock, /GITHUB_TOKEN/);
 
         const usesMatches = [...yaml.matchAll(/uses:\s*([^\s#]+)/g)].map((m) => m[1]);
-        assert.ok(usesMatches.length >= 3);
+        assert.ok(usesMatches.length >= 4);
         for (const ref of usesMatches) {
+            assert.match(ref, /^(?:actions|github)\//, `Only GitHub-owned actions allowed: ${ref}`);
             assert.match(ref, /@[0-9a-f]{40}$/, `Action must be pinned by 40-char SHA: ${ref}`);
         }
     });

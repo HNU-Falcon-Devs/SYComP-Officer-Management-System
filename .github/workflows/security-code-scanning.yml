@@ -54,7 +54,7 @@ jobs:
 
   gemini-security-audit:
     name: Gemini Security Audit (Private SARIF)
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && vars.ENABLE_GEMINI_SECURITY_AUDIT == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -101,39 +101,6 @@ jobs:
           SARIF_OUTPUT_PATH: ${{ runner.temp }}/gemini-security.sarif
         run: |
           rm -rf .gemini
-          mkdir -p .gemini
-          cat <<'EOF' > .gemini/settings.json
-          {
-            "context": {
-              "fileName": ["AGENTS.md"]
-            },
-            "model": {
-              "maxSessionTurns": 25
-            },
-            "tools": {
-              "core": [
-                "read_file",
-                "read_many_files",
-                "list_directory",
-                "glob",
-                "grep_search"
-              ],
-              "exclude": [
-                "run_shell_command",
-                "write_file",
-                "replace",
-                "web_fetch",
-                "google_web_search"
-              ]
-            },
-            "security": {
-              "blockGitExtensions": true
-            },
-            "telemetry": {
-              "enabled": false
-            }
-          }
-          EOF
           node .github/scripts/gemini-security-sarif.mjs
 
       - name: Upload SARIF to GitHub Code Scanning

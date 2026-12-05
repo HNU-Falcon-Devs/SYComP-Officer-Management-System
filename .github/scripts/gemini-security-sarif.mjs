@@ -12,8 +12,6 @@ import {
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { extractJsonPayload } from "./gemini-pr-review.mjs";
-
 export const SECURITY_RULES = [
     {
         id: "SYCOMP-SEC-001",
@@ -117,9 +115,158 @@ export const SECURITY_RULES = [
     },
 ];
 
-const RULE_BY_ID = new Map(SECURITY_RULES.map((rule) => [rule.id, rule]));
-const DEFAULT_RULE = RULE_BY_ID.get("SYCOMP-SEC-010");
 const CODE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts", ".sql", ".json"]);
+
+function tryParseObject(candidate) {
+    if (typeof candidate !== "string") {
+        return null;
+    }
+    const trimmed = candidate.trim();
+    if (!trimmed.startsWith("{")) {
+        return null;
+    }
+    try {
+        const parsed = JSON.parse(trimmed);
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+
+function extractBalancedJsonObject(text, isValid = null) {
+    let searchFrom = 0;
+
+    while (searchFrom < text.length) {
+        const start = text.indexOf("{", searchFrom);
+        if (start === -1) {
+            return null;
+        }
+
+        let depth = 0;
+        let inString = false;
+        let escaped = false;
+        let closed = false;
+
+        for (let i = start; i < text.length; i += 1) {
+            const ch = text[i];
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (ch === "\\") {
+                    escaped = true;
+                } else if (ch === '"') {
+                    inString = false;
+                }
+                continue;
+            }
+
+            if (ch === '"') {
+                inString = true;
+            } else if (ch === "{") {
+                depth += 1;
+            } else if (ch === "}") {
+                depth -= 1;
+                if (depth === 0) {
+                    const candidate = tryParseObject(text.slice(start, i + 1));
+                    if (candidate && (!isValid || isValid(candidate))) {
+                        return candidate;
+                    }
+                    searchFrom = i + 1;
+                    closed = true;
+                    break;
+                }
+            }
+        }
+
+        if (!closed) {
+            searchFrom = start + 1;
+        }
+    }
+
+    return null;
+}
+
+function unwrapJsonFromText(text, isValid = null) {
+    if (typeof text !== "string") {
+        return null;
+    }
+    const direct = tryParseObject(text);
+    if (direct && (!isValid || isValid(direct))) {
+        return direct;
+    }
+
+    const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
+    let match;
+    while ((match = fenceRegex.exec(text)) !== null) {
+        const directBlock = tryParseObject(match[1]);
+        const parsed =
+            directBlock && (!isValid || isValid(directBlock))
+                ? directBlock
+                : extractBalancedJsonObject(match[1], isValid);
+        if (parsed) {
+            return parsed;
+        }
+    }
+
+    return extractBalancedJsonObject(text, isValid);
+}
+
+export function extractJsonPayload(rawText, isValid = null) {
+    const outerCheck = isValid
+        ? (obj) => typeof obj.response === "string" || isValid(obj)
+        : null;
+    const parsed = unwrapJsonFromText(rawText, outerCheck);
+    if (!parsed) {
+        return null;
+    }
+
+    if (typeof parsed.response === "string") {
+        return unwrapJsonFromText(parsed.response, isValid);
+    }
+
+    return parsed;
+}
+
+export function setGithubOutput(key, value) {
+    const outputFile = process.env.GITHUB_OUTPUT;
+    if (outputFile) {
+        appendFileSync(outputFile, `${key}=${value}\n`, "utf8");
+    }
+}
+
+export function writeReadOnlyGeminiSettings(
+    targetDir,
+    { maxSessionTurns = 15, allowReadTools = true, contextFiles = [] } = {},
+) {
+    const settingsDir = path.join(targetDir, ".gemini");
+    mkdirSync(settingsDir, { recursive: true });
+
+    const readTools = ["read_file", "read_many_files", "list_directory", "glob", "grep_search"];
+    const writeTools = ["run_shell_command", "write_file", "replace", "web_fetch", "google_web_search"];
+
+    const settings = {
+        context: {
+            fileName: contextFiles,
+        },
+        model: {
+            maxSessionTurns,
+        },
+        tools: {
+            core: allowReadTools ? readTools : [],
+            exclude: allowReadTools ? writeTools : [...writeTools, ...readTools],
+        },
+        security: {
+            blockGitExtensions: true,
+        },
+        telemetry: {
+            enabled: false,
+        },
+    };
+
+    const settingsPath = path.join(settingsDir, "settings.json");
+    writeFileSync(settingsPath, `${JSON.stringify(settings, null, 2)}\n`, "utf8");
+    return settingsPath;
+}
 
 function walkFiles(dirPath, repoRoot, filterFn, results) {
     if (!existsSync(dirPath)) {
@@ -177,11 +324,7 @@ export function collectSecurityTargetFiles(repoRoot) {
 }
 
 export function extractFindingsPayload(rawStdout) {
-    const parsed = extractJsonPayload(rawStdout);
-    if (!parsed || !Array.isArray(parsed.findings)) {
-        return null;
-    }
-    return parsed;
+    return extractJsonPayload(rawStdout, (obj) => Array.isArray(obj.findings));
 }
 
 function mapSeverityToSarifLevel(severity, fallbackLevel) {
@@ -224,10 +367,36 @@ function resolveSafeRepoFile(repoRoot, rawPath) {
     };
 }
 
-export function buildSarifReport(findings, repoRoot) {
-    const results = [];
+function normalizeDiffPath(rawPath) {
+    if (typeof rawPath !== "string" || rawPath.trim().length === 0) {
+        return null;
+    }
+    const normalized = rawPath.trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/^b\//, "");
+    if (
+        !normalized ||
+        path.posix.isAbsolute(normalized) ||
+        path.win32.isAbsolute(rawPath.trim()) ||
+        normalized.split("/").includes("..")
+    ) {
+        return null;
+    }
+    return normalized;
+}
+
+export function buildSarifReport(findings, repoRoot, options = {}) {
+    const {
+        rules = SECURITY_RULES,
+        defaultRuleId = "SYCOMP-SEC-010",
+        toolName = "SYComP Gemini Security Audit",
+        informationUri = "https://github.com/google-gemini/gemini-cli",
+        includeSecurityTags = true,
+        diffLinesMap = null,
+    } = options;
+
+    const ruleById = new Map(rules.map((rule) => [rule.id, rule]));
+    const fallbackRule = ruleById.get(defaultRuleId) ?? rules[rules.length - 1];
+    const normalizedFindings = [];
     const seenKeys = new Set();
-    const fingerprintCounts = new Map();
     const fileLinesCache = new Map();
 
     for (const item of Array.isArray(findings) ? findings : []) {
@@ -235,35 +404,73 @@ export function buildSarifReport(findings, repoRoot) {
             continue;
         }
 
-        const safeFile = resolveSafeRepoFile(repoRoot, item.path);
-        if (!safeFile) {
-            continue;
-        }
-
         const ruleId = typeof item.rule_id === "string" ? item.rule_id.trim().toUpperCase() : "";
-        const rule = RULE_BY_ID.get(ruleId) ?? DEFAULT_RULE;
+        const rule = ruleById.get(ruleId) ?? fallbackRule;
 
-        let lines = fileLinesCache.get(safeFile.uri);
-        if (!lines) {
-            lines = readFileSync(safeFile.absolutePath, "utf8").split(/\r?\n/);
-            fileLinesCache.set(safeFile.uri, lines);
+        let uri = null;
+        let startLine = 1;
+        let endLine = 1;
+        let lineContent = "";
+
+        if (diffLinesMap && typeof diffLinesMap === "object") {
+            const candidateUri = normalizeDiffPath(item.path);
+            if (!candidateUri || !Object.hasOwn(diffLinesMap, candidateUri)) {
+                continue;
+            }
+            const fileLineMap = diffLinesMap[candidateUri];
+            if (!fileLineMap || typeof fileLineMap !== "object") {
+                continue;
+            }
+
+            const rawStart = Number.isInteger(item.start_line)
+                ? item.start_line
+                : Number.parseInt(String(item.start_line ?? ""), 10);
+            if (!Number.isInteger(rawStart) || !Object.hasOwn(fileLineMap, String(rawStart))) {
+                continue;
+            }
+
+            const rawEnd = Number.isInteger(item.end_line)
+                ? item.end_line
+                : Number.parseInt(String(item.end_line ?? rawStart), 10);
+            uri = candidateUri;
+            startLine = rawStart;
+            endLine =
+                Number.isInteger(rawEnd) &&
+                rawEnd >= startLine &&
+                Object.hasOwn(fileLineMap, String(rawEnd))
+                    ? rawEnd
+                    : startLine;
+            lineContent = String(fileLineMap[String(startLine)] ?? "").trim();
+        } else {
+            const safeFile = resolveSafeRepoFile(repoRoot, item.path);
+            if (!safeFile) {
+                continue;
+            }
+            uri = safeFile.uri;
+
+            let lines = fileLinesCache.get(uri);
+            if (!lines) {
+                lines = readFileSync(safeFile.absolutePath, "utf8").split(/\r?\n/);
+                fileLinesCache.set(uri, lines);
+            }
+            const maxLine = Math.max(1, lines.length);
+
+            const rawStart = Number.isInteger(item.start_line)
+                ? item.start_line
+                : Number.parseInt(String(item.start_line ?? "1"), 10);
+            startLine = Math.min(maxLine, Math.max(1, Number.isFinite(rawStart) ? rawStart : 1));
+
+            const rawEnd = Number.isInteger(item.end_line)
+                ? item.end_line
+                : Number.parseInt(String(item.end_line ?? startLine), 10);
+            endLine = Math.min(
+                maxLine,
+                Math.max(startLine, Number.isFinite(rawEnd) ? rawEnd : startLine),
+            );
+            lineContent = (lines[startLine - 1] ?? "").trim();
         }
-        const maxLine = Math.max(1, lines.length);
 
-        const rawStart = Number.isInteger(item.start_line)
-            ? item.start_line
-            : Number.parseInt(String(item.start_line ?? "1"), 10);
-        const startLine = Math.min(maxLine, Math.max(1, Number.isFinite(rawStart) ? rawStart : 1));
-
-        const rawEnd = Number.isInteger(item.end_line)
-            ? item.end_line
-            : Number.parseInt(String(item.end_line ?? startLine), 10);
-        const endLine = Math.min(
-            maxLine,
-            Math.max(startLine, Number.isFinite(rawEnd) ? rawEnd : startLine),
-        );
-
-        const dedupeKey = `${rule.id}:${safeFile.uri}:${startLine}`;
+        const dedupeKey = `${rule.id}:${uri}:${startLine}`;
         if (seenKeys.has(dedupeKey)) {
             continue;
         }
@@ -278,40 +485,61 @@ export function buildSarifReport(findings, repoRoot) {
                 ? ` Remediation: ${item.remediation.trim()}`
                 : "";
 
-        const lineContent = (lines[startLine - 1] ?? "").trim();
+        normalizedFindings.push({
+            rule,
+            uri,
+            startLine,
+            endLine,
+            level: includeSecurityTags
+                ? mapSeverityToSarifLevel(item.severity, rule.defaultLevel)
+                : rule.defaultLevel,
+            messageText: `${messageText}${remediation}`,
+            lineContent,
+        });
+    }
+
+    // Sort before assigning :N occurrences so SARIF fingerprints do not churn with LLM order.
+    normalizedFindings.sort(
+        (a, b) =>
+            a.uri.localeCompare(b.uri) ||
+            a.startLine - b.startLine ||
+            a.rule.id.localeCompare(b.rule.id),
+    );
+
+    const fingerprintCounts = new Map();
+    const results = normalizedFindings.map((entry) => {
         const baseHash = createHash("sha256")
-            .update(`${rule.id}:${safeFile.uri}:${lineContent}`)
+            .update(`${entry.rule.id}:${entry.uri}:${entry.lineContent}`)
             .digest("hex")
             .slice(0, 32);
         const occurrence = (fingerprintCounts.get(baseHash) ?? 0) + 1;
         fingerprintCounts.set(baseHash, occurrence);
-        const lineHash = `${baseHash}:${occurrence}`;
 
-        results.push({
-            ruleId: rule.id,
-            level: mapSeverityToSarifLevel(item.severity, rule.defaultLevel),
+        return {
+            ruleId: entry.rule.id,
+            level: entry.level,
             message: {
-                text: `${messageText}${remediation}`,
+                text: entry.messageText,
             },
             locations: [
                 {
                     physicalLocation: {
                         artifactLocation: {
-                            uri: safeFile.uri,
+                            uri: entry.uri,
                             uriBaseId: "%SRCROOT%",
                         },
                         region: {
-                            startLine,
-                            endLine,
+                            startLine: entry.startLine,
+                            endLine: entry.endLine,
                         },
                     },
                 },
             ],
             partialFingerprints: {
-                primaryLocationLineHash: lineHash,
+                primaryLocationLineHash: `${baseHash}:${occurrence}`,
             },
-        });
-    }
+        };
+    });
 
     return {
         $schema: "https://json.schemastore.org/sarif-2.1.0.json",
@@ -320,18 +548,22 @@ export function buildSarifReport(findings, repoRoot) {
             {
                 tool: {
                     driver: {
-                        name: "SYComP Gemini Security Audit",
-                        informationUri: "https://github.com/google-github-actions/run-gemini-cli",
-                        rules: SECURITY_RULES.map((rule) => ({
+                        name: toolName,
+                        informationUri,
+                        rules: rules.map((rule) => ({
                             id: rule.id,
                             name: rule.name,
                             shortDescription: { text: rule.shortDescription },
                             fullDescription: { text: rule.fullDescription },
                             defaultConfiguration: { level: rule.defaultLevel },
-                            properties: {
-                                "security-severity": rule.securitySeverity,
-                                tags: ["security", `external/cwe/${rule.cwe.toLowerCase()}`],
-                            },
+                            properties: includeSecurityTags
+                                ? {
+                                      "security-severity": rule.securitySeverity,
+                                      tags: ["security", `external/cwe/${rule.cwe.toLowerCase()}`],
+                                  }
+                                : {
+                                      tags: ["code-quality"],
+                                  },
                         })),
                     },
                 },
@@ -376,13 +608,6 @@ function buildSecurityAuditPrompt(targetFiles) {
     ].join("\n");
 }
 
-function setGithubOutput(key, value) {
-    const outputFile = process.env.GITHUB_OUTPUT;
-    if (outputFile) {
-        appendFileSync(outputFile, `${key}=${value}\n`, "utf8");
-    }
-}
-
 function runCliAudit() {
     const sarifOutputPath = process.env.SARIF_OUTPUT_PATH;
     if (!sarifOutputPath) {
@@ -400,6 +625,12 @@ function runCliAudit() {
         console.log("Gemini security audit completed and SARIF written.");
         return;
     }
+
+    writeReadOnlyGeminiSettings(repoRoot, {
+        maxSessionTurns: 25,
+        allowReadTools: true,
+        contextFiles: ["AGENTS.md"],
+    });
 
     const childEnv = {
         ...process.env,
