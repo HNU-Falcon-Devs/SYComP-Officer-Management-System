@@ -17,9 +17,6 @@ export class SmtpEmailProvider implements EmailProvider {
             host: config.host,
             port: config.port,
             secure: config.port === 465,
-            connectionTimeout: 8_000,
-            greetingTimeout: 8_000,
-            socketTimeout: 8_000,
             auth: {
                 user: config.user,
                 pass: config.pass,

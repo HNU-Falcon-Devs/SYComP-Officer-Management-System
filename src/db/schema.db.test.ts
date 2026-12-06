@@ -1,7 +1,8 @@
-import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDb, type DbConnection, type DbTransaction } from "./index";
@@ -1024,15 +1025,95 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
     }, 60_000);
 
     it("enforces WP05 event publication content and completed metadata checks across fresh and upgraded databases", async () => {
-        const applyMigrationFile = async (client: DbConnection["client"], fileName: string) => {
-            const sqlText = readFileSync(join(process.cwd(), "drizzle", fileName), "utf8");
-            const statements = sqlText
-                .split("--> statement-breakpoint")
-                .map((s) => s.trim())
-                .filter(Boolean);
-            for (const stmt of statements) {
-                await client.unsafe(stmt);
+        const drizzleDir = join(process.cwd(), "drizzle");
+        const journal = JSON.parse(readFileSync(join(drizzleDir, "meta/_journal.json"), "utf8")) as {
+            version: string;
+            dialect: string;
+            entries: Array<{ idx: number; version: string; when: number; tag: string; breakpoints: boolean }>;
+        };
+        expect(journal.entries.slice(0, 3).map((entry) => entry.tag)).toEqual([
+            "0000_lush_the_fury",
+            "0001_security_hardening",
+            "0002_next_magma",
+        ]);
+        const hashMigrationFile = (tag: string) =>
+            createHash("sha256").update(readFileSync(join(drizzleDir, `${tag}.sql`), "utf8")).digest("hex");
+
+        const expectedBaselineLedgerEntries = journal.entries.slice(0, 2).map((entry) => ({
+            hash: hashMigrationFile(entry.tag),
+            created_at: String(entry.when),
+        }));
+        const expected0002LedgerEntry = {
+            hash: hashMigrationFile(journal.entries[2].tag),
+            created_at: String(journal.entries[2].when),
+        };
+        const expectedWp05Constraints = [
+            "events_completed_published_meta_chk",
+            "events_publication_content_chk",
+        ];
+
+        const withBaselineMigrationsFolder = async <T>(
+            run: (baselineDir: string) => Promise<T>,
+        ): Promise<T> => {
+            const baselineDir = mkdtempSync(join(tmpdir(), "sycomp-wp05-baseline-"));
+            try {
+                mkdirSync(join(baselineDir, "meta"), { recursive: true });
+                for (const entry of journal.entries.slice(0, 2)) {
+                    copyFileSync(join(drizzleDir, `${entry.tag}.sql`), join(baselineDir, `${entry.tag}.sql`));
+                }
+                writeFileSync(
+                    join(baselineDir, "meta/_journal.json"),
+                    JSON.stringify({ ...journal, entries: journal.entries.slice(0, 2) }, null, 2),
+                    "utf8",
+                );
+                return await run(baselineDir);
+            } finally {
+                rmSync(baselineDir, { recursive: true, force: true });
             }
+        };
+
+        const readMigrationLedger = async (client: DbConnection["client"]) => {
+            const rows = await client<{ id: number | string; hash: string; created_at: string }[]>`
+                SELECT id, hash, created_at::text AS created_at
+                FROM drizzle.__drizzle_migrations
+                ORDER BY id ASC
+            `;
+            return rows.map((row) => ({
+                id: Number(row.id),
+                hash: row.hash,
+                created_at: row.created_at,
+            }));
+        };
+
+        const readWp05EventConstraints = async (client: DbConnection["client"]) => {
+            const rows = await client<{ conname: string }[]>`
+                SELECT conname
+                FROM pg_constraint
+                WHERE conrelid = 'public.events'::regclass
+                  AND contype = 'c'
+                  AND conname IN ('events_publication_content_chk', 'events_completed_published_meta_chk')
+                ORDER BY conname ASC
+            `;
+            return rows.map((row) => row.conname);
+        };
+
+        const extractPgError = (
+            err: unknown,
+        ): { code?: string; constraint_name?: string } | undefined => {
+            if (!err || typeof err !== "object") {
+                return undefined;
+            }
+            const record = err as { code?: string; constraint_name?: string; cause?: unknown };
+            if (typeof record.code === "string") {
+                return { code: record.code, constraint_name: record.constraint_name };
+            }
+            if (record.cause && typeof record.cause === "object") {
+                const cause = record.cause as { code?: string; constraint_name?: string };
+                if (typeof cause.code === "string") {
+                    return { code: cause.code, constraint_name: cause.constraint_name };
+                }
+            }
+            return undefined;
         };
 
         // 1. Fresh migration + positive/negative INSERT and UPDATE checks
@@ -1040,6 +1121,13 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
             const testConn = createDb(dbUrl, { max: 1 });
             try {
                 await migrate(testConn.db, { migrationsFolder: "./drizzle" });
+                expect(await readWp05EventConstraints(testConn.client)).toEqual(expectedWp05Constraints);
+                expect(
+                    (await readMigrationLedger(testConn.client)).map(({ hash, created_at }) => ({
+                        hash,
+                        created_at,
+                    })),
+                ).toEqual([...expectedBaselineLedgerEntries, expected0002LedgerEntry]);
                 const pwHash = await hashPassword("TestPass1234!");
                 const [exec] = await testConn.db
                     .insert(users)
@@ -1190,105 +1278,26 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
             }
         });
 
-        // 2. Populated compatible upgrade succeeds without mutating pre-existing rows
-        await withDisposableDb("sycomp_wp05_compat", async (dbUrl) => {
-            const testConn = createDb(dbUrl, { max: 1 });
-            try {
-                await applyMigrationFile(testConn.client, "0000_lush_the_fury.sql");
-                await applyMigrationFile(testConn.client, "0001_security_hardening.sql");
-                const pwHash = await hashPassword("TestPass1234!");
-                const [exec] = await testConn.db
-                    .insert(users)
-                    .values({
-                        studentIdNumber: "WP05-C1",
-                        firstName: "Compat",
-                        lastName: "User",
-                        fullName: "Compat User",
-                        passwordHash: pwHash,
-                        systemRole: "EXECUTIVE",
-                    })
-                    .returning();
-                const [term] = await testConn.db
-                    .insert(academicTerms)
-                    .values({
-                        code: "WP05-TC",
-                        name: "WP05 Compat Term",
-                        startDate: "2027-01-01",
-                        endDate: "2027-05-01",
-                        status: "ACTIVE",
-                        createdBy: exec.id,
-                    })
-                    .returning();
-                const now = new Date("2027-01-15T00:00:00Z");
-                await testConn.db.insert(events).values([
-                    {
-                        academicTermId: term.id,
-                        title: "Draft Row",
-                        slug: "draft-row",
-                        descriptionHtml: "<p>D</p>",
-                        status: "DRAFT",
-                        createdBy: exec.id,
-                        startAt: new Date("2027-02-01T08:00:00Z"),
-                        endAt: new Date("2027-02-01T10:00:00Z"),
-                    },
-                    {
-                        academicTermId: term.id,
-                        title: "Published Row",
-                        slug: "published-row",
-                        descriptionHtml: "<p>P</p>",
-                        venue: "Room 301",
-                        publicSummary: "Compatible published event.",
-                        status: "PUBLISHED",
-                        publishedBy: exec.id,
-                        publishedAt: now,
-                        createdBy: exec.id,
-                        startAt: new Date("2027-02-02T08:00:00Z"),
-                        endAt: new Date("2027-02-02T10:00:00Z"),
-                    },
-                    {
-                        academicTermId: term.id,
-                        title: "Completed Row",
-                        slug: "completed-row",
-                        descriptionHtml: "<p>C</p>",
-                        venue: "Gymnasium",
-                        publicSummary: "Compatible completed event.",
-                        status: "COMPLETED",
-                        publishedBy: exec.id,
-                        publishedAt: now,
-                        completedBy: exec.id,
-                        completedAt: now,
-                        createdBy: exec.id,
-                        startAt: new Date("2027-02-03T08:00:00Z"),
-                        endAt: new Date("2027-02-03T10:00:00Z"),
-                    },
-                ]);
-
-                await applyMigrationFile(testConn.client, "0002_next_magma.sql");
-                const rows = await testConn.db.select().from(events);
-                expect(rows).toHaveLength(3);
-            } finally {
-                await testConn.client.end({ timeout: 5 });
-            }
-        });
-
-        // 3. Incompatible existing rows fail closed without silent backfill
-        for (const [scenario, prefix] of [
-            ["whitespace_published", "sycomp_wp05_ws"],
-            ["missing_pub_meta_completed", "sycomp_wp05_meta"],
-        ] as const) {
-            await withDisposableDb(prefix, async (dbUrl) => {
+        await withBaselineMigrationsFolder(async (baselineDir) => {
+            // 2. Populated compatible upgrade via tracked Drizzle migrator preserves prior ledger and exact rows
+            await withDisposableDb("sycomp_wp05_compat", async (dbUrl) => {
                 const testConn = createDb(dbUrl, { max: 1 });
                 try {
-                    await applyMigrationFile(testConn.client, "0000_lush_the_fury.sql");
-                    await applyMigrationFile(testConn.client, "0001_security_hardening.sql");
+                    await migrate(testConn.db, { migrationsFolder: baselineDir });
+                    const baselineLedger = await readMigrationLedger(testConn.client);
+                    expect(baselineLedger.map(({ hash, created_at }) => ({ hash, created_at }))).toEqual(
+                        expectedBaselineLedgerEntries,
+                    );
+                    expect(await readWp05EventConstraints(testConn.client)).toEqual([]);
+
                     const pwHash = await hashPassword("TestPass1234!");
                     const [exec] = await testConn.db
                         .insert(users)
                         .values({
-                            studentIdNumber: "WP05-INC",
-                            firstName: "Incompat",
+                            studentIdNumber: "WP05-C1",
+                            firstName: "Compat",
                             lastName: "User",
-                            fullName: "Incompat User",
+                            fullName: "Compat User",
                             passwordHash: pwHash,
                             systemRole: "EXECUTIVE",
                         })
@@ -1296,8 +1305,8 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
                     const [term] = await testConn.db
                         .insert(academicTerms)
                         .values({
-                            code: "WP05-TI",
-                            name: "WP05 Incompat Term",
+                            code: "WP05-TC",
+                            name: "WP05 Compat Term",
                             startDate: "2027-01-01",
                             endDate: "2027-05-01",
                             status: "ACTIVE",
@@ -1305,65 +1314,220 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
                         })
                         .returning();
                     const now = new Date("2027-01-15T00:00:00Z");
+                    await testConn.db.insert(events).values([
+                        {
+                            academicTermId: term.id,
+                            title: "Draft Row",
+                            slug: "draft-row",
+                            descriptionHtml: "<p>D</p>",
+                            status: "DRAFT",
+                            createdBy: exec.id,
+                            startAt: new Date("2027-02-01T08:00:00Z"),
+                            endAt: new Date("2027-02-01T10:00:00Z"),
+                        },
+                        {
+                            academicTermId: term.id,
+                            title: "Published Row",
+                            slug: "published-row",
+                            descriptionHtml: "<p>P</p>",
+                            venue: "Room 301",
+                            publicSummary: "Compatible published event.",
+                            status: "PUBLISHED",
+                            publishedBy: exec.id,
+                            publishedAt: now,
+                            createdBy: exec.id,
+                            startAt: new Date("2027-02-02T08:00:00Z"),
+                            endAt: new Date("2027-02-02T10:00:00Z"),
+                        },
+                        {
+                            academicTermId: term.id,
+                            title: "Completed Row",
+                            slug: "completed-row",
+                            descriptionHtml: "<p>C</p>",
+                            venue: "Gymnasium",
+                            publicSummary: "Compatible completed event.",
+                            status: "COMPLETED",
+                            publishedBy: exec.id,
+                            publishedAt: now,
+                            completedBy: exec.id,
+                            completedAt: now,
+                            createdBy: exec.id,
+                            startAt: new Date("2027-02-03T08:00:00Z"),
+                            endAt: new Date("2027-02-03T10:00:00Z"),
+                        },
+                    ]);
 
-                    const [badRow] = await testConn.db
-                        .insert(events)
-                        .values(
-                            scenario === "whitespace_published"
-                                ? {
-                                      academicTermId: term.id,
-                                      title: "Bad Published",
-                                      slug: "bad-published",
-                                      descriptionHtml: "<p>Bad</p>",
-                                      venue: "\u00A0  ",
-                                      publicSummary: "Has summary",
-                                      status: "PUBLISHED",
-                                      publishedBy: exec.id,
-                                      publishedAt: now,
-                                      createdBy: exec.id,
-                                      startAt: new Date("2027-02-01T08:00:00Z"),
-                                      endAt: new Date("2027-02-01T10:00:00Z"),
-                                  }
-                                : {
-                                      academicTermId: term.id,
-                                      title: "Bad Completed",
-                                      slug: "bad-completed",
-                                      descriptionHtml: "<p>Bad</p>",
-                                      venue: "Main Hall",
-                                      publicSummary: "Has summary",
-                                      status: "COMPLETED",
-                                      publishedBy: null,
-                                      publishedAt: null,
-                                      completedBy: exec.id,
-                                      completedAt: now,
-                                      createdBy: exec.id,
-                                      startAt: new Date("2027-02-01T08:00:00Z"),
-                                      endAt: new Date("2027-02-01T10:00:00Z"),
-                                  },
-                        )
-                        .returning();
+                    const beforeRows = await testConn.db.select().from(events).orderBy(asc(events.id));
 
-                    let migrationErr: unknown;
-                    try {
-                        await applyMigrationFile(testConn.client, "0002_next_magma.sql");
-                    } catch (err) {
-                        migrationErr = err;
-                    }
-                    expect(migrationErr).toBeDefined();
-                    expect((migrationErr as { code?: string })?.code).toBe("23514");
+                    await migrate(testConn.db, { migrationsFolder: "./drizzle" });
 
-                    // Existing row remains untouched
-                    const [afterRow] = await testConn.db
-                        .select()
-                        .from(events)
-                        .where(eq(events.id, badRow.id));
-                    expect(afterRow.venue).toBe(badRow.venue);
-                    expect(afterRow.publishedAt).toEqual(badRow.publishedAt);
+                    const upgradedLedger = await readMigrationLedger(testConn.client);
+                    expect(upgradedLedger).toHaveLength(3);
+                    expect(upgradedLedger.slice(0, 2)).toEqual(baselineLedger);
+                    expect({
+                        hash: upgradedLedger[2].hash,
+                        created_at: upgradedLedger[2].created_at,
+                    }).toEqual(expected0002LedgerEntry);
+                    expect(await readWp05EventConstraints(testConn.client)).toEqual(expectedWp05Constraints);
+
+                    const afterRows = await testConn.db.select().from(events).orderBy(asc(events.id));
+                    expect(afterRows).toEqual(beforeRows);
+
+                    // Idempotent re-run leaves ledger and retained rows unchanged
+                    await migrate(testConn.db, { migrationsFolder: "./drizzle" });
+                    expect(await readMigrationLedger(testConn.client)).toEqual(upgradedLedger);
+                    expect(await testConn.db.select().from(events).orderBy(asc(events.id))).toEqual(beforeRows);
                 } finally {
                     await testConn.client.end({ timeout: 5 });
                 }
             });
-        }
+
+            // 3. Incompatible existing rows roll back schema + ledger atomically, preserve rows, and retry cleanly once remediated
+            for (const [scenario, prefix] of [
+                ["whitespace_published", "sycomp_wp05_ws"],
+                ["missing_pub_meta_completed", "sycomp_wp05_meta"],
+            ] as const) {
+                await withDisposableDb(prefix, async (dbUrl) => {
+                    const testConn = createDb(dbUrl, { max: 1 });
+                    try {
+                        await migrate(testConn.db, { migrationsFolder: baselineDir });
+                        const baselineLedger = await readMigrationLedger(testConn.client);
+                        expect(baselineLedger.map(({ hash, created_at }) => ({ hash, created_at }))).toEqual(
+                            expectedBaselineLedgerEntries,
+                        );
+                        expect(await readWp05EventConstraints(testConn.client)).toEqual([]);
+
+                        const pwHash = await hashPassword("TestPass1234!");
+                        const [exec] = await testConn.db
+                            .insert(users)
+                            .values({
+                                studentIdNumber: "WP05-INC",
+                                firstName: "Incompat",
+                                lastName: "User",
+                                fullName: "Incompat User",
+                                passwordHash: pwHash,
+                                systemRole: "EXECUTIVE",
+                            })
+                            .returning();
+                        const [term] = await testConn.db
+                            .insert(academicTerms)
+                            .values({
+                                code: "WP05-TI",
+                                name: "WP05 Incompat Term",
+                                startDate: "2027-01-01",
+                                endDate: "2027-05-01",
+                                status: "ACTIVE",
+                                createdBy: exec.id,
+                            })
+                            .returning();
+                        const now = new Date("2027-01-15T00:00:00Z");
+
+                        const [, badRow] = await testConn.db
+                            .insert(events)
+                            .values([
+                                {
+                                    academicTermId: term.id,
+                                    title: "Valid Sibling Published",
+                                    slug: "valid-sibling-published",
+                                    descriptionHtml: "<p>Valid</p>",
+                                    venue: "Room 101",
+                                    publicSummary: "Valid sibling event.",
+                                    status: "PUBLISHED",
+                                    publishedBy: exec.id,
+                                    publishedAt: now,
+                                    createdBy: exec.id,
+                                    startAt: new Date("2027-02-01T08:00:00Z"),
+                                    endAt: new Date("2027-02-01T10:00:00Z"),
+                                },
+                                scenario === "whitespace_published"
+                                    ? {
+                                          academicTermId: term.id,
+                                          title: "Bad Published",
+                                          slug: "bad-published",
+                                          descriptionHtml: "<p>Bad</p>",
+                                          venue: "\u00A0  ",
+                                          publicSummary: "Has summary",
+                                          status: "PUBLISHED",
+                                          publishedBy: exec.id,
+                                          publishedAt: now,
+                                          createdBy: exec.id,
+                                          startAt: new Date("2027-02-02T08:00:00Z"),
+                                          endAt: new Date("2027-02-02T10:00:00Z"),
+                                      }
+                                    : {
+                                          academicTermId: term.id,
+                                          title: "Bad Completed",
+                                          slug: "bad-completed",
+                                          descriptionHtml: "<p>Bad</p>",
+                                          venue: "Main Hall",
+                                          publicSummary: "Has summary",
+                                          status: "COMPLETED",
+                                          publishedBy: null,
+                                          publishedAt: null,
+                                          completedBy: exec.id,
+                                          completedAt: now,
+                                          createdBy: exec.id,
+                                          startAt: new Date("2027-02-02T08:00:00Z"),
+                                          endAt: new Date("2027-02-02T10:00:00Z"),
+                                      },
+                            ])
+                            .returning();
+
+                        const beforeRows = await testConn.db.select().from(events).orderBy(asc(events.id));
+
+                        let migrationErr: unknown;
+                        try {
+                            await migrate(testConn.db, { migrationsFolder: "./drizzle" });
+                        } catch (err) {
+                            migrationErr = err;
+                        }
+                        expect(migrationErr).toBeDefined();
+                        const pgErr = extractPgError(migrationErr);
+                        expect(pgErr?.code).toBe("23514");
+                        expect(pgErr?.constraint_name).toBe(
+                            scenario === "whitespace_published"
+                                ? "events_publication_content_chk"
+                                : "events_completed_published_meta_chk",
+                        );
+
+                        // Atomic schema & ledger rollback: zero partial constraints and ledger untouched
+                        expect(await readWp05EventConstraints(testConn.client)).toEqual([]);
+                        expect(await readMigrationLedger(testConn.client)).toEqual(baselineLedger);
+
+                        // Exact pre-existing rows remain untouched
+                        expect(await testConn.db.select().from(events).orderBy(asc(events.id))).toEqual(beforeRows);
+
+                        // Remediating the incompatible synthetic row allows clean retry via tracked migrator
+                        await testConn.db
+                            .update(events)
+                            .set(
+                                scenario === "whitespace_published"
+                                    ? { venue: "Main Hall" }
+                                    : { publishedBy: exec.id, publishedAt: now },
+                            )
+                            .where(eq(events.id, badRow.id));
+
+                        const remediatedRows = await testConn.db.select().from(events).orderBy(asc(events.id));
+
+                        await migrate(testConn.db, { migrationsFolder: "./drizzle" });
+
+                        expect(await readWp05EventConstraints(testConn.client)).toEqual(expectedWp05Constraints);
+                        const retriedLedger = await readMigrationLedger(testConn.client);
+                        expect(retriedLedger).toHaveLength(3);
+                        expect(retriedLedger.slice(0, 2)).toEqual(baselineLedger);
+                        expect({
+                            hash: retriedLedger[2].hash,
+                            created_at: retriedLedger[2].created_at,
+                        }).toEqual(expected0002LedgerEntry);
+                        expect(await testConn.db.select().from(events).orderBy(asc(events.id))).toEqual(
+                            remediatedRows,
+                        );
+                    } finally {
+                        await testConn.client.end({ timeout: 5 });
+                    }
+                });
+            }
+        });
     }, 60_000);
 
     it("serializes WP02 governance transactions across connections with durable ACCOUNT_HOLD revocation and atomic audit rollbacks", async () => {

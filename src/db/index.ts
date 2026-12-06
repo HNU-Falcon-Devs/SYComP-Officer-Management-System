@@ -18,8 +18,6 @@ export function createDb(connectionUrl: string, options?: { max?: number }): DbC
     const client = postgres(connectionUrl, {
         prepare: false,
         max: options?.max ?? 5,
-        idle_timeout: 20,
-        connect_timeout: 8,
     });
     const db = drizzle(client, { schema });
     return { db, client };
