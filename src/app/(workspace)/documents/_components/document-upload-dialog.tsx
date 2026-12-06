@@ -2,7 +2,6 @@
 
 import { useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from "react";
 import {
-    AlertCircle,
     FileUp,
     FolderTree,
     Link2,
@@ -23,6 +22,7 @@ import {
     validateExternalDriveUrl,
     validateUploadFileDescriptor,
 } from "@/lib/drive/classifier";
+import { ErrorAlert } from "@/components/shared/error-alert";
 
 function resolveUploadMimeType(file: File): string {
     if (file.type) {
@@ -428,16 +428,7 @@ function DocumentUploadDialogBody({
                     </button>
                 </div>
 
-                {errorMsg ? (
-                    <div
-                        role="alert"
-                        aria-live="polite"
-                        className="mt-4 flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm font-medium text-destructive"
-                    >
-                        <AlertCircle className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                        <span>{errorMsg}</span>
-                    </div>
-                ) : null}
+                <ErrorAlert message={errorMsg} className="mt-4" />
 
                 <form onSubmit={handleSubmit} className="mt-4 flex flex-col gap-4">
                     <div className="flex flex-col gap-1.5">

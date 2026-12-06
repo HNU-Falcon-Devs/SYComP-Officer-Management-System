@@ -90,6 +90,7 @@ export async function GET(request: Request) {
                       .where(
                           and(
                               eq(officerAppointments.academicTermId, targetTermId),
+                              eq(officerAppointments.isCurrent, true),
                               inArray(officerAppointments.userId, userIds),
                           ),
                       )

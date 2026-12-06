@@ -1,9 +1,8 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import {
-    AlertCircle,
     Download,
     KeyRound,
     Loader2,
@@ -15,10 +14,15 @@ import {
 import { toast } from "sonner";
 import type { AccountStatus, SystemRole } from "@/config/permissions";
 import { ROUTES } from "@/config/routes";
+import { apiFetch } from "@/lib/api-client";
+import { ErrorAlert } from "@/components/shared/error-alert";
+import { PaginationBar } from "@/components/shared/pagination-bar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+
+const DIRECTORY_PAGE_LIMIT = 25;
 
 export interface DirectoryUserItem {
     id: string;
@@ -84,6 +88,7 @@ export function DirectoryTable({
     const router = useRouter();
     const [items, setItems] = useState<DirectoryUserItem[]>(initialItems);
     const [total, setTotal] = useState(initialTotal);
+    const [page, setPage] = useState(1);
     const [q, setQ] = useState("");
     const [statusFilter, setStatusFilter] = useState("");
     const [roleFilter, setRoleFilter] = useState("");
@@ -96,35 +101,56 @@ export function DirectoryTable({
     const [reason, setReason] = useState("");
     const [savingAction, setSavingAction] = useState(false);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
+    const abortRef = useRef<AbortController | null>(null);
 
-    function buildQueryParams() {
+    useEffect(() => {
+        return () => {
+            abortRef.current?.abort();
+        };
+    }, []);
+
+    function buildQueryParams(targetPage?: number) {
         const params = new URLSearchParams();
         if (q.trim()) params.set("q", q.trim());
         if (statusFilter) params.set("status", statusFilter);
         if (roleFilter) params.set("role", roleFilter);
         if (termId) params.set("termId", termId);
+        if (targetPage !== undefined) {
+            params.set("page", String(targetPage));
+            params.set("limit", String(DIRECTORY_PAGE_LIMIT));
+        }
         return params;
     }
 
-    async function fetchDirectory(event?: FormEvent<HTMLFormElement>) {
-        event?.preventDefault();
+    async function fetchDirectory(targetPage = 1) {
+        abortRef.current?.abort();
+        const controller = new AbortController();
+        abortRef.current = controller;
+
         setLoading(true);
         setErrorMsg(null);
         try {
-            const params = buildQueryParams();
-            const res = await fetch(`${ROUTES.api.adminDirectory}?${params.toString()}`);
-            const payload = (await res.json()) as {
-                data?: { items: DirectoryUserItem[]; pagination: { total: number } };
-                error?: { message?: string };
-            };
-            if (!res.ok || !payload.data) {
-                setErrorMsg(payload.error?.message ?? "Failed to search directory.");
+            const params = buildQueryParams(targetPage);
+            const res = await apiFetch<{
+                items: DirectoryUserItem[];
+                pagination: { page: number; total: number };
+            }>(`${ROUTES.api.adminDirectory}?${params.toString()}`, {
+                signal: controller.signal,
+                fallbackError: "Failed to search directory.",
+            });
+            if (!res.ok) {
+                if (!res.aborted) {
+                    setErrorMsg(res.message);
+                }
                 return;
             }
-            setItems(payload.data.items);
-            setTotal(payload.data.pagination.total);
+            setItems(res.data.items);
+            setTotal(res.data.pagination.total);
+            setPage(res.data.pagination.page);
         } finally {
-            setLoading(false);
+            if (abortRef.current === controller) {
+                setLoading(false);
+            }
         }
     }
 
@@ -135,22 +161,23 @@ export function DirectoryTable({
         setSavingAction(true);
 
         try {
-            const res = await fetch(`${ROUTES.api.adminUsers}/${managedUser.id}/status`, {
-                method: "PATCH",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ accountStatus: nextStatus, reason }),
-            });
-            const payload = (await res.json()) as {
-                error?: { message?: string };
-            };
+            const res = await apiFetch<Record<string, unknown>>(
+                `${ROUTES.api.adminUsers}/${managedUser.id}/status`,
+                {
+                    method: "PATCH",
+                    headers: { "Content-Type": "application/json" },
+                    fallbackError: "Failed to update account status.",
+                    body: JSON.stringify({ accountStatus: nextStatus, reason }),
+                },
+            );
             if (!res.ok) {
-                setErrorMsg(payload.error?.message ?? "Failed to update account status.");
+                setErrorMsg(res.message);
                 return;
             }
             toast.success(`${managedUser.studentIdNumber} updated to ${nextStatus}.`);
             setManagedUser(null);
             setReason("");
-            await fetchDirectory();
+            await fetchDirectory(page);
             router.refresh();
         } finally {
             setSavingAction(false);
@@ -162,16 +189,17 @@ export function DirectoryTable({
         setErrorMsg(null);
         setSavingAction(true);
         try {
-            const res = await fetch(`${ROUTES.api.adminUsers}/${managedUser.id}/reset-password`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ reason }),
-            });
-            const payload = (await res.json()) as {
-                error?: { message?: string };
-            };
+            const res = await apiFetch<Record<string, unknown>>(
+                `${ROUTES.api.adminUsers}/${managedUser.id}/reset-password`,
+                {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    fallbackError: "Failed to reset password.",
+                    body: JSON.stringify({ reason }),
+                },
+            );
             if (!res.ok) {
-                setErrorMsg(payload.error?.message ?? "Failed to reset password.");
+                setErrorMsg(res.message);
                 return;
             }
             toast.success(
@@ -189,20 +217,17 @@ export function DirectoryTable({
 
     return (
         <div className="flex flex-col gap-6">
-            {errorMsg ? (
-                <div
-                    role="alert"
-                    aria-live="polite"
-                    className="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/10 p-3.5 text-sm font-medium text-destructive"
-                >
-                    <AlertCircle className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                    <span>{errorMsg}</span>
-                </div>
-            ) : null}
+            <ErrorAlert message={errorMsg} />
 
             <Card>
                 <CardContent className="p-4">
-                    <form onSubmit={fetchDirectory} className="grid gap-3 md:grid-cols-5">
+                    <form
+                        onSubmit={(e) => {
+                            e.preventDefault();
+                            void fetchDirectory(1);
+                        }}
+                        className="grid gap-3 md:grid-cols-5"
+                    >
                         <div className="relative md:col-span-2">
                             <Search
                                 className="pointer-events-none absolute top-3 left-3 size-4 text-muted-foreground"
@@ -412,6 +437,15 @@ export function DirectoryTable({
                         </tbody>
                     </table>
                 </div>
+
+                <PaginationBar
+                    page={page}
+                    limit={DIRECTORY_PAGE_LIMIT}
+                    total={total}
+                    disabled={loading}
+                    itemLabel="accounts"
+                    onPageChange={(nextPage) => void fetchDirectory(nextPage)}
+                />
             </div>
         </div>
     );

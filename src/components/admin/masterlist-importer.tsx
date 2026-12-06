@@ -3,7 +3,6 @@
 import { useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import {
-    AlertCircle,
     AlertTriangle,
     CheckCircle2,
     Download,
@@ -14,6 +13,7 @@ import {
 import { toast } from "sonner";
 import { ROUTES } from "@/config/routes";
 import { apiFetch } from "@/lib/api-client";
+import { ErrorAlert } from "@/components/shared/error-alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -230,16 +230,7 @@ export function MasterlistImporter({
 
     return (
         <div className="flex flex-col gap-6">
-            {errorMsg ? (
-                <div
-                    role="alert"
-                    aria-live="polite"
-                    className="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/10 p-3.5 text-sm font-medium text-destructive"
-                >
-                    <AlertCircle className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                    <span>{errorMsg}</span>
-                </div>
-            ) : null}
+            <ErrorAlert message={errorMsg} />
 
             {isSuperAdmin ? (
                 <Card>

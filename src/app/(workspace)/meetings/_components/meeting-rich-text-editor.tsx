@@ -81,10 +81,10 @@ interface ParsedNode {
     children: ParsedNode[];
 }
 
-function parseAllowlistedHtml(html: string): ParsedNode[] {
+export function parseAllowlistedHtml(html: string): ParsedNode[] {
     const root: ParsedNode = { tag: null, children: [] };
     const stack: ParsedNode[] = [root];
-    const tokenRe = /<\/?([a-zA-Z0-9-]+)([^>]*)>|([^<]+)/g;
+    const tokenRe = /<\/?([a-zA-Z][a-zA-Z0-9-]*)((?:\s[^<>]*|\/)?)>|([^<]+|<)/g;
 
     let skipDepth = 0;
     let skipTagName: string | null = null;

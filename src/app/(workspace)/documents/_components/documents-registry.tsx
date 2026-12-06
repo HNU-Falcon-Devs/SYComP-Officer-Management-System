@@ -1,12 +1,8 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
-    AlertCircle,
-    ChevronLeft,
-    ChevronRight,
     FileUp,
-    FolderOpen,
     Link2,
     Loader2,
     RotateCcw,
@@ -14,21 +10,22 @@ import {
 } from "lucide-react";
 import type { SystemRole } from "@/config/permissions";
 import { ROUTES } from "@/config/routes";
-import { formatManilaTimestamp } from "@/lib/admin/audit-logs";
+import { apiFetch } from "@/lib/api-client";
 import {
     DOCUMENT_STATUSES,
     DOCUMENT_STORAGE_MODES,
     DOCUMENTS_DEFAULT_LIMIT,
-    formatFileSizeBytes,
     type ActiveDocumentTypeOption,
     type DocumentDto,
     type DocumentEventOption,
     type DocumentTermOption,
 } from "@/lib/drive/validation";
+import { DocumentsTable } from "@/components/shared/documents-table";
+import { ErrorAlert } from "@/components/shared/error-alert";
+import { PaginationBar } from "@/components/shared/pagination-bar";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { DocumentDetailDrawer } from "./document-detail-drawer";
-import { DocumentStatusBadge, StorageModeBadge } from "./document-status-badge";
 import { DocumentUploadDialog } from "./document-upload-dialog";
 
 interface DocumentsRegistryProps {
@@ -70,8 +67,14 @@ export function DocumentsRegistry({
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
     const [uploadDialogMode, setUploadDialogMode] = useState<"upload" | "external" | null>(null);
     const [selectedDoc, setSelectedDoc] = useState<DocumentDto | null>(null);
+    const abortRef = useRef<AbortController | null>(null);
 
-    const totalPages = Math.max(1, Math.ceil(total / DOCUMENTS_DEFAULT_LIMIT));
+    useEffect(() => {
+        return () => {
+            abortRef.current?.abort();
+        };
+    }, []);
+
     const hasActiveFilters = Boolean(
         q.trim() || academicTermId || documentTypeId || status || storageMode || fromDate || toDate,
     );
@@ -92,6 +95,10 @@ export function DocumentsRegistry({
     }
 
     async function fetchDocuments(targetPage: number, reset = false) {
+        abortRef.current?.abort();
+        const controller = new AbortController();
+        abortRef.current = controller;
+
         setLoading(true);
         setErrorMsg(null);
         try {
@@ -102,23 +109,26 @@ export function DocumentsRegistry({
                   })
                 : buildParams(targetPage);
 
-            const res = await fetch(`${ROUTES.api.documents}?${params.toString()}`);
-            const payload = (await res.json()) as {
-                data?: {
-                    items: DocumentDto[];
-                    pagination: { page: number; total: number };
-                };
-                error?: { message?: string };
-            };
-            if (!res.ok || !payload.data) {
-                setErrorMsg(payload.error?.message ?? "Failed to load documents.");
+            const res = await apiFetch<{
+                items: DocumentDto[];
+                pagination: { page: number; total: number };
+            }>(`${ROUTES.api.documents}?${params.toString()}`, {
+                signal: controller.signal,
+                fallbackError: "Failed to load documents.",
+            });
+            if (!res.ok) {
+                if (!res.aborted) {
+                    setErrorMsg(res.message);
+                }
                 return;
             }
-            setItems(payload.data.items);
-            setTotal(payload.data.pagination.total);
-            setPage(payload.data.pagination.page);
+            setItems(res.data.items);
+            setTotal(res.data.pagination.total);
+            setPage(res.data.pagination.page);
         } finally {
-            setLoading(false);
+            if (abortRef.current === controller) {
+                setLoading(false);
+            }
         }
     }
 
@@ -172,16 +182,7 @@ export function DocumentsRegistry({
                 </div>
             </div>
 
-            {errorMsg ? (
-                <div
-                    role="alert"
-                    aria-live="polite"
-                    className="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/10 p-3.5 text-sm font-medium text-destructive"
-                >
-                    <AlertCircle className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                    <span>{errorMsg}</span>
-                </div>
-            ) : null}
+            <ErrorAlert message={errorMsg} />
 
             <div className="overflow-hidden rounded-lg border border-border bg-card">
                 <form
@@ -294,130 +295,26 @@ export function DocumentsRegistry({
                     </div>
                 </form>
 
-                {items.length === 0 ? (
-                    <div className="flex flex-col items-center justify-center gap-2 px-6 py-12 text-center">
-                        <FolderOpen
-                            className="size-10 text-muted-foreground"
-                            strokeWidth={1.5}
-                            aria-hidden="true"
-                        />
-                        <p className="text-sm text-muted-foreground">
-                            {hasActiveFilters
-                                ? "No documents match the current filters."
-                                : "No documents have been archived in this workspace yet."}
-                        </p>
-                        {!hasActiveFilters ? (
-                            <Button
-                                type="button"
-                                size="sm"
-                                className="mt-1"
-                                onClick={() => setUploadDialogMode("upload")}
-                            >
-                                <FileUp className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                                <span>Upload Document</span>
-                            </Button>
-                        ) : null}
-                    </div>
-                ) : (
-                    <div className="overflow-x-auto">
-                        <table className="w-full min-w-[780px] border-collapse text-left text-sm">
-                            <thead>
-                                <tr className="border-b border-border bg-muted/60 text-xs font-medium text-muted-foreground">
-                                    <th className="px-4 py-3">Document</th>
-                                    <th className="px-4 py-3">Category &amp; Scope</th>
-                                    <th className="px-4 py-3">Status</th>
-                                    <th className="px-4 py-3">Source</th>
-                                    <th className="px-4 py-3">Uploaded (PHT)</th>
-                                    <th className="px-4 py-3 text-right">Actions</th>
-                                </tr>
-                            </thead>
-                            <tbody className="divide-y divide-border">
-                                {items.map((doc) => (
-                                    <tr key={doc.id} className="hover:bg-muted/30">
-                                        <td className="px-4 py-3">
-                                            <div className="font-medium text-foreground">{doc.title}</div>
-                                            <div className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
-                                                {doc.originalFilename ?? doc.drivePathDisplay}
-                                            </div>
-                                        </td>
-                                        <td className="px-4 py-3">
-                                            <div className="text-sm text-foreground">
-                                                {doc.documentType.name}
-                                            </div>
-                                            <div className="mt-0.5 text-xs text-muted-foreground">
-                                                {doc.event
-                                                    ? `Event: ${doc.event.title}`
-                                                    : doc.meeting
-                                                      ? `Meeting: ${doc.meeting.title}`
-                                                      : "General"}
-                                            </div>
-                                        </td>
-                                        <td className="px-4 py-3">
-                                            <DocumentStatusBadge status={doc.status} />
-                                        </td>
-                                        <td className="px-4 py-3">
-                                            <div className="flex flex-col items-start gap-1">
-                                                <StorageModeBadge mode={doc.storageMode} />
-                                                <span className="font-mono text-xs text-muted-foreground">
-                                                    {formatFileSizeBytes(doc.fileSizeBytes)}
-                                                </span>
-                                            </div>
-                                        </td>
-                                        <td className="px-4 py-3">
-                                            <div className="text-xs text-foreground">
-                                                {doc.uploadedBy?.fullName ?? "Unknown"}
-                                            </div>
-                                            <div className="font-mono text-xs text-muted-foreground">
-                                                {formatManilaTimestamp(doc.createdAt)}
-                                            </div>
-                                        </td>
-                                        <td className="px-4 py-3 text-right">
-                                            <Button
-                                                type="button"
-                                                variant="secondary"
-                                                size="sm"
-                                                onClick={() => setSelectedDoc(doc)}
-                                            >
-                                                Inspect
-                                            </Button>
-                                        </td>
-                                    </tr>
-                                ))}
-                            </tbody>
-                        </table>
-                    </div>
-                )}
+                <DocumentsTable
+                    items={items}
+                    loading={loading}
+                    showContextColumn
+                    emptyMessage={
+                        hasActiveFilters
+                            ? "No documents match the current filters."
+                            : "No documents have been archived in this workspace yet."
+                    }
+                    onSelectDocument={setSelectedDoc}
+                />
 
-                {total > DOCUMENTS_DEFAULT_LIMIT ? (
-                    <div className="flex items-center justify-between border-t border-border px-4 py-3 text-xs text-muted-foreground">
-                        <span>
-                            Page <span className="font-mono text-foreground">{page}</span> of{" "}
-                            <span className="font-mono text-foreground">{totalPages}</span>
-                        </span>
-                        <div className="flex gap-2">
-                            <Button
-                                type="button"
-                                variant="secondary"
-                                size="sm"
-                                disabled={loading || page <= 1}
-                                onClick={() => void fetchDocuments(page - 1)}
-                            >
-                                <ChevronLeft className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                                <span>Previous</span>
-                            </Button>
-                            <Button
-                                type="button"
-                                variant="secondary"
-                                size="sm"
-                                disabled={loading || page >= totalPages}
-                                onClick={() => void fetchDocuments(page + 1)}
-                            >
-                                <span>Next</span>
-                                <ChevronRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                            </Button>
-                        </div>
-                    </div>
-                ) : null}
+                <PaginationBar
+                    page={page}
+                    limit={DOCUMENTS_DEFAULT_LIMIT}
+                    total={total}
+                    disabled={loading}
+                    itemLabel="documents"
+                    onPageChange={(nextPage) => void fetchDocuments(nextPage)}
+                />
             </div>
 
             <DocumentUploadDialog

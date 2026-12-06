@@ -30,10 +30,11 @@ const PORTAL_TABS = [
 
 interface ShellAProps {
     actor: SessionActorDto;
+    universityDomain?: string;
     children: ReactNode;
 }
 
-export function ShellA({ actor, children }: ShellAProps) {
+export function ShellA({ actor, universityDomain, children }: ShellAProps) {
     const pathname = usePathname();
     const router = useRouter();
 
@@ -103,7 +104,11 @@ export function ShellA({ actor, children }: ShellAProps) {
                 </div>
             </header>
 
-            <SecurityOnboardingBanner actor={actor} accountHref={ROUTES.portal.account} />
+            <SecurityOnboardingBanner
+                actor={actor}
+                accountHref={ROUTES.portal.account}
+                universityDomain={universityDomain}
+            />
 
             <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-6 pb-24 md:pb-8">
                 {children}

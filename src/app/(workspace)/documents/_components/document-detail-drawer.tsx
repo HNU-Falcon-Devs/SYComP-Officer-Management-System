@@ -2,7 +2,6 @@
 
 import { useEffect, useState, type FormEvent } from "react";
 import {
-    AlertCircle,
     CheckCircle2,
     ExternalLink,
     FileText,
@@ -16,6 +15,7 @@ import { toast } from "sonner";
 import type { SystemRole } from "@/config/permissions";
 import { ROUTES } from "@/config/routes";
 import { formatManilaTimestamp } from "@/lib/admin/audit-logs";
+import { apiFetch } from "@/lib/api-client";
 import {
     formatFileSizeBytes,
     getAvailableDocumentTransitions,
@@ -23,6 +23,7 @@ import {
     type DocumentDto,
     type DocumentStatus,
 } from "@/lib/drive/validation";
+import { ErrorAlert } from "@/components/shared/error-alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { BreakGlassDialog } from "./break-glass-dialog";
@@ -105,29 +106,27 @@ function DocumentDetailDrawerBody({
         setSaving(true);
         setErrorMsg(null);
         try {
-            const res = await fetch(`${ROUTES.api.documents}/${document.id}`, {
-                method: "PATCH",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    ...payload,
-                    ...(breakGlassReason
-                        ? { breakGlass: true, reason: breakGlassReason }
-                        : {}),
-                }),
-            });
-            const body = (await res.json()) as {
-                data?: { document: DocumentDto };
-                error?: { message?: string };
-            };
-            if (!res.ok || !body.data?.document) {
-                setErrorMsg(body.error?.message ?? "Failed to update document.");
+            const res = await apiFetch<{ document: DocumentDto }>(
+                `${ROUTES.api.documents}/${document.id}`,
+                {
+                    method: "PATCH",
+                    headers: { "Content-Type": "application/json" },
+                    fallbackError: "Failed to update document.",
+                    body: JSON.stringify({
+                        ...payload,
+                        ...(breakGlassReason
+                            ? { breakGlass: true, reason: breakGlassReason }
+                            : {}),
+                    }),
+                },
+            );
+            if (!res.ok || !res.data.document) {
+                setErrorMsg(res.ok ? "Failed to update document." : res.message);
                 return;
             }
             toast.success("Document updated.");
             setPendingBreakGlass(null);
-            onUpdated(body.data.document);
-        } catch {
-            setErrorMsg("Network error while updating document. Please try again.");
+            onUpdated(res.data.document);
         } finally {
             setSaving(false);
         }
@@ -145,6 +144,7 @@ function DocumentDetailDrawerBody({
                     isApprovalOrArchiveTransition(document.status, payload.status)));
 
         if (requiresBreakGlass) {
+            setErrorMsg(null);
             setPendingBreakGlass({ actionLabel, payload });
             return;
         }
@@ -200,15 +200,8 @@ function DocumentDetailDrawerBody({
                         </Button>
                     </div>
 
-                    {errorMsg ? (
-                        <div
-                            role="alert"
-                            aria-live="polite"
-                            className="mt-4 flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm font-medium text-destructive"
-                        >
-                            <AlertCircle className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                            <span>{errorMsg}</span>
-                        </div>
+                    {errorMsg && !pendingBreakGlass ? (
+                        <ErrorAlert message={errorMsg} className="mt-4" />
                     ) : null}
 
                     <div className="mt-4 flex flex-col gap-4">
@@ -426,7 +419,11 @@ function DocumentDetailDrawerBody({
                 actionLabel={pendingBreakGlass?.actionLabel ?? ""}
                 targetLabel={document.title}
                 submitting={saving}
-                onCancel={() => setPendingBreakGlass(null)}
+                error={errorMsg}
+                onCancel={() => {
+                    setPendingBreakGlass(null);
+                    setErrorMsg(null);
+                }}
                 onConfirm={(reason) => {
                     if (!pendingBreakGlass) return;
                     return patchDocument(pendingBreakGlass.payload, reason);

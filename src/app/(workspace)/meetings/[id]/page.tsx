@@ -51,6 +51,7 @@ export default async function MeetingDetailPage({ params }: MeetingDetailPagePro
             initialMeeting={loaded.dto}
             initialCheckpoints={checkpoints}
             initialAttendance={attendanceRes.items}
+            initialAttendanceTotal={attendanceRes.total}
             initialDocuments={docsRes.items}
             documentTypes={docMeta.documentTypes}
             activeTerm={docMeta.activeTerm}

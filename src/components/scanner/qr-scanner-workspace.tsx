@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import {
-    AlertCircle,
     Camera,
     CameraOff,
     Loader2,
@@ -21,6 +20,7 @@ import {
     type CheckpointDto,
     type LookupVerificationDto,
 } from "@/lib/attendance/validation";
+import { ErrorAlert } from "@/components/shared/error-alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -413,16 +413,7 @@ export function QrScannerWorkspace({
 
     return (
         <div className="flex flex-col gap-6">
-            {errorMsg ? (
-                <div
-                    role="alert"
-                    aria-live="polite"
-                    className="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/10 p-3.5 text-sm font-medium text-destructive"
-                >
-                    <AlertCircle className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                    <span>{errorMsg}</span>
-                </div>
-            ) : null}
+            <ErrorAlert message={errorMsg} />
 
             <Card>
                 <CardContent className="flex flex-col gap-3 p-4">

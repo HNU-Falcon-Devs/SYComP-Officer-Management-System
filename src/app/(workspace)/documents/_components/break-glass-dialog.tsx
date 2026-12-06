@@ -2,6 +2,7 @@
 
 import { useEffect, useState, type FormEvent } from "react";
 import { ShieldAlert, X } from "lucide-react";
+import { ErrorAlert } from "@/components/shared/error-alert";
 import { Button } from "@/components/ui/button";
 
 export interface BreakGlassDialogProps {
@@ -9,6 +10,7 @@ export interface BreakGlassDialogProps {
     actionLabel: string;
     targetLabel: string;
     submitting?: boolean;
+    error?: string | null;
     onCancel: () => void;
     onConfirm: (reason: string) => void | Promise<void>;
 }
@@ -24,6 +26,7 @@ function BreakGlassDialogBody({
     actionLabel,
     targetLabel,
     submitting = false,
+    error,
     onCancel,
     onConfirm,
 }: BreakGlassDialogProps) {
@@ -88,6 +91,8 @@ function BreakGlassDialogBody({
                         </div>
                         <p className="mt-1 text-sm font-medium text-foreground">{targetLabel}</p>
                     </div>
+
+                    <ErrorAlert message={error} />
 
                     <div className="flex flex-col gap-1.5">
                         <div className="flex items-center justify-between gap-2">

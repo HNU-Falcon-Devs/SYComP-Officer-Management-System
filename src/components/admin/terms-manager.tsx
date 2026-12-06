@@ -1,9 +1,9 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import {
-    AlertCircle,
+    AlertTriangle,
     Archive,
     CalendarPlus,
     CheckCircle2,
@@ -12,10 +12,13 @@ import {
     PlayCircle,
     UserMinus,
     UserPlus,
+    X,
 } from "lucide-react";
 import { toast } from "sonner";
 import type { SystemRole } from "@/config/permissions";
 import { ROUTES } from "@/config/routes";
+import { apiFetch } from "@/lib/api-client";
+import { ErrorAlert } from "@/components/shared/error-alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -113,14 +116,37 @@ export function TermsManager({
     const [appointing, setAppointing] = useState(false);
     const [endingId, setEndingId] = useState<string | null>(null);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
+    const [pendingTransition, setPendingTransition] = useState<{
+        term: TermDto;
+        action: "activate" | "close";
+    } | null>(null);
+    const apptAbortRef = useRef<AbortController | null>(null);
+
+    useEffect(() => {
+        return () => {
+            apptAbortRef.current?.abort();
+        };
+    }, []);
+
+    useEffect(() => {
+        if (!pendingTransition) return;
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (event.key === "Escape" && !termActionLoadingId) {
+                setPendingTransition(null);
+            }
+        };
+        window.addEventListener("keydown", onKeyDown);
+        return () => window.removeEventListener("keydown", onKeyDown);
+    }, [pendingTransition, termActionLoadingId]);
 
     const selectedTerm = terms.find((t) => t.id === selectedTermId) ?? null;
 
     async function refreshTermsAndAppointments(termId: string | null) {
-        const termsRes = await fetch(ROUTES.api.adminTerms);
+        const termsRes = await apiFetch<{ terms: TermDto[] }>(ROUTES.api.adminTerms, {
+            fallbackError: "Failed to refresh academic terms.",
+        });
         if (termsRes.ok) {
-            const payload = (await termsRes.json()) as { data: { terms: TermDto[] } };
-            setTerms(payload.data.terms);
+            setTerms(termsRes.data.terms);
         }
         if (termId) {
             await loadAppointments(termId);
@@ -129,21 +155,31 @@ export function TermsManager({
     }
 
     async function loadAppointments(termId: string) {
+        apptAbortRef.current?.abort();
+        const controller = new AbortController();
+        apptAbortRef.current = controller;
+
         setSelectedTermId(termId);
         setLoadingAppts(true);
         try {
-            const res = await fetch(`${ROUTES.api.adminTerms}/${termId}/appointments`);
-            const payload = (await res.json()) as {
-                data?: { appointments: AppointmentDto[] };
-                error?: { message?: string };
-            };
+            const res = await apiFetch<{ appointments: AppointmentDto[] }>(
+                `${ROUTES.api.adminTerms}/${termId}/appointments`,
+                {
+                    signal: controller.signal,
+                    fallbackError: "Failed to load appointments.",
+                },
+            );
             if (!res.ok) {
-                toast.error(payload.error?.message ?? "Failed to load appointments.");
+                if (!res.aborted) {
+                    toast.error(res.message);
+                }
                 return;
             }
-            setAppointments(payload.data?.appointments ?? []);
+            setAppointments(res.data.appointments);
         } finally {
-            setLoadingAppts(false);
+            if (apptAbortRef.current === controller) {
+                setLoadingAppts(false);
+            }
         }
     }
 
@@ -153,25 +189,22 @@ export function TermsManager({
         setCreatingTerm(true);
 
         try {
-            const res = await fetch(ROUTES.api.adminTerms, {
+            const res = await apiFetch<{ term: TermDto }>(ROUTES.api.adminTerms, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
+                fallbackError: "Unable to create academic term.",
                 body: JSON.stringify({ code, name, startDate, endDate }),
             });
-            const payload = (await res.json()) as {
-                data?: { term: TermDto };
-                error?: { message?: string };
-            };
             if (!res.ok) {
-                setErrorMsg(payload.error?.message ?? "Unable to create academic term.");
+                setErrorMsg(res.message);
                 return;
             }
             setCode("");
             setName("");
             setStartDate("");
             setEndDate("");
-            toast.success(`Draft term ${payload.data?.term.code} created.`);
-            await refreshTermsAndAppointments(payload.data?.term.id ?? selectedTermId);
+            toast.success(`Draft term ${res.data.term.code} created.`);
+            await refreshTermsAndAppointments(res.data.term.id);
         } finally {
             setCreatingTerm(false);
         }
@@ -181,18 +214,21 @@ export function TermsManager({
         setErrorMsg(null);
         setTermActionLoadingId(term.id);
         try {
-            const res = await fetch(`${ROUTES.api.adminTerms}/${term.id}/${action}`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({}),
-            });
-            const payload = (await res.json()) as {
-                error?: { message?: string };
-            };
+            const res = await apiFetch<Record<string, unknown>>(
+                `${ROUTES.api.adminTerms}/${term.id}/${action}`,
+                {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    fallbackError: `Failed to ${action} term.`,
+                    body: JSON.stringify({}),
+                },
+            );
             if (!res.ok) {
-                setErrorMsg(payload.error?.message ?? `Failed to ${action} term.`);
+                setErrorMsg(res.message);
+                setPendingTransition(null);
                 return;
             }
+            setPendingTransition(null);
             toast.success(
                 action === "activate"
                     ? `Term ${term.code} is now ACTIVE.`
@@ -211,20 +247,21 @@ export function TermsManager({
         setAppointing(true);
 
         try {
-            const res = await fetch(`${ROUTES.api.adminTerms}/${selectedTerm.id}/appointments`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    userId,
-                    positionTitle,
-                    grantedSystemRole,
-                }),
-            });
-            const payload = (await res.json()) as {
-                error?: { message?: string };
-            };
+            const res = await apiFetch<Record<string, unknown>>(
+                `${ROUTES.api.adminTerms}/${selectedTerm.id}/appointments`,
+                {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    fallbackError: "Failed to appoint officer.",
+                    body: JSON.stringify({
+                        userId,
+                        positionTitle,
+                        grantedSystemRole,
+                    }),
+                },
+            );
             if (!res.ok) {
-                setErrorMsg(payload.error?.message ?? "Failed to appoint officer.");
+                setErrorMsg(res.message);
                 return;
             }
             setPositionTitle("");
@@ -241,28 +278,25 @@ export function TermsManager({
         setEndingId(appt.id);
 
         try {
-            const res = await fetch(
+            const res = await apiFetch<{
+                headedActiveCommittees?: Array<{ committeeName: string; eventTitle: string }>;
+            }>(
                 `${ROUTES.api.adminTerms}/${selectedTerm.id}/appointments/${appt.id}`,
                 {
                     method: "PATCH",
                     headers: { "Content-Type": "application/json" },
+                    fallbackError: "Failed to end appointment.",
                     body: JSON.stringify({
                         action: "END",
                     }),
                 },
             );
-            const payload = (await res.json()) as {
-                data?: {
-                    headedActiveCommittees?: Array<{ committeeName: string; eventTitle: string }>;
-                };
-                error?: { message?: string };
-            };
             if (!res.ok) {
-                setErrorMsg(payload.error?.message ?? "Failed to end appointment.");
+                setErrorMsg(res.message);
                 return;
             }
 
-            const headed = payload.data?.headedActiveCommittees ?? [];
+            const headed = res.data.headedActiveCommittees ?? [];
             if (headed.length > 0) {
                 toast.warning(
                     `Appointment ended. Reassign Committee Head for ${headed.map((h) => h.committeeName).join(", ")}.`,
@@ -278,16 +312,7 @@ export function TermsManager({
 
     return (
         <div className="flex flex-col gap-6">
-            {errorMsg ? (
-                <div
-                    role="alert"
-                    aria-live="polite"
-                    className="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/10 p-3.5 text-sm font-medium text-destructive"
-                >
-                    <AlertCircle className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                    <span>{errorMsg}</span>
-                </div>
-            ) : null}
+            <ErrorAlert message={errorMsg} />
 
             <div className="grid gap-6 lg:grid-cols-3">
                 <Card className={isSuperAdmin ? "lg:col-span-2" : "lg:col-span-3"}>
@@ -354,10 +379,10 @@ export function TermsManager({
                                                                 size="sm"
                                                                 disabled={busy}
                                                                 onClick={() =>
-                                                                    handleTermTransition(
+                                                                    setPendingTransition({
                                                                         term,
-                                                                        "activate",
-                                                                    )
+                                                                        action: "activate",
+                                                                    })
                                                                 }
                                                             >
                                                                 {busy ? (
@@ -382,10 +407,10 @@ export function TermsManager({
                                                                 size="sm"
                                                                 disabled={busy}
                                                                 onClick={() =>
-                                                                    handleTermTransition(
+                                                                    setPendingTransition({
                                                                         term,
-                                                                        "close",
-                                                                    )
+                                                                        action: "close",
+                                                                    })
                                                                 }
                                                             >
                                                                 <Lock
@@ -679,6 +704,95 @@ export function TermsManager({
                         </div>
                     </CardContent>
                 </Card>
+            ) : null}
+
+            {pendingTransition ? (
+                <div
+                    className="fixed inset-0 z-50 flex items-end justify-center bg-foreground/30 p-0 md:items-center md:p-4"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="term-transition-title"
+                >
+                    <div
+                        className="w-full max-w-lg rounded-t-[14px] border border-border bg-card p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom))] md:rounded-[14px] md:pb-5"
+                        style={{ boxShadow: "var(--shadow-overlay-md)" }}
+                    >
+                        <div className="flex items-start justify-between gap-3 border-b border-border pb-3">
+                            <div className="flex items-center gap-2 text-warning">
+                                <AlertTriangle
+                                    className="size-5 shrink-0"
+                                    strokeWidth={1.75}
+                                    aria-hidden="true"
+                                />
+                                <h2
+                                    id="term-transition-title"
+                                    className="text-base font-semibold text-foreground"
+                                >
+                                    {pendingTransition.action === "activate"
+                                        ? "Confirm Academic Term Rollover"
+                                        : "Confirm Permanent Term Closure"}
+                                </h2>
+                            </div>
+                            <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon"
+                                disabled={Boolean(termActionLoadingId)}
+                                aria-label="Cancel term transition"
+                                onClick={() => setPendingTransition(null)}
+                            >
+                                <X className="size-4" strokeWidth={1.75} aria-hidden="true" />
+                            </Button>
+                        </div>
+
+                        <div className="mt-4 flex flex-col gap-3 text-sm text-muted-foreground">
+                            <p className="text-foreground">
+                                Target Term:{" "}
+                                <span className="font-mono font-medium">
+                                    {pendingTransition.term.code}
+                                </span>{" "}
+                                ({pendingTransition.term.name})
+                            </p>
+                            <p>
+                                {pendingTransition.action === "activate"
+                                    ? "Activating this term will close any currently ACTIVE term, archive its current officer appointments, promote pre-staged appointees on this term, and revoke active sessions of outgoing officers who are not re-appointed."
+                                    : "Closing this term permanently freezes all historical records in this term, ends current officer appointments, downgrades users with no other active appointment to MEMBER, and revokes their active sessions."}
+                            </p>
+                        </div>
+
+                        <div className="mt-5 flex flex-wrap justify-end gap-2">
+                            <Button
+                                type="button"
+                                variant="secondary"
+                                disabled={Boolean(termActionLoadingId)}
+                                onClick={() => setPendingTransition(null)}
+                            >
+                                Cancel
+                            </Button>
+                            <Button
+                                type="button"
+                                variant={
+                                    pendingTransition.action === "close"
+                                        ? "destructive"
+                                        : "primary"
+                                }
+                                disabled={Boolean(termActionLoadingId)}
+                                onClick={() =>
+                                    void handleTermTransition(
+                                        pendingTransition.term,
+                                        pendingTransition.action,
+                                    )
+                                }
+                            >
+                                {termActionLoadingId
+                                    ? "Applying..."
+                                    : pendingTransition.action === "activate"
+                                      ? "Activate Term"
+                                      : "Close Term Permanently"}
+                            </Button>
+                        </div>
+                    </div>
+                </div>
             ) : null}
         </div>
     );

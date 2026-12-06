@@ -3,7 +3,6 @@
 import { useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import {
-    AlertCircle,
     AlertTriangle,
     Archive,
     CheckCircle2,
@@ -21,6 +20,8 @@ import {
     type DocumentTypeDto,
     type SystemSettingsSummary,
 } from "@/lib/admin/settings";
+import { apiFetch } from "@/lib/api-client";
+import { ErrorAlert } from "@/components/shared/error-alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -90,12 +91,12 @@ export function SettingsManager({
     const activeTermName = activeTerm?.name ?? null;
 
     async function refreshDocumentTypes() {
-        const res = await fetch(`${ROUTES.api.adminDocumentTypes}?includeInactive=true`);
+        const res = await apiFetch<{ documentTypes: DocumentTypeDto[] }>(
+            `${ROUTES.api.adminDocumentTypes}?includeInactive=true`,
+            { fallbackError: "Failed to refresh document types." },
+        );
         if (res.ok) {
-            const payload = (await res.json()) as { data?: { documentTypes: DocumentTypeDto[] } };
-            if (payload.data) {
-                setDocTypes(payload.data.documentTypes);
-            }
+            setDocTypes(res.data.documentTypes);
         }
         router.refresh();
     }
@@ -116,24 +117,24 @@ export function SettingsManager({
         setCreating(true);
 
         try {
-            const res = await fetch(ROUTES.api.adminDocumentTypes, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    name: createName,
-                    slug: createSlug || undefined,
-                    driveFolderSegment: createSegment,
-                }),
-            });
-            const payload = (await res.json()) as {
-                data?: { documentType: DocumentTypeDto };
-                error?: { message?: string };
-            };
-            if (!res.ok || !payload.data) {
-                setErrorMsg(payload.error?.message ?? "Failed to create document type.");
+            const res = await apiFetch<{ documentType: DocumentTypeDto }>(
+                ROUTES.api.adminDocumentTypes,
+                {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    fallbackError: "Failed to create document type.",
+                    body: JSON.stringify({
+                        name: createName,
+                        slug: createSlug || undefined,
+                        driveFolderSegment: createSegment,
+                    }),
+                },
+            );
+            if (!res.ok) {
+                setErrorMsg(res.message);
                 return;
             }
-            toast.success(`Document type "${payload.data.documentType.name}" created.`);
+            toast.success(`Document type "${res.data.documentType.name}" created.`);
             setCreateName("");
             setCreateSlug("");
             setCreateSegment("");
@@ -160,24 +161,24 @@ export function SettingsManager({
         setSavingEdit(true);
 
         try {
-            const res = await fetch(`${ROUTES.api.adminDocumentTypes}/${editing.id}`, {
-                method: "PATCH",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    name: editName,
-                    driveFolderSegment: editSegment,
-                    ...(editReason.trim() ? { reason: editReason.trim() } : {}),
-                }),
-            });
-            const payload = (await res.json()) as {
-                data?: { documentType: DocumentTypeDto };
-                error?: { message?: string };
-            };
-            if (!res.ok || !payload.data) {
-                setErrorMsg(payload.error?.message ?? "Failed to update document type.");
+            const res = await apiFetch<{ documentType: DocumentTypeDto }>(
+                `${ROUTES.api.adminDocumentTypes}/${editing.id}`,
+                {
+                    method: "PATCH",
+                    headers: { "Content-Type": "application/json" },
+                    fallbackError: "Failed to update document type.",
+                    body: JSON.stringify({
+                        name: editName,
+                        driveFolderSegment: editSegment,
+                        ...(editReason.trim() ? { reason: editReason.trim() } : {}),
+                    }),
+                },
+            );
+            if (!res.ok) {
+                setErrorMsg(res.message);
                 return;
             }
-            toast.success(`Updated "${payload.data.documentType.name}".`);
+            toast.success(`Updated "${res.data.documentType.name}".`);
             setEditing(null);
             setEditReason("");
             await refreshDocumentTypes();
@@ -192,17 +193,17 @@ export function SettingsManager({
         const nextActive = !item.isActive;
 
         try {
-            const res = await fetch(`${ROUTES.api.adminDocumentTypes}/${item.id}`, {
-                method: "PATCH",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ isActive: nextActive }),
-            });
-            const payload = (await res.json()) as {
-                data?: { documentType: DocumentTypeDto };
-                error?: { message?: string };
-            };
-            if (!res.ok || !payload.data) {
-                setErrorMsg(payload.error?.message ?? "Failed to update document type status.");
+            const res = await apiFetch<{ documentType: DocumentTypeDto }>(
+                `${ROUTES.api.adminDocumentTypes}/${item.id}`,
+                {
+                    method: "PATCH",
+                    headers: { "Content-Type": "application/json" },
+                    fallbackError: "Failed to update document type status.",
+                    body: JSON.stringify({ isActive: nextActive }),
+                },
+            );
+            if (!res.ok) {
+                setErrorMsg(res.message);
                 return;
             }
             toast.success(
@@ -221,16 +222,7 @@ export function SettingsManager({
 
     return (
         <div className="flex flex-col gap-6">
-            {errorMsg ? (
-                <div
-                    role="alert"
-                    aria-live="polite"
-                    className="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/10 p-3.5 text-sm font-medium text-destructive"
-                >
-                    <AlertCircle className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                    <span>{errorMsg}</span>
-                </div>
-            ) : null}
+            <ErrorAlert message={errorMsg} />
 
             <div className="grid gap-6 lg:grid-cols-3">
                 <Card className="lg:col-span-2">

@@ -1,5 +1,6 @@
 import { Suspense, type ReactNode } from "react";
 import { redirect } from "next/navigation";
+import { getEnv } from "@/config/env";
 import { ROUTES } from "@/config/routes";
 import { requireServerAuth } from "@/lib/auth/server";
 import { ShellA } from "@/components/shells/shell-a";
@@ -12,7 +13,11 @@ async function PortalAuthGuard({ children }: { children: ReactNode }) {
         redirect(ROUTES.workspace.dashboard);
     }
 
-    return <ShellA actor={actor}>{children}</ShellA>;
+    return (
+        <ShellA actor={actor} universityDomain={getEnv().UNIVERSITY_EMAIL_DOMAIN}>
+            {children}
+        </ShellA>
+    );
 }
 
 export default function PortalLayout({ children }: { children: ReactNode }) {

@@ -1,5 +1,6 @@
 import { Suspense, type ReactNode } from "react";
 import { eq } from "drizzle-orm";
+import { getEnv } from "@/config/env";
 import { getDb } from "@/db";
 import { academicTerms } from "@/db/schema";
 import { requireServerAuth } from "@/lib/auth/server";
@@ -17,7 +18,11 @@ async function WorkspaceAuthGuard({ children }: { children: ReactNode }) {
         .limit(1);
 
     return (
-        <ShellB actor={actor} activeTerm={activeTerm ?? null}>
+        <ShellB
+            actor={actor}
+            activeTerm={activeTerm ?? null}
+            universityDomain={getEnv().UNIVERSITY_EMAIL_DOMAIN}
+        >
             {children}
         </ShellB>
     );

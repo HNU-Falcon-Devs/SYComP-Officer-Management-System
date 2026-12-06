@@ -505,6 +505,43 @@ describe.skipIf(!directUrl)("M2 auth route handlers integration (local Supabase)
             expect(resetReq.status).toBe(200);
             expect(sentCodes).toHaveLength(2);
 
+            // Bad OTP + password matching student's default format must return OTP_INVALID (no lastName leak)
+            const badOtpDefaultPw = await resetConfirmPost(
+                makePostRequest(
+                    "/api/auth/password/reset-confirm",
+                    {
+                        studentIdNumber: student.user.studentIdNumber,
+                        email: targetEmail,
+                        code: "999999",
+                        newPassword: student.defaultPw,
+                    },
+                    { ip },
+                ),
+            );
+            expect(badOtpDefaultPw.status).toBe(400);
+            expect(await badOtpDefaultPw.json()).toMatchObject({
+                error: { code: "OTP_INVALID" },
+            });
+
+            // Valid OTP + default password format returns WEAK_PASSWORD without consuming the valid OTP
+            const validOtpDefaultPw = await resetConfirmPost(
+                makePostRequest(
+                    "/api/auth/password/reset-confirm",
+                    {
+                        studentIdNumber: student.user.studentIdNumber,
+                        email: targetEmail,
+                        code: sentCodes[1],
+                        newPassword: student.defaultPw,
+                    },
+                    { ip },
+                ),
+            );
+            expect(validOtpDefaultPw.status).toBe(400);
+            expect(await validOtpDefaultPw.json()).toMatchObject({
+                error: { code: "WEAK_PASSWORD" },
+            });
+
+            // Retrying with the same valid OTP and a strong password succeeds
             const resetConfirm = await resetConfirmPost(
                 makePostRequest(
                     "/api/auth/password/reset-confirm",

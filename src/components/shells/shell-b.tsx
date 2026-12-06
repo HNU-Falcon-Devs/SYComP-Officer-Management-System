@@ -195,6 +195,7 @@ export interface ActiveTermSummary {
 interface ShellBProps {
     actor: SessionActorDto;
     activeTerm: ActiveTermSummary | null;
+    universityDomain?: string;
     children: ReactNode;
 }
 
@@ -295,7 +296,7 @@ function SidebarNavList({
     );
 }
 
-export function ShellB({ actor, activeTerm, children }: ShellBProps) {
+export function ShellB({ actor, activeTerm, universityDomain, children }: ShellBProps) {
     const pathname = usePathname();
     const router = useRouter();
     const [mobileOpen, setMobileOpen] = useState(false);
@@ -472,7 +473,11 @@ export function ShellB({ actor, activeTerm, children }: ShellBProps) {
                     </div>
                 </header>
 
-                <SecurityOnboardingBanner actor={actor} accountHref={ROUTES.workspace.account} />
+                <SecurityOnboardingBanner
+                    actor={actor}
+                    accountHref={ROUTES.workspace.account}
+                    universityDomain={universityDomain}
+                />
 
                 <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6">
                     {children}

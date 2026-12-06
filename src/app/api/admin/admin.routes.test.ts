@@ -711,6 +711,27 @@ describe.skipIf(!directUrl)("M2A admin Terms, Masterlist, and Directory routes (
         expect(formulaExpText).toContain("'=HYPERLINK");
         expect(formulaExpText).not.toContain("passwordHash");
 
+        // Ended appointments in the active term must NOT appear in directory CSV export
+        if (originalActiveTermId) {
+            const endedOfficer = await createTestUser("MEMBER");
+            await conn.db.insert(officerAppointments).values({
+                userId: endedOfficer.id,
+                academicTermId: originalActiveTermId,
+                positionTitle: "Ended Committee Position",
+                grantedSystemRole: "OFFICER",
+                isCurrent: false,
+                endedAt: new Date(),
+                appointedBy: superAdmin.id,
+            });
+            const endedExpRes = await directoryExportGet(
+                makeRequest(`/api/admin/directory/export?q=${endedOfficer.studentIdNumber}`, "GET"),
+            );
+            expect(endedExpRes.status).toBe(200);
+            const endedExpText = await endedExpRes.text();
+            expect(endedExpText).toContain(endedOfficer.studentIdNumber);
+            expect(endedExpText).not.toContain("Ended Committee Position");
+        }
+
         // Last SUPER_ADMIN guard: disable all other active SUPER_ADMINs temporarily inside check?
         // Only assert if exactly 1 active SUPER_ADMIN exists; otherwise create & verify count check is deterministic:
         const activeAdmins = await conn.db
