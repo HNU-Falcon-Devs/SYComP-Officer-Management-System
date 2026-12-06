@@ -4,6 +4,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { createDb, type DbConnection } from "@/db";
 import {
     academicTerms,
+    attendanceCheckpoints,
     auditLogs,
     documents,
     documentTypes,
@@ -801,5 +802,240 @@ describe.skipIf(!directUrl)("M4A Officer Meetings routes (local Supabase)", () =
         expect(freshMeeting.minutesHtml).toMatch(
             /^<p>Concurrent minutes update [AB]<\/p>$/,
         );
+    });
+
+    it("serializes meeting COMPLETED against checkpoint OPEN so a COMPLETED meeting never has an OPEN checkpoint", async () => {
+        const exec = await createTestUser("EXECUTIVE");
+        cookieJar.value = exec.token;
+
+        const [meetingA] = await conn.db
+            .insert(meetings)
+            .values({
+                academicTermId: activeTermId,
+                title: `Meeting Completion Serialization A ${randomUUID().slice(0, 6)}`,
+                scheduledStartAt: new Date(),
+                status: "ONGOING",
+                createdBy: exec.user.id,
+            })
+            .returning();
+
+        const [cpA] = await conn.db
+            .insert(attendanceCheckpoints)
+            .values({
+                meetingId: meetingA.id,
+                label: "Roll Call A",
+                audienceScope: "OFFICERS_ONLY",
+                sortOrder: 1,
+                status: "SCHEDULED",
+                createdBy: exec.user.id,
+            })
+            .returning();
+
+        // Direction 1: locker holds meeting FOR UPDATE, checkpoint OPEN blocks on meeting FOR SHARE, then sees COMPLETED (409 RESOURCE_LOCKED)
+        const locker1 = createDb(directUrl!, { max: 1 });
+        try {
+            let openPromise: Promise<Response> | null = null;
+            await locker1.db.transaction(async (tx) => {
+                const [{ pid: holderPid }] = await tx.execute<{ pid: number }>(
+                    sql`SELECT pg_backend_pid() AS pid`,
+                );
+                await tx.execute(
+                    sql`SELECT id FROM meetings WHERE id = ${meetingA.id}::uuid FOR UPDATE`,
+                );
+
+                let settled = false;
+                openPromise = checkpointPatch(
+                    makeJsonRequest(`/api/attendance/checkpoints/${cpA.id}`, "PATCH", {
+                        status: "OPEN",
+                    }),
+                    { params: Promise.resolve({ id: cpA.id }) },
+                ).finally(() => {
+                    settled = true;
+                });
+
+                const deadline = Date.now() + 5_000;
+                let observedBlock = false;
+                while (Date.now() < deadline && !settled) {
+                    const [row] = await conn.client<{ blocked: boolean }[]>`
+                        SELECT EXISTS (
+                            SELECT 1
+                            FROM pg_stat_activity
+                            WHERE datname = current_database()
+                              AND ${holderPid}::int = ANY(pg_blocking_pids(pid))
+                        ) AS blocked
+                    `;
+                    if (row?.blocked) {
+                        observedBlock = true;
+                        break;
+                    }
+                    await new Promise((resolve) => setTimeout(resolve, 15));
+                }
+                expect(observedBlock).toBe(true);
+
+                await tx
+                    .update(meetings)
+                    .set({ status: "COMPLETED", completedAt: new Date() })
+                    .where(eq(meetings.id, meetingA.id));
+            });
+
+            const openRes = await openPromise!;
+            expect(openRes.status).toBe(409);
+            expect(await openRes.json()).toMatchObject({ error: { code: "RESOURCE_LOCKED" } });
+
+            const [freshCpA] = await conn.db
+                .select({ status: attendanceCheckpoints.status })
+                .from(attendanceCheckpoints)
+                .where(eq(attendanceCheckpoints.id, cpA.id));
+            expect(freshCpA.status).toBe("SCHEDULED");
+        } finally {
+            await locker1.client.end({ timeout: 5 });
+        }
+
+        // Direction 2: checkpoint OPEN holds meeting FOR SHARE while waiting on checkpoint FOR UPDATE; meeting COMPLETED blocks and then sees OPEN checkpoint (409 OPEN_CHECKPOINTS_EXIST)
+        const [meetingB] = await conn.db
+            .insert(meetings)
+            .values({
+                academicTermId: activeTermId,
+                title: `Meeting Completion Serialization B ${randomUUID().slice(0, 6)}`,
+                scheduledStartAt: new Date(),
+                status: "ONGOING",
+                createdBy: exec.user.id,
+            })
+            .returning();
+
+        const [cpB] = await conn.db
+            .insert(attendanceCheckpoints)
+            .values({
+                meetingId: meetingB.id,
+                label: "Roll Call B",
+                audienceScope: "OFFICERS_ONLY",
+                sortOrder: 1,
+                status: "SCHEDULED",
+                createdBy: exec.user.id,
+            })
+            .returning();
+
+        const locker2 = createDb(directUrl!, { max: 1 });
+        try {
+            let openPromise: Promise<Response> | null = null;
+            let completePromise: Promise<Response> | null = null;
+
+            await locker2.db.transaction(async (tx) => {
+                const [{ pid: holderPid }] = await tx.execute<{ pid: number }>(
+                    sql`SELECT pg_backend_pid() AS pid`,
+                );
+                await tx.execute(
+                    sql`SELECT id FROM attendance_checkpoints WHERE id = ${cpB.id}::uuid FOR UPDATE`,
+                );
+
+                let openSettled = false;
+                openPromise = checkpointPatch(
+                    makeJsonRequest(`/api/attendance/checkpoints/${cpB.id}`, "PATCH", {
+                        status: "OPEN",
+                    }),
+                    { params: Promise.resolve({ id: cpB.id }) },
+                ).finally(() => {
+                    openSettled = true;
+                });
+
+                const deadline = Date.now() + 5_000;
+                let cpBlocked = false;
+                while (Date.now() < deadline && !openSettled) {
+                    const [row] = await conn.client<{ blocked: boolean }[]>`
+                        SELECT EXISTS (
+                            SELECT 1
+                            FROM pg_stat_activity
+                            WHERE datname = current_database()
+                              AND ${holderPid}::int = ANY(pg_blocking_pids(pid))
+                        ) AS blocked
+                    `;
+                    if (row?.blocked) {
+                        cpBlocked = true;
+                        break;
+                    }
+                    await new Promise((resolve) => setTimeout(resolve, 15));
+                }
+                expect(cpBlocked).toBe(true);
+
+                // openPromise now holds meetings FOR SHARE; meeting COMPLETE must block behind it
+                completePromise = meetingByIdPatch(
+                    makeJsonRequest(`/api/meetings/${meetingB.id}`, "PATCH", {
+                        status: "COMPLETED",
+                    }),
+                    { params: Promise.resolve({ id: meetingB.id }) },
+                );
+                await new Promise((resolve) => setTimeout(resolve, 50));
+            });
+
+            const [openRes, completeRes] = await Promise.all([openPromise!, completePromise!]);
+            expect(openRes.status).toBe(200);
+            expect(completeRes.status).toBe(409);
+            expect(await completeRes.json()).toMatchObject({
+                error: { code: "OPEN_CHECKPOINTS_EXIST" },
+            });
+
+            const [freshMeetingB] = await conn.db
+                .select({ status: meetings.status })
+                .from(meetings)
+                .where(eq(meetings.id, meetingB.id));
+            const [freshCpB] = await conn.db
+                .select({ status: attendanceCheckpoints.status })
+                .from(attendanceCheckpoints)
+                .where(eq(attendanceCheckpoints.id, cpB.id));
+            expect(freshMeetingB.status).toBe("ONGOING");
+            expect(freshCpB.status).toBe("OPEN");
+        } finally {
+            await locker2.client.end({ timeout: 5 });
+        }
+
+        // Concurrent Promise.all race never yields COMPLETED meeting + OPEN checkpoint
+        const [meetingC] = await conn.db
+            .insert(meetings)
+            .values({
+                academicTermId: activeTermId,
+                title: `Meeting Completion Race C ${randomUUID().slice(0, 6)}`,
+                scheduledStartAt: new Date(),
+                status: "ONGOING",
+                createdBy: exec.user.id,
+            })
+            .returning();
+
+        const [cpC] = await conn.db
+            .insert(attendanceCheckpoints)
+            .values({
+                meetingId: meetingC.id,
+                label: "Roll Call C",
+                audienceScope: "OFFICERS_ONLY",
+                sortOrder: 1,
+                status: "SCHEDULED",
+                createdBy: exec.user.id,
+            })
+            .returning();
+
+        const [raceComplete, raceOpen] = await Promise.all([
+            meetingByIdPatch(
+                makeJsonRequest(`/api/meetings/${meetingC.id}`, "PATCH", { status: "COMPLETED" }),
+                { params: Promise.resolve({ id: meetingC.id }) },
+            ),
+            checkpointPatch(
+                makeJsonRequest(`/api/attendance/checkpoints/${cpC.id}`, "PATCH", {
+                    status: "OPEN",
+                }),
+                { params: Promise.resolve({ id: cpC.id }) },
+            ),
+        ]);
+
+        const statuses = [raceComplete.status, raceOpen.status].sort((a, b) => a - b);
+        expect(statuses).toEqual([200, 409]);
+
+        const [finalMeetingC] = await conn.db
+            .select({ status: meetings.status })
+            .from(meetings)
+            .where(eq(meetings.id, meetingC.id));
+        const [finalCpC] = await conn.db
+            .select({ status: attendanceCheckpoints.status })
+            .from(attendanceCheckpoints)
+            .where(eq(attendanceCheckpoints.id, cpC.id));
+        expect(finalMeetingC.status === "COMPLETED" && finalCpC.status === "OPEN").toBe(false);
     });
 });

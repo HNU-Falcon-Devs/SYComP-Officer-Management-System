@@ -1,7 +1,6 @@
-import { count, eq } from "drizzle-orm";
 import { z } from "zod";
 import { getDb } from "@/db";
-import { attendanceCheckpoints, attendanceRecords } from "@/db/schema";
+import { attendanceCheckpoints } from "@/db/schema";
 import { isPgUniqueViolation } from "@/lib/admin/settings";
 import { writeAuditLog } from "@/lib/audit";
 import {
@@ -12,7 +11,7 @@ import {
     resolveParentContext,
     toCheckpointDto,
 } from "@/lib/attendance/validation";
-import { authorize, createDrizzleAuthorizeDeps } from "@/lib/auth/authorize";
+import { authorize, AuthorizationError, createDrizzleAuthorizeDeps } from "@/lib/auth/authorize";
 import {
     apiError,
     apiErrorResponse,
@@ -22,6 +21,7 @@ import {
     getClientIp,
     getServerSession,
 } from "@/lib/auth/server";
+import { runAuthorizedTransaction } from "@/lib/auth/tx-guards";
 
 const listQuerySchema = z.object({
     eventId: z.string().uuid("Invalid event ID.").optional(),
@@ -85,100 +85,106 @@ export async function POST(request: Request) {
             return apiError(404, "PARENT_NOT_FOUND", "Target event or meeting was not found.");
         }
 
-        const { actor, isBreakGlass, reason } = await authorize(
-            {
-                actor: session?.user ?? null,
-                breakGlass: input.breakGlass,
-                reason: input.reason,
-            },
-            "checkpoint:manage",
-            {
-                termStatus: parent.termStatus,
-                eventStatus: parent.eventStatus,
-                meetingStatus: parent.meetingStatus,
-                academicTermId: parent.academicTermId,
-            },
-            createDrizzleAuthorizeDeps(db),
-        );
-
-        if (
-            parent.kind === "MEETING" &&
-            input.audienceScope &&
-            input.audienceScope !== "OFFICERS_ONLY"
-        ) {
-            return apiError(
-                400,
-                "INVALID_MEETING_AUDIENCE",
-                "Meeting attendance checkpoints must use OFFICERS_ONLY audience scope.",
-            );
-        }
-
-        if (
-            parent.kind === "EVENT" &&
-            parent.eventStatus &&
-            PRE_APPROVAL_EVENT_STATUSES.has(parent.eventStatus)
-        ) {
-            return apiError(
-                409,
-                "EVENT_NOT_APPROVED",
-                "Checkpoints can only be configured once an event proposal is APPROVED.",
-            );
-        }
-
-        const resolvedAudienceScope =
-            parent.kind === "MEETING" ? "OFFICERS_ONLY" : (input.audienceScope ?? "ALL");
         const ip = getClientIp(request);
 
-        const created = await db.transaction(async (tx) => {
-            const [inserted] = await tx
-                .insert(attendanceCheckpoints)
-                .values({
-                    eventId: input.eventId ?? null,
-                    meetingId: input.meetingId ?? null,
-                    label: input.label,
-                    audienceScope: resolvedAudienceScope,
-                    sortOrder: input.sortOrder,
-                    opensAt: input.opensAt ? new Date(input.opensAt) : null,
-                    closesAt: input.closesAt ? new Date(input.closesAt) : null,
-                    status: "SCHEDULED",
-                    createdBy: actor.id,
-                })
-                .returning();
+        const outcome = await runAuthorizedTransaction(
+            db,
+            {
+                actorUserId: session?.user.id,
+                permission: "checkpoint:manage",
+                breakGlass: input.breakGlass,
+                reason: input.reason,
+                academicTermId: parent.academicTermId,
+                academicTermLockMode: "share",
+                eventId: input.eventId,
+                eventLockMode: input.eventId ? "share" : undefined,
+                meetingId: input.meetingId,
+                meetingLockMode: input.meetingId ? "share" : undefined,
+            },
+            async (tx, { auth, term, event, meeting }) => {
+                if (!term || (input.eventId && !event) || (input.meetingId && !meeting)) {
+                    return { kind: "not_found" as const };
+                }
 
-            await writeAuditLog(tx, {
-                actorId: actor.id,
-                action: "CHECKPOINT_CREATED",
-                entityType: "attendance_checkpoint",
-                entityId: inserted.id,
-                beforeState: null,
-                afterState: {
-                    eventId: inserted.eventId,
-                    meetingId: inserted.meetingId,
-                    label: inserted.label,
-                    audienceScope: inserted.audienceScope,
-                    sortOrder: inserted.sortOrder,
-                    status: inserted.status,
-                },
-                reason: isBreakGlass ? reason : input.reason?.trim() || null,
-                ipAddress: ip,
-                breakGlass: isBreakGlass,
-            });
+                if (
+                    meeting &&
+                    input.audienceScope &&
+                    input.audienceScope !== "OFFICERS_ONLY"
+                ) {
+                    throw new AuthorizationError(
+                        400,
+                        "INVALID_MEETING_AUDIENCE",
+                        "Meeting attendance checkpoints must use OFFICERS_ONLY audience scope.",
+                    );
+                }
 
-            return inserted;
-        });
+                if (event && PRE_APPROVAL_EVENT_STATUSES.has(event.status)) {
+                    throw new AuthorizationError(
+                        409,
+                        "EVENT_NOT_APPROVED",
+                        "Checkpoints can only be configured once an event proposal is APPROVED.",
+                    );
+                }
 
-        const [{ total }] = await db
-            .select({ total: count() })
-            .from(attendanceRecords)
-            .where(eq(attendanceRecords.checkpointId, created.id));
+                const resolvedAudienceScope = meeting
+                    ? "OFFICERS_ONLY"
+                    : (input.audienceScope ?? "ALL");
+
+                const [inserted] = await tx
+                    .insert(attendanceCheckpoints)
+                    .values({
+                        eventId: event?.id ?? null,
+                        meetingId: meeting?.id ?? null,
+                        label: input.label,
+                        audienceScope: resolvedAudienceScope,
+                        sortOrder: input.sortOrder,
+                        opensAt: input.opensAt ? new Date(input.opensAt) : null,
+                        closesAt: input.closesAt ? new Date(input.closesAt) : null,
+                        status: "SCHEDULED",
+                        createdBy: auth.actor.id,
+                    })
+                    .returning();
+
+                await writeAuditLog(tx, {
+                    actorId: auth.actor.id,
+                    action: "CHECKPOINT_CREATED",
+                    entityType: "attendance_checkpoint",
+                    entityId: inserted.id,
+                    beforeState: null,
+                    afterState: {
+                        eventId: inserted.eventId,
+                        meetingId: inserted.meetingId,
+                        label: inserted.label,
+                        audienceScope: inserted.audienceScope,
+                        sortOrder: inserted.sortOrder,
+                        status: inserted.status,
+                    },
+                    reason: auth.isBreakGlass ? auth.reason : input.reason?.trim() || null,
+                    ipAddress: ip,
+                    breakGlass: auth.isBreakGlass,
+                });
+
+                return {
+                    kind: "ok" as const,
+                    created: inserted,
+                    parentKind: event ? ("EVENT" as const) : ("MEETING" as const),
+                    parentTitle: event?.title ?? meeting?.title ?? parent.parentTitle,
+                    termCode: term.code,
+                };
+            },
+        );
+
+        if (outcome.kind === "not_found") {
+            return apiError(404, "PARENT_NOT_FOUND", "Target event or meeting was not found.");
+        }
 
         return apiJson(
             {
-                checkpoint: toCheckpointDto(created, {
-                    parentKind: parent.kind,
-                    parentTitle: parent.parentTitle,
-                    termCode: parent.termCode,
-                    recordCount: Number(total),
+                checkpoint: toCheckpointDto(outcome.created, {
+                    parentKind: outcome.parentKind,
+                    parentTitle: outcome.parentTitle,
+                    termCode: outcome.termCode,
+                    recordCount: 0,
                 }),
             },
             201,

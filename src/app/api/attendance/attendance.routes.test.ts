@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDb, type DbConnection } from "@/db";
 import {
@@ -37,6 +37,7 @@ import { GET as exportGet } from "./export/route";
 import { GET as lookupGet } from "./lookup/route";
 import { PATCH as overridePatch, POST as overridePost } from "./override/route";
 import { GET as recordsGet } from "./records/route";
+import { PATCH as meetingByIdPatch } from "../meetings/[id]/route";
 
 const directUrl = process.env.DIRECT_DATABASE_URL;
 
@@ -968,5 +969,453 @@ describe.skipIf(!directUrl)("M3A dynamic attendance & 2-step QR scanner routes (
                 error: { code: "CHECKPOINT_NOT_FOUND" },
             });
         }
+    });
+
+    it("serializes confirm scans against concurrent meeting completion/cancellation and checkpoint CLOSE, while allowing parallel distinct scans", async () => {
+        const exec = await createTestUser("EXECUTIVE");
+        const officer = await createTestUser("OFFICER");
+        const memberA = await createTestUser("MEMBER");
+        const memberB = await createTestUser("MEMBER");
+        const superAdmin = await createTestUser("SUPER_ADMIN");
+
+        const publishedEv = await createTestEvent(exec.id, "PUBLISHED");
+        await signInAs(exec);
+        const evCpRes = await checkpointsPost(
+            makeRequest("/api/attendance/checkpoints", "POST", {
+                eventId: publishedEv.id,
+                label: "Door Scan",
+                audienceScope: "ALL",
+            }),
+        );
+        expect(evCpRes.status).toBe(201);
+        const evCp = (await evCpRes.json()).data.checkpoint as { id: string };
+        expect(
+            (
+                await checkpointPatch(
+                    makeRequest(`/api/attendance/checkpoints/${evCp.id}`, "PATCH", {
+                        status: "OPEN",
+                    }),
+                    { params: Promise.resolve({ id: evCp.id }) },
+                )
+            ).status,
+        ).toBe(200);
+
+        // Parallel distinct scans succeed under FOR SHARE checkpoint lock; duplicate same-student scan returns 201 + 409 ALREADY_LOGGED
+        await signInAs(officer);
+        const [scanA, scanB] = await Promise.all([
+            confirmPost(
+                makeRequest("/api/attendance/confirm", "POST", {
+                    checkpointId: evCp.id,
+                    studentIdNumber: memberA.studentIdNumber,
+                }),
+            ),
+            confirmPost(
+                makeRequest("/api/attendance/confirm", "POST", {
+                    checkpointId: evCp.id,
+                    studentIdNumber: memberB.studentIdNumber,
+                }),
+            ),
+        ]);
+        expect(scanA.status).toBe(201);
+        expect(scanB.status).toBe(201);
+
+        const memberC = await createTestUser("MEMBER");
+        const [dupA, dupB] = await Promise.all([
+            confirmPost(
+                makeRequest("/api/attendance/confirm", "POST", {
+                    checkpointId: evCp.id,
+                    studentIdNumber: memberC.studentIdNumber,
+                }),
+            ),
+            confirmPost(
+                makeRequest("/api/attendance/confirm", "POST", {
+                    checkpointId: evCp.id,
+                    studentIdNumber: memberC.studentIdNumber,
+                }),
+            ),
+        ]);
+        const dupStatuses = [dupA.status, dupB.status].sort((a, b) => a - b);
+        expect(dupStatuses).toEqual([201, 409]);
+
+        // Checkpoint CLOSE (FOR UPDATE on attendance_checkpoints) blocks concurrent confirm scan (FOR SHARE) -> 409 CHECKPOINT_NOT_OPEN
+        const memberD = await createTestUser("MEMBER");
+        const lockerCp = createDb(directUrl!, { max: 1 });
+        try {
+            let confirmPromise: Promise<Response> | null = null;
+            await lockerCp.db.transaction(async (tx) => {
+                const [{ pid: holderPid }] = await tx.execute<{ pid: number }>(
+                    sql`SELECT pg_backend_pid() AS pid`,
+                );
+                await tx.execute(
+                    sql`SELECT id FROM attendance_checkpoints WHERE id = ${evCp.id}::uuid FOR UPDATE`,
+                );
+
+                let settled = false;
+                confirmPromise = confirmPost(
+                    makeRequest("/api/attendance/confirm", "POST", {
+                        checkpointId: evCp.id,
+                        studentIdNumber: memberD.studentIdNumber,
+                    }),
+                ).finally(() => {
+                    settled = true;
+                });
+
+                const deadline = Date.now() + 5_000;
+                let observedBlock = false;
+                while (Date.now() < deadline && !settled) {
+                    const [row] = await conn.client<{ blocked: boolean }[]>`
+                        SELECT EXISTS (
+                            SELECT 1
+                            FROM pg_stat_activity
+                            WHERE datname = current_database()
+                              AND ${holderPid}::int = ANY(pg_blocking_pids(pid))
+                        ) AS blocked
+                    `;
+                    if (row?.blocked) {
+                        observedBlock = true;
+                        break;
+                    }
+                    await new Promise((resolve) => setTimeout(resolve, 15));
+                }
+                expect(observedBlock).toBe(true);
+
+                await tx
+                    .update(attendanceCheckpoints)
+                    .set({ status: "CLOSED", updatedAt: new Date() })
+                    .where(eq(attendanceCheckpoints.id, evCp.id));
+            });
+
+            const blockedScan = await confirmPromise!;
+            expect(blockedScan.status).toBe(409);
+            expect(await blockedScan.json()).toMatchObject({
+                error: { code: "CHECKPOINT_NOT_OPEN" },
+            });
+            expect(
+                await conn.db
+                    .select()
+                    .from(attendanceRecords)
+                    .where(
+                        and(
+                            eq(attendanceRecords.checkpointId, evCp.id),
+                            eq(attendanceRecords.userId, memberD.id),
+                        ),
+                    ),
+            ).toHaveLength(0);
+        } finally {
+            await lockerCp.client.end({ timeout: 5 });
+        }
+
+        // Meeting COMPLETED and CANCELLED locks block concurrent confirm scans (409 RESOURCE_LOCKED)
+        for (const terminalStatus of ["COMPLETED", "CANCELLED"] as const) {
+            const [meeting] = await conn.db
+                .insert(meetings)
+                .values({
+                    academicTermId: activeTermId,
+                    title: `Scan Lock Meeting ${terminalStatus} ${randomUUID().slice(0, 6)}`,
+                    scheduledStartAt: new Date(),
+                    status: "ONGOING",
+                    createdBy: exec.id,
+                })
+                .returning();
+
+            const [meetingCp] = await conn.db
+                .insert(attendanceCheckpoints)
+                .values({
+                    meetingId: meeting.id,
+                    label: "Officer Scan",
+                    audienceScope: "OFFICERS_ONLY",
+                    sortOrder: 1,
+                    status: "OPEN",
+                    createdBy: exec.id,
+                })
+                .returning();
+
+            await signInAs(exec);
+            const lockerMtg = createDb(directUrl!, { max: 1 });
+            try {
+                let scanPromise: Promise<Response> | null = null;
+                await lockerMtg.db.transaction(async (tx) => {
+                    const [{ pid: holderPid }] = await tx.execute<{ pid: number }>(
+                        sql`SELECT pg_backend_pid() AS pid`,
+                    );
+                    await tx.execute(
+                        sql`SELECT id FROM meetings WHERE id = ${meeting.id}::uuid FOR UPDATE`,
+                    );
+
+                    let settled = false;
+                    scanPromise = confirmPost(
+                        makeRequest("/api/attendance/confirm", "POST", {
+                            checkpointId: meetingCp.id,
+                            studentIdNumber: officer.studentIdNumber,
+                        }),
+                    ).finally(() => {
+                        settled = true;
+                    });
+
+                    const deadline = Date.now() + 5_000;
+                    let observedBlock = false;
+                    while (Date.now() < deadline && !settled) {
+                        const [row] = await conn.client<{ blocked: boolean }[]>`
+                            SELECT EXISTS (
+                                SELECT 1
+                                FROM pg_stat_activity
+                                WHERE datname = current_database()
+                                  AND ${holderPid}::int = ANY(pg_blocking_pids(pid))
+                            ) AS blocked
+                        `;
+                        if (row?.blocked) {
+                            observedBlock = true;
+                            break;
+                        }
+                        await new Promise((resolve) => setTimeout(resolve, 15));
+                    }
+                    expect(observedBlock).toBe(true);
+
+                    await tx
+                        .update(meetings)
+                        .set({
+                            status: terminalStatus,
+                            completedAt: terminalStatus === "COMPLETED" ? new Date() : null,
+                        })
+                        .where(eq(meetings.id, meeting.id));
+                });
+
+                const scanRes = await scanPromise!;
+                expect(scanRes.status).toBe(409);
+                expect(await scanRes.json()).toMatchObject({
+                    error: { code: "RESOURCE_LOCKED" },
+                });
+                expect(
+                    await conn.db
+                        .select()
+                        .from(attendanceRecords)
+                        .where(eq(attendanceRecords.checkpointId, meetingCp.id)),
+                ).toHaveLength(0);
+            } finally {
+                await lockerMtg.client.end({ timeout: 5 });
+            }
+
+            // SUPER_ADMIN break-glass is also locked out of scanning COMPLETED/CANCELLED meetings
+            await signInAs(superAdmin);
+            const saBlockedScan = await confirmPost(
+                makeRequest("/api/attendance/confirm", "POST", {
+                    checkpointId: meetingCp.id,
+                    studentIdNumber: officer.studentIdNumber,
+                    breakGlass: true,
+                    reason: "Attempting scan after meeting reached terminal status.",
+                }),
+            );
+            expect(saBlockedScan.status).toBe(409);
+            expect(await saBlockedScan.json()).toMatchObject({
+                error: { code: "RESOURCE_LOCKED" },
+            });
+        }
+    });
+
+    it("serializes concurrent PATCH /api/attendance/override audit history and preserves COMPLETED override vs CANCELLED lock", async () => {
+        const exec = await createTestUser("EXECUTIVE");
+        const superAdmin = await createTestUser("SUPER_ADMIN");
+        const member = await createTestUser("MEMBER");
+        const officer = await createTestUser("OFFICER");
+
+        const [meeting] = await conn.db
+            .insert(meetings)
+            .values({
+                academicTermId: activeTermId,
+                title: `Override Serialization Meeting ${randomUUID().slice(0, 6)}`,
+                scheduledStartAt: new Date(),
+                status: "ONGOING",
+                createdBy: exec.id,
+            })
+            .returning();
+
+        const [cp] = await conn.db
+            .insert(attendanceCheckpoints)
+            .values({
+                meetingId: meeting.id,
+                label: "Roll Call",
+                audienceScope: "OFFICERS_ONLY",
+                sortOrder: 1,
+                status: "CLOSED",
+                createdBy: exec.id,
+            })
+            .returning();
+
+        await signInAs(exec);
+        const createManualRes = await overridePost(
+            makeRequest("/api/attendance/override", "POST", {
+                checkpointId: cp.id,
+                studentIdNumber: officer.studentIdNumber,
+                status: "PRESENT",
+                editReason: "Initial executive roll call entry.",
+            }),
+        );
+        expect(createManualRes.status).toBe(201);
+        const recordId = (await createManualRes.json()).data.record.id as string;
+
+        // Missing-context checks for override POST & PATCH
+        await signInAs(member);
+        expect(
+            (
+                await overridePost(
+                    makeRequest("/api/attendance/override", "POST", {
+                        checkpointId: randomUUID(),
+                        studentIdNumber: officer.studentIdNumber,
+                        status: "PRESENT",
+                        editReason: "Member forbidden check.",
+                    }),
+                )
+            ).status,
+        ).toBe(403);
+        expect(
+            (
+                await overridePatch(
+                    makeRequest("/api/attendance/override", "PATCH", {
+                        recordId: randomUUID(),
+                        status: "LATE",
+                        editReason: "Member forbidden check.",
+                    }),
+                )
+            ).status,
+        ).toBe(403);
+
+        await signInAs(exec);
+        expect(
+            (
+                await overridePost(
+                    makeRequest("/api/attendance/override", "POST", {
+                        checkpointId: cp.id,
+                        studentIdNumber: "NO-SUCH-999",
+                        status: "PRESENT",
+                        editReason: "Missing student check.",
+                    }),
+                )
+            ).status,
+        ).toBe(404);
+        expect(
+            (
+                await overridePatch(
+                    makeRequest("/api/attendance/override", "PATCH", {
+                        recordId: randomUUID(),
+                        status: "LATE",
+                        editReason: "Missing record check.",
+                    }),
+                )
+            ).status,
+        ).toBe(404);
+
+        // Concurrent PATCH overrides on the same record serialize cleanly with accurate beforeState/afterState chain
+        const [patchRes1, patchRes2] = await Promise.all([
+            overridePatch(
+                makeRequest("/api/attendance/override", "PATCH", {
+                    recordId,
+                    status: "LATE",
+                    editReason: "Updated to LATE after timestamp verification.",
+                }),
+            ),
+            overridePatch(
+                makeRequest("/api/attendance/override", "PATCH", {
+                    recordId,
+                    status: "EXCUSED",
+                    editReason: "Updated to EXCUSED after excuse slip review.",
+                }),
+            ),
+        ]);
+        expect(patchRes1.status).toBe(200);
+        expect(patchRes2.status).toBe(200);
+
+        const overrideAudits = await conn.db
+            .select({
+                beforeState: auditLogs.beforeState,
+                afterState: auditLogs.afterState,
+            })
+            .from(auditLogs)
+            .where(
+                and(
+                    eq(auditLogs.entityId, recordId),
+                    eq(auditLogs.action, "ATTENDANCE_OVERRIDDEN"),
+                ),
+            )
+            .orderBy(asc(auditLogs.createdAt), asc(auditLogs.id));
+        expect(overrideAudits).toHaveLength(2);
+
+        const firstBefore = (overrideAudits[0].beforeState as { status: string }).status;
+        const firstAfter = (overrideAudits[0].afterState as { status: string }).status;
+        const secondBefore = (overrideAudits[1].beforeState as { status: string }).status;
+        const secondAfter = (overrideAudits[1].afterState as { status: string }).status;
+
+        expect(firstBefore).toBe("PRESENT");
+        expect(secondBefore).toBe(firstAfter);
+        expect(new Set([firstAfter, secondAfter])).toEqual(new Set(["LATE", "EXCUSED"]));
+
+        const [finalRecord] = await conn.db
+            .select({ status: attendanceRecords.status })
+            .from(attendanceRecords)
+            .where(eq(attendanceRecords.id, recordId));
+        expect(finalRecord.status).toBe(secondAfter);
+
+        // Complete meeting -> historical override still works with >=10 char reason
+        const completeRes = await meetingByIdPatch(
+            makeRequest(`/api/meetings/${meeting.id}`, "PATCH", { status: "COMPLETED" }),
+            { params: Promise.resolve({ id: meeting.id }) },
+        );
+        expect(completeRes.status).toBe(200);
+
+        const histPatchRes = await overridePatch(
+            makeRequest("/api/attendance/override", "PATCH", {
+                recordId,
+                status: "PRESENT",
+                editReason: "Post-meeting historical correction approved.",
+            }),
+        );
+        expect(histPatchRes.status).toBe(200);
+
+        // Cancelled meeting permanently locks override even for SUPER_ADMIN break-glass
+        const [cancelledMeeting] = await conn.db
+            .insert(meetings)
+            .values({
+                academicTermId: activeTermId,
+                title: `Cancelled Lock Meeting ${randomUUID().slice(0, 6)}`,
+                scheduledStartAt: new Date(),
+                status: "CANCELLED",
+                createdBy: exec.id,
+            })
+            .returning();
+        const [cancelledCp] = await conn.db
+            .insert(attendanceCheckpoints)
+            .values({
+                meetingId: cancelledMeeting.id,
+                label: "Cancelled Roll Call",
+                audienceScope: "OFFICERS_ONLY",
+                sortOrder: 1,
+                status: "CLOSED",
+                createdBy: exec.id,
+            })
+            .returning();
+        const [cancelledRec] = await conn.db
+            .insert(attendanceRecords)
+            .values({
+                checkpointId: cancelledCp.id,
+                userId: officer.id,
+                status: "ABSENT",
+                recordedVia: "MANUAL_EXECUTIVE",
+                recordedBy: exec.id,
+                editReason: "Pre-existing record before cancellation.",
+            })
+            .returning();
+
+        await signInAs(superAdmin);
+        const cancelledOverrideRes = await overridePatch(
+            makeRequest("/api/attendance/override", "PATCH", {
+                recordId: cancelledRec.id,
+                status: "EXCUSED",
+                editReason: "Attempting override on cancelled meeting.",
+                breakGlass: true,
+            }),
+        );
+        expect(cancelledOverrideRes.status).toBe(409);
+        expect(await cancelledOverrideRes.json()).toMatchObject({
+            error: { code: "RESOURCE_LOCKED" },
+        });
     });
 });

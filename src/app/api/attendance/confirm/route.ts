@@ -1,6 +1,6 @@
 import { and, eq, sql } from "drizzle-orm";
 import { getDb } from "@/db";
-import { attendanceRecords, users } from "@/db/schema";
+import { attendanceCheckpoints, attendanceRecords, users } from "@/db/schema";
 import { isPgUniqueViolation } from "@/lib/admin/settings";
 import { writeAuditLog } from "@/lib/audit";
 import {
@@ -9,8 +9,9 @@ import {
     loadCheckpointContext,
     validateScanWindowAndParentLock,
     type AttendanceRecordDto,
+    type CheckpointContext,
 } from "@/lib/attendance/validation";
-import { authorize, createDrizzleAuthorizeDeps } from "@/lib/auth/authorize";
+import { AuthorizationError } from "@/lib/auth/authorize";
 import {
     apiError,
     apiErrorResponse,
@@ -20,6 +21,7 @@ import {
     getClientIp,
     getServerSession,
 } from "@/lib/auth/server";
+import { runAuthorizedTransaction } from "@/lib/auth/tx-guards";
 
 export async function POST(request: Request) {
     try {
@@ -37,13 +39,7 @@ export async function POST(request: Request) {
         }
 
         const [target] = await db
-            .select({
-                id: users.id,
-                studentIdNumber: users.studentIdNumber,
-                fullName: users.fullName,
-                systemRole: users.systemRole,
-                accountStatus: users.accountStatus,
-            })
+            .select({ id: users.id })
             .from(users)
             .where(sql`lower(${users.studentIdNumber}) = ${input.studentIdNumber.toLowerCase()}`)
             .limit(1);
@@ -53,115 +49,170 @@ export async function POST(request: Request) {
             return apiError(404, "STUDENT_NOT_FOUND", "Student ID not found in active masterlist.");
         }
 
-        const { actor, isBreakGlass, reason } = await authorize(
-            {
-                actor: session?.user ?? null,
-                breakGlass: input.breakGlass,
-                reason: input.reason,
-            },
-            "attendance:scan",
-            {
-                termStatus: ctx.term.status,
-                eventStatus: ctx.event?.status,
-                meetingStatus: ctx.meeting?.status,
-                academicTermId: ctx.term.id,
-                targetUserId: target.id,
-                targetSystemRole: target.systemRole,
-                targetAccountStatus: target.accountStatus,
-            },
-            createDrizzleAuthorizeDeps(db),
-        );
-
-        const windowCheck = validateScanWindowAndParentLock(ctx, actor.systemRole);
-        if (!windowCheck.ok) {
-            return apiError(windowCheck.status, windowCheck.code, windowCheck.message);
-        }
-
-        const targetIsOfficer = await isTargetActiveOfficerForTerm(db, target, ctx.term.id);
-
-        if (
-            actor.systemRole === "OFFICER" &&
-            (target.id === actor.id ||
-                targetIsOfficer ||
-                ctx.checkpoint.audienceScope === "OFFICERS_ONLY")
-        ) {
-            return apiError(
-                403,
-                "OFFICER_SCAN_RESTRICTED",
-                "Regular officers cannot scan active Officers or Executives (BR-ATT-05).",
-            );
-        }
-
-        if (ctx.checkpoint.audienceScope === "OFFICERS_ONLY" && !targetIsOfficer) {
-            return apiError(
-                400,
-                "AUDIENCE_MISMATCH",
-                "Checkpoint is restricted to active Officers and Executives.",
-            );
-        }
-
-        if (ctx.checkpoint.audienceScope === "GENERAL_MEMBERS" && targetIsOfficer) {
-            return apiError(
-                400,
-                "AUDIENCE_MISMATCH",
-                "Checkpoint is restricted to General Members.",
-            );
-        }
-
         const now = new Date();
         const ip = getClientIp(request);
 
         try {
-            const created = await db.transaction(async (tx) => {
-                const [inserted] = await tx
-                    .insert(attendanceRecords)
-                    .values({
-                        checkpointId: ctx.checkpoint.id,
-                        userId: target.id,
-                        status: "PRESENT",
-                        recordedVia: "QR_SCAN",
-                        recordedBy: actor.id,
-                        recordedAt: now,
-                    })
-                    .returning();
+            const outcome = await runAuthorizedTransaction(
+                db,
+                {
+                    actorUserId: session?.user.id,
+                    permission: "attendance:scan",
+                    breakGlass: input.breakGlass,
+                    reason: input.reason,
+                    academicTermId: ctx.term.id,
+                    academicTermLockMode: "share",
+                    eventId: ctx.event?.id,
+                    eventLockMode: ctx.event ? "share" : undefined,
+                    meetingId: ctx.meeting?.id,
+                    meetingLockMode: ctx.meeting ? "share" : undefined,
+                    targetUserId: target.id,
+                    targetUserLockMode: "share",
+                },
+                async (tx, { auth, term, event, meeting, targetUser }) => {
+                    if (
+                        !term ||
+                        !targetUser ||
+                        (ctx.event && !event) ||
+                        (ctx.meeting && !meeting)
+                    ) {
+                        return { kind: "not_found" as const };
+                    }
 
-                if (isBreakGlass) {
-                    await writeAuditLog(tx, {
-                        actorId: actor.id,
-                        action: "ATTENDANCE_SCAN_BREAK_GLASS",
-                        entityType: "attendance_record",
-                        entityId: inserted.id,
-                        beforeState: null,
-                        afterState: {
-                            checkpointId: ctx.checkpoint.id,
-                            userId: target.id,
-                            status: inserted.status,
-                            recordedVia: inserted.recordedVia,
+                    const [checkpoint] = await tx
+                        .select()
+                        .from(attendanceCheckpoints)
+                        .where(eq(attendanceCheckpoints.id, ctx.checkpoint.id))
+                        .for("share")
+                        .limit(1);
+
+                    if (!checkpoint) {
+                        return { kind: "not_found" as const };
+                    }
+
+                    const lockedCtx: CheckpointContext = {
+                        checkpoint,
+                        term: {
+                            id: term.id,
+                            code: term.code,
+                            name: term.name,
+                            status: term.status,
                         },
-                        reason,
-                        ipAddress: ip,
-                        breakGlass: true,
-                    });
-                }
+                        event: event
+                            ? { id: event.id, title: event.title, status: event.status }
+                            : null,
+                        meeting: meeting
+                            ? { id: meeting.id, title: meeting.title, status: meeting.status }
+                            : null,
+                    };
 
-                return inserted;
-            });
+                    const windowCheck = validateScanWindowAndParentLock(
+                        lockedCtx,
+                        auth.actor.systemRole,
+                    );
+                    if (!windowCheck.ok) {
+                        throw new AuthorizationError(
+                            windowCheck.status,
+                            windowCheck.code,
+                            windowCheck.message,
+                        );
+                    }
+
+                    const targetIsOfficer = await isTargetActiveOfficerForTerm(
+                        tx,
+                        targetUser,
+                        term.id,
+                    );
+
+                    if (
+                        auth.actor.systemRole === "OFFICER" &&
+                        (targetUser.id === auth.actor.id ||
+                            targetIsOfficer ||
+                            checkpoint.audienceScope === "OFFICERS_ONLY")
+                    ) {
+                        throw new AuthorizationError(
+                            403,
+                            "OFFICER_SCAN_RESTRICTED",
+                            "Regular officers cannot scan active Officers or Executives (BR-ATT-05).",
+                        );
+                    }
+
+                    if (checkpoint.audienceScope === "OFFICERS_ONLY" && !targetIsOfficer) {
+                        throw new AuthorizationError(
+                            400,
+                            "AUDIENCE_MISMATCH",
+                            "Checkpoint is restricted to active Officers and Executives.",
+                        );
+                    }
+
+                    if (checkpoint.audienceScope === "GENERAL_MEMBERS" && targetIsOfficer) {
+                        throw new AuthorizationError(
+                            400,
+                            "AUDIENCE_MISMATCH",
+                            "Checkpoint is restricted to General Members.",
+                        );
+                    }
+
+                    const [inserted] = await tx
+                        .insert(attendanceRecords)
+                        .values({
+                            checkpointId: checkpoint.id,
+                            userId: targetUser.id,
+                            status: "PRESENT",
+                            recordedVia: "QR_SCAN",
+                            recordedBy: auth.actor.id,
+                            recordedAt: now,
+                        })
+                        .returning();
+
+                    if (auth.isBreakGlass) {
+                        await writeAuditLog(tx, {
+                            actorId: auth.actor.id,
+                            action: "ATTENDANCE_SCAN_BREAK_GLASS",
+                            entityType: "attendance_record",
+                            entityId: inserted.id,
+                            beforeState: null,
+                            afterState: {
+                                checkpointId: checkpoint.id,
+                                userId: targetUser.id,
+                                status: inserted.status,
+                                recordedVia: inserted.recordedVia,
+                            },
+                            reason: auth.reason,
+                            ipAddress: ip,
+                            breakGlass: true,
+                        });
+                    }
+
+                    return {
+                        kind: "ok" as const,
+                        actor: auth.actor,
+                        checkpoint,
+                        targetUser,
+                        inserted,
+                    };
+                },
+            );
+
+            if (outcome.kind === "not_found") {
+                return apiError(404, "CHECKPOINT_NOT_FOUND", "Attendance checkpoint not found.");
+            }
 
             const dto: AttendanceRecordDto = {
-                id: created.id,
-                checkpointId: created.checkpointId,
-                checkpointLabel: ctx.checkpoint.label,
-                userId: target.id,
-                studentIdNumber: target.studentIdNumber,
-                fullName: target.fullName,
-                systemRole: target.systemRole,
-                status: created.status,
-                recordedVia: created.recordedVia,
-                recordedAt: created.recordedAt.toISOString(),
+                id: outcome.inserted.id,
+                checkpointId: outcome.inserted.checkpointId,
+                checkpointLabel: outcome.checkpoint.label,
+                userId: outcome.targetUser.id,
+                studentIdNumber: outcome.targetUser.studentIdNumber,
+                fullName: outcome.targetUser.fullName,
+                systemRole: outcome.targetUser.systemRole,
+                status: outcome.inserted.status,
+                recordedVia: outcome.inserted.recordedVia,
+                recordedAt: outcome.inserted.recordedAt.toISOString(),
                 recordedBy: {
-                    id: actor.id,
-                    studentIdNumber: actor.studentIdNumber,
-                    fullName: actor.fullName,
+                    id: outcome.actor.id,
+                    studentIdNumber: outcome.actor.studentIdNumber,
+                    fullName: outcome.actor.fullName,
                 },
                 lastEditedBy: null,
                 lastEditedAt: null,

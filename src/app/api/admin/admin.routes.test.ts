@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray, notInArray } from "drizzle-orm";
+import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDb, type DbConnection } from "@/db";
 import {
@@ -772,4 +772,473 @@ describe.skipIf(!directUrl)("M2A admin Terms, Masterlist, and Directory routes (
             }
         }
     });
+
+    it("retries cleanly when appointments race with term close/activate, rejects concurrent dual-term activation with 409, and rolls back LAST_SUPER_ADMIN atomically", async () => {
+        const superAdmin = await createTestUser("SUPER_ADMIN");
+        await signInAs(superAdmin);
+
+        async function createTerm(prefix: string, startDate: string, endDate: string) {
+            const code = `${prefix}-${randomUUID().slice(0, 6).toUpperCase()}`;
+            const res = await termsPost(
+                makeRequest("/api/admin/terms", "POST", {
+                    code,
+                    name: `Term ${code}`,
+                    startDate,
+                    endDate,
+                }),
+            );
+            expect(res.status).toBe(201);
+            const term = (await res.json()).data.term as { id: string; code: string };
+            createdTermIds.push(term.id);
+            return term;
+        }
+
+        try {
+            // 1. Deterministic LockScopeStaleError retry on CLOSE when an appointment commits after pre-discovery
+            const termCloseTarget = await createTerm("CL", "2029-01-01", "2029-05-01");
+            expect(
+                (
+                    await activateTermPost(
+                        makeRequest(`/api/admin/terms/${termCloseTarget.id}/activate`, "POST", {}),
+                        { params: Promise.resolve({ id: termCloseTarget.id }) },
+                    )
+                ).status,
+            ).toBe(200);
+
+            const lateCloseUser = await createTestUser("MEMBER");
+            const lateCloseSession = await createSession(conn.db, {
+                userId: lateCloseUser.id,
+                roleTierSnapshot: "OFFICER",
+            });
+
+            const lockerClose = createDb(directUrl!, { max: 1 });
+            let closePromise: Promise<Response> | null = null;
+            try {
+                await lockerClose.db.transaction(async (tx) => {
+                    const [{ pid: holderPid }] = await tx.execute<{ pid: number }>(
+                        sql`SELECT pg_backend_pid() AS pid`,
+                    );
+                    await tx.execute(
+                        sql`SELECT id FROM academic_terms WHERE id = ${termCloseTarget.id}::uuid FOR UPDATE`,
+                    );
+
+                    let settled = false;
+                    closePromise = closeTermPost(
+                        makeRequest(`/api/admin/terms/${termCloseTarget.id}/close`, "POST", {}),
+                        { params: Promise.resolve({ id: termCloseTarget.id }) },
+                    ).finally(() => {
+                        settled = true;
+                    });
+
+                    const deadline = Date.now() + 5_000;
+                    let observedBlock = false;
+                    while (Date.now() < deadline && !settled) {
+                        const [row] = await conn.client<{ blocked: boolean }[]>`
+                            SELECT EXISTS (
+                                SELECT 1
+                                FROM pg_stat_activity
+                                WHERE datname = current_database()
+                                  AND ${holderPid}::int = ANY(pg_blocking_pids(pid))
+                            ) AS blocked
+                        `;
+                        if (row?.blocked) {
+                            observedBlock = true;
+                            break;
+                        }
+                        await new Promise((resolve) => setTimeout(resolve, 15));
+                    }
+                    expect(observedBlock).toBe(true);
+
+                    // Simulate concurrent appointment commit on the active term before close acquired its lock
+                    await tx.insert(officerAppointments).values({
+                        userId: lateCloseUser.id,
+                        academicTermId: termCloseTarget.id,
+                        positionTitle: "Late Appointed Secretary",
+                        grantedSystemRole: "OFFICER",
+                        isCurrent: true,
+                        appointedBy: superAdmin.id,
+                    });
+                    await tx
+                        .update(users)
+                        .set({ systemRole: "OFFICER" })
+                        .where(eq(users.id, lateCloseUser.id));
+                });
+
+                const closeRes = await closePromise!;
+                expect(closeRes.status).toBe(200);
+
+                const [afterCloseUser] = await conn.db
+                    .select({ systemRole: users.systemRole })
+                    .from(users)
+                    .where(eq(users.id, lateCloseUser.id));
+                expect(afterCloseUser.systemRole).toBe("MEMBER");
+                expect(await getSessionFromToken(conn.db, lateCloseSession.token)).toBeNull();
+            } finally {
+                await Promise.allSettled([closePromise]);
+                await lockerClose.client.end({ timeout: 5 });
+            }
+
+            // 2. Concurrent Promise.all race between POST /appointments and POST /activate on DRAFT term (zero deadlocks, consistent role)
+            const draftRaceTerm = await createTerm("AR", "2029-06-01", "2029-10-01");
+            const raceAppointee = await createTestUser("MEMBER");
+
+            const [apptRaceRes, actRaceRes] = await Promise.all([
+                appointmentsPost(
+                    makeRequest(`/api/admin/terms/${draftRaceTerm.id}/appointments`, "POST", {
+                        userId: raceAppointee.id,
+                        positionTitle: "Race Treasurer",
+                        grantedSystemRole: "OFFICER",
+                    }),
+                    { params: Promise.resolve({ id: draftRaceTerm.id }) },
+                ),
+                activateTermPost(
+                    makeRequest(`/api/admin/terms/${draftRaceTerm.id}/activate`, "POST", {}),
+                    { params: Promise.resolve({ id: draftRaceTerm.id }) },
+                ),
+            ]);
+            expect(apptRaceRes.status).toBe(201);
+            expect(actRaceRes.status).toBe(200);
+
+            const [syncedRaceUser] = await conn.db
+                .select({ systemRole: users.systemRole })
+                .from(users)
+                .where(eq(users.id, raceAppointee.id));
+            expect(syncedRaceUser.systemRole).toBe("OFFICER");
+
+            // 3. Deterministic LockScopeStaleError retry on ACTIVATE when a late appointment is committed before lock acquisition
+            const draftStaleTerm = await createTerm("AS", "2029-11-01", "2030-03-01");
+            const staleAppointee = await createTestUser("MEMBER");
+            const lockerActivate = createDb(directUrl!, { max: 1 });
+            let activatePromise: Promise<Response> | null = null;
+            try {
+                await lockerActivate.db.transaction(async (tx) => {
+                    const [{ pid: holderPid }] = await tx.execute<{ pid: number }>(
+                        sql`SELECT pg_backend_pid() AS pid`,
+                    );
+                    await tx.execute(
+                        sql`SELECT id FROM academic_terms WHERE id = ${draftStaleTerm.id}::uuid FOR UPDATE`,
+                    );
+
+                    let settled = false;
+                    activatePromise = activateTermPost(
+                        makeRequest(`/api/admin/terms/${draftStaleTerm.id}/activate`, "POST", {}),
+                        { params: Promise.resolve({ id: draftStaleTerm.id }) },
+                    ).finally(() => {
+                        settled = true;
+                    });
+
+                    const deadline = Date.now() + 5_000;
+                    let observedBlock = false;
+                    while (Date.now() < deadline && !settled) {
+                        const [row] = await conn.client<{ blocked: boolean }[]>`
+                            SELECT EXISTS (
+                                SELECT 1
+                                FROM pg_stat_activity
+                                WHERE datname = current_database()
+                                  AND ${holderPid}::int = ANY(pg_blocking_pids(pid))
+                            ) AS blocked
+                        `;
+                        if (row?.blocked) {
+                            observedBlock = true;
+                            break;
+                        }
+                        await new Promise((resolve) => setTimeout(resolve, 15));
+                    }
+                    expect(observedBlock).toBe(true);
+
+                    await tx.insert(officerAppointments).values({
+                        userId: staleAppointee.id,
+                        academicTermId: draftStaleTerm.id,
+                        positionTitle: "Pre-Staged Late Appointee",
+                        grantedSystemRole: "EXECUTIVE",
+                        isCurrent: true,
+                        appointedBy: superAdmin.id,
+                    });
+                });
+
+                const activateStaleRes = await activatePromise!;
+                expect(activateStaleRes.status).toBe(200);
+
+                const [promotedStaleUser] = await conn.db
+                    .select({ systemRole: users.systemRole })
+                    .from(users)
+                    .where(eq(users.id, staleAppointee.id));
+                expect(promotedStaleUser.systemRole).toBe("EXECUTIVE");
+            } finally {
+                await Promise.allSettled([activatePromise]);
+                await lockerActivate.client.end({ timeout: 5 });
+            }
+
+            // 4. Concurrent Promise.all race between POST /appointments and POST /close on ACTIVE term (zero deadlocks, consistent role)
+            const activeRaceTerm = await createTerm("CR", "2030-04-01", "2030-08-01");
+            expect(
+                (
+                    await activateTermPost(
+                        makeRequest(`/api/admin/terms/${activeRaceTerm.id}/activate`, "POST", {}),
+                        { params: Promise.resolve({ id: activeRaceTerm.id }) },
+                    )
+                ).status,
+            ).toBe(200);
+            const closeRaceAppointee = await createTestUser("MEMBER");
+
+            const [closeApptRes, closeTermRes] = await Promise.all([
+                appointmentsPost(
+                    makeRequest(`/api/admin/terms/${activeRaceTerm.id}/appointments`, "POST", {
+                        userId: closeRaceAppointee.id,
+                        positionTitle: "Close Race Officer",
+                        grantedSystemRole: "OFFICER",
+                    }),
+                    { params: Promise.resolve({ id: activeRaceTerm.id }) },
+                ),
+                closeTermPost(
+                    makeRequest(`/api/admin/terms/${activeRaceTerm.id}/close`, "POST", {}),
+                    { params: Promise.resolve({ id: activeRaceTerm.id }) },
+                ),
+            ]);
+            expect(closeTermRes.status).toBe(200);
+            expect([201, 409]).toContain(closeApptRes.status);
+
+            const [afterCloseRaceUser] = await conn.db
+                .select({ systemRole: users.systemRole })
+                .from(users)
+                .where(eq(users.id, closeRaceAppointee.id));
+            expect(afterCloseRaceUser.systemRole).toBe("MEMBER");
+            const remainingCurrentAppts = await conn.db
+                .select({ id: officerAppointments.id })
+                .from(officerAppointments)
+                .where(
+                    and(
+                        eq(officerAppointments.academicTermId, activeRaceTerm.id),
+                        eq(officerAppointments.isCurrent, true),
+                    ),
+                );
+            expect(remainingCurrentAppts).toHaveLength(0);
+
+            // 5. Concurrent activation of two DRAFT terms: one succeeds (200), one fails cleanly (409), leaving exactly 1 ACTIVE term
+            const baseActiveTerm = await createTerm("B0", "2030-09-01", "2030-12-20");
+            expect(
+                (
+                    await activateTermPost(
+                        makeRequest(`/api/admin/terms/${baseActiveTerm.id}/activate`, "POST", {}),
+                        { params: Promise.resolve({ id: baseActiveTerm.id }) },
+                    )
+                ).status,
+            ).toBe(200);
+
+            const draftA = await createTerm("DA", "2031-01-01", "2031-05-01");
+            const draftB = await createTerm("DB", "2031-06-01", "2031-10-01");
+
+            const lockerDual = createDb(directUrl!, { max: 1 });
+            let actAPromise: Promise<Response> | null = null;
+            let actBPromise: Promise<Response> | null = null;
+            try {
+                await lockerDual.db.transaction(async (tx) => {
+                    const [{ pid: holderPid }] = await tx.execute<{ pid: number }>(
+                        sql`SELECT pg_backend_pid() AS pid`,
+                    );
+                    await tx.execute(
+                        sql`SELECT id FROM academic_terms WHERE id = ${baseActiveTerm.id}::uuid FOR UPDATE`,
+                    );
+
+                    actAPromise = activateTermPost(
+                        makeRequest(`/api/admin/terms/${draftA.id}/activate`, "POST", {}),
+                        { params: Promise.resolve({ id: draftA.id }) },
+                    );
+                    actBPromise = activateTermPost(
+                        makeRequest(`/api/admin/terms/${draftB.id}/activate`, "POST", {}),
+                        { params: Promise.resolve({ id: draftB.id }) },
+                    );
+
+                    const deadline = Date.now() + 5_000;
+                    let blockedCount = 0;
+                    while (Date.now() < deadline) {
+                        const [row] = await conn.client<{ blockedCount: number }[]>`
+                            WITH RECURSIVE blocked_chain AS (
+                                SELECT pid
+                                FROM pg_stat_activity
+                                WHERE datname = current_database()
+                                  AND ${holderPid}::int = ANY(pg_blocking_pids(pid))
+                                UNION
+                                SELECT a.pid
+                                FROM pg_stat_activity a
+                                JOIN blocked_chain b ON b.pid = ANY(pg_blocking_pids(a.pid))
+                                WHERE a.datname = current_database()
+                            )
+                            SELECT count(*)::int AS "blockedCount" FROM blocked_chain
+                        `;
+                        blockedCount = row?.blockedCount ?? 0;
+                        if (blockedCount >= 2) {
+                            break;
+                        }
+                        await new Promise((resolve) => setTimeout(resolve, 15));
+                    }
+                    expect(blockedCount).toBeGreaterThanOrEqual(2);
+                });
+
+                const dualResponses = await Promise.all([actAPromise!, actBPromise!]);
+                const dualSorted = [...dualResponses].sort((a, b) => a.status - b.status);
+                expect(dualSorted.map((r) => r.status)).toEqual([200, 409]);
+                expect(await dualSorted[1].json()).toMatchObject({
+                    error: { code: "INVALID_TERM_STATE" },
+                });
+
+                const activeTerms = await conn.db
+                    .select({ id: academicTerms.id })
+                    .from(academicTerms)
+                    .where(eq(academicTerms.status, "ACTIVE"));
+                expect(activeTerms).toHaveLength(1);
+                expect([draftA.id, draftB.id]).toContain(activeTerms[0].id);
+
+                const winnerId = activeTerms[0].id;
+                const loserId = winnerId === draftA.id ? draftB.id : draftA.id;
+                const [loserTermRow] = await conn.db
+                    .select({ status: academicTerms.status })
+                    .from(academicTerms)
+                    .where(eq(academicTerms.id, loserId));
+                expect(loserTermRow.status).toBe("DRAFT");
+
+                const loserActivateAudits = await conn.db
+                    .select({ id: auditLogs.id })
+                    .from(auditLogs)
+                    .where(
+                        and(
+                            eq(auditLogs.entityId, loserId),
+                            eq(auditLogs.action, "TERM_ACTIVATED"),
+                        ),
+                    );
+                expect(loserActivateAudits).toHaveLength(0);
+            } finally {
+                await Promise.allSettled([actAPromise, actBPromise]);
+                await lockerDual.client.end({ timeout: 5 });
+            }
+
+            // 6. Rollback atomicity when LAST_SUPER_ADMIN triggers during close() and activate()
+            const guardTerm = await createTerm("LS", "2032-01-01", "2032-05-01");
+            const nextDraftTerm = await createTerm("LD", "2032-06-01", "2032-10-01");
+            expect(
+                (
+                    await activateTermPost(
+                        makeRequest(`/api/admin/terms/${guardTerm.id}/activate`, "POST", {}),
+                        { params: Promise.resolve({ id: guardTerm.id }) },
+                    )
+                ).status,
+            ).toBe(200);
+
+            const soleAppointedAdmin = await createTestUser("MEMBER");
+            const guardOfficer = await createTestUser("MEMBER");
+            expect(
+                (
+                    await appointmentsPost(
+                        makeRequest(`/api/admin/terms/${guardTerm.id}/appointments`, "POST", {
+                            userId: soleAppointedAdmin.id,
+                            positionTitle: "Sole Term Super Admin",
+                            grantedSystemRole: "SUPER_ADMIN",
+                        }),
+                        { params: Promise.resolve({ id: guardTerm.id }) },
+                    )
+                ).status,
+            ).toBe(201);
+            expect(
+                (
+                    await appointmentsPost(
+                        makeRequest(`/api/admin/terms/${guardTerm.id}/appointments`, "POST", {
+                            userId: guardOfficer.id,
+                            positionTitle: "Term Officer Before Guard",
+                            grantedSystemRole: "OFFICER",
+                        }),
+                        { params: Promise.resolve({ id: guardTerm.id }) },
+                    )
+                ).status,
+            ).toBe(201);
+
+            const otherAdmins = await conn.db
+                .select({ id: users.id, statusReason: users.statusReason })
+                .from(users)
+                .where(
+                    and(
+                        eq(users.systemRole, "SUPER_ADMIN"),
+                        eq(users.accountStatus, "ACTIVE"),
+                        notInArray(users.id, [soleAppointedAdmin.id]),
+                    ),
+                );
+            if (otherAdmins.length > 0) {
+                await conn.db
+                    .update(users)
+                    .set({ accountStatus: "NEEDS_REVIEW", statusReason: "Term rollback test hold" })
+                    .where(inArray(users.id, otherAdmins.map((a) => a.id)));
+            }
+
+            try {
+                await signInAs(soleAppointedAdmin);
+
+                const blockedClose = await closeTermPost(
+                    makeRequest(`/api/admin/terms/${guardTerm.id}/close`, "POST", {}),
+                    { params: Promise.resolve({ id: guardTerm.id }) },
+                );
+                expect(blockedClose.status).toBe(409);
+                expect(await blockedClose.json()).toMatchObject({
+                    error: { code: "LAST_SUPER_ADMIN" },
+                });
+
+                const blockedRollover = await activateTermPost(
+                    makeRequest(`/api/admin/terms/${nextDraftTerm.id}/activate`, "POST", {}),
+                    { params: Promise.resolve({ id: nextDraftTerm.id }) },
+                );
+                expect(blockedRollover.status).toBe(409);
+                expect(await blockedRollover.json()).toMatchObject({
+                    error: { code: "LAST_SUPER_ADMIN" },
+                });
+
+                const [guardTermRow] = await conn.db
+                    .select({ status: academicTerms.status })
+                    .from(academicTerms)
+                    .where(eq(academicTerms.id, guardTerm.id));
+                const [nextDraftRow] = await conn.db
+                    .select({ status: academicTerms.status })
+                    .from(academicTerms)
+                    .where(eq(academicTerms.id, nextDraftTerm.id));
+                expect(guardTermRow.status).toBe("ACTIVE");
+                expect(nextDraftRow.status).toBe("DRAFT");
+
+                const guardAppts = await conn.db
+                    .select({ isCurrent: officerAppointments.isCurrent })
+                    .from(officerAppointments)
+                    .where(eq(officerAppointments.academicTermId, guardTerm.id));
+                expect(guardAppts).toHaveLength(2);
+                expect(guardAppts.every((a) => a.isCurrent)).toBe(true);
+
+                const [officerRow] = await conn.db
+                    .select({ systemRole: users.systemRole })
+                    .from(users)
+                    .where(eq(users.id, guardOfficer.id));
+                const [saRow] = await conn.db
+                    .select({ systemRole: users.systemRole })
+                    .from(users)
+                    .where(eq(users.id, soleAppointedAdmin.id));
+                expect(officerRow.systemRole).toBe("OFFICER");
+                expect(saRow.systemRole).toBe("SUPER_ADMIN");
+
+                const leakedAudits = await conn.db
+                    .select({ id: auditLogs.id })
+                    .from(auditLogs)
+                    .where(
+                        and(
+                            inArray(auditLogs.entityId, [guardTerm.id, nextDraftTerm.id]),
+                            inArray(auditLogs.action, ["TERM_CLOSED", "TERM_ACTIVATED"]),
+                        ),
+                    );
+                // Only the initial TERM_ACTIVATED on guardTerm exists; failed close/activate wrote zero rows
+                expect(leakedAudits).toHaveLength(1);
+            } finally {
+                for (const other of otherAdmins) {
+                    await conn.db
+                        .update(users)
+                        .set({ accountStatus: "ACTIVE", statusReason: other.statusReason })
+                        .where(eq(users.id, other.id));
+                }
+            }
+        } finally {
+            await restoreOriginalActiveTerm();
+        }
+    }, 20_000);
 });
