@@ -15,6 +15,13 @@
       "when": 1795766295749,
       "tag": "0001_security_hardening",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796496320298,
+      "tag": "0002_next_magma",
+      "breakpoints": true
     }
   ]
 }

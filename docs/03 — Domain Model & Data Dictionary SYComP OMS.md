@@ -272,7 +272,11 @@ Unified entity managing an event from initial officer proposal through publicati
         
     - `CHECK (status <> 'PUBLISHED' OR (published_by IS NOT NULL AND published_at IS NOT NULL))`
         
+    - `CHECK (status NOT IN ('PUBLISHED', 'COMPLETED') OR (venue IS NOT NULL AND venue ~ '[^[:space:]\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]' AND public_summary IS NOT NULL AND public_summary ~ '[^[:space:]\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]'))`
+        
     - `CHECK (status <> 'COMPLETED' OR (completed_by IS NOT NULL AND completed_at IS NOT NULL))`
+        
+    - `CHECK (status <> 'COMPLETED' OR (published_by IS NOT NULL AND published_at IS NOT NULL))`
         
     - `UNIQUE(academic_term_id, slug)`
         
@@ -661,11 +665,11 @@ PostgreSQL-backed distributed rate-limiting counters for login and OTP throttlin
     
 4. **Closed Term & Completed Event Freeze:**
     
-    - When `events.status = 'COMPLETED'`, operational mutations to `event_committees`, `event_committee_members`, `tasks`, `task_assignees`, `attendance_checkpoints`, and `attendance_records` for that event are blocked (`BR-SYS-05`).
+    - When `events.status = 'COMPLETED'`, operational mutations to `event_committees`, `event_committee_members`, `tasks`, `task_assignees`, `attendance_checkpoints`, `documents`, and QR `attendance:scan` for that event are permanently blocked (`BR-SYS-05`). Only allowlisted `attendance:override` corrections on existing checkpoints are permitted (with mandatory 10+ character audit reason from `EXECUTIVE`, or `SUPER_ADMIN` with `break_glass: true`).
         
-    - When `meetings.status = 'COMPLETED'`, mutations to its `attendance_checkpoints` and `attendance_records` are blocked.
+    - When `meetings.status = 'COMPLETED'`, mutations to meeting metadata, minutes, `attendance_checkpoints`, and QR `attendance:scan` are permanently blocked, with only allowlisted `attendance:override` permitted.
         
-    - When `academic_terms.status = 'CLOSED'`, all term-scoped records (`officer_appointments`, `events`, `event_committees`, `event_committee_members`, `tasks`, `task_assignees`, `meetings`, `attendance_checkpoints`, `attendance_records`, `documents`, `announcements`) become strictly read-only.
+    - When `events.status = 'REJECTED'`, `meetings.status = 'CANCELLED'`, or `academic_terms.status = 'CLOSED'` on `officer_appointments`, records are permanently non-overridable (even against `SUPER_ADMIN` break-glass). On `CLOSED` terms, all other term-scoped operational and governance mutations are likewise frozen except allowlisted `attendance:override`.
         
 5. **Zero Credential Leakage in Audits:** The audit logger strips `password_hash` and `token_hash` fields before serializing `before_state` / `after_state` JSON payloads.
     
