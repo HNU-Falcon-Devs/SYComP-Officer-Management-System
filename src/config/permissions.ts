@@ -54,8 +54,8 @@ export interface PermissionRule {
     nativeRoles: readonly SystemRole[];
     allowBreakGlass: boolean;
     isMutation: boolean;
-    /** Allows EXECUTIVE (with mandatory reason) to perform historical corrections on CLOSED terms. */
-    allowExecutiveHistoricalOverride?: boolean;
+    /** Allowlists audited historical corrections (EXECUTIVE natively or SUPER_ADMIN break-glass, reason >= 10 chars) on CLOSED terms or COMPLETED events/meetings (never REJECTED/CANCELLED). */
+    allowHistoricalOverride?: boolean;
 }
 
 const EXEC_ONLY_BG: PermissionRule = {
@@ -116,7 +116,7 @@ export const PERMISSIONS: Record<Permission, PermissionRule> = {
     "meeting:minutes:edit": OFFICER_PLUS_MUTATION_BG,
     "checkpoint:manage": EXEC_ONLY_BG,
     "attendance:scan": OFFICER_PLUS_MUTATION_BG,
-    "attendance:override": { ...EXEC_ONLY_BG, allowExecutiveHistoricalOverride: true },
+    "attendance:override": { ...EXEC_ONLY_BG, allowHistoricalOverride: true },
     "attendance:export": OFFICER_PLUS_VIEW,
     "attendance:self:view": ALL_ACTIVE_SELF_OR_PUBLIC_VIEW,
 

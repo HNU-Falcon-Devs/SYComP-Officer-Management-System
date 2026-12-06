@@ -82,4 +82,63 @@ describe("audit logger & credential redaction", () => {
             }),
         );
     });
+
+    it("tags historical_override: true without conflating break_glass and enforces reason length", async () => {
+        const returning = vi.fn().mockResolvedValue([{ id: "audit-3" }]);
+        const values = vi.fn().mockReturnValue({ returning });
+        const insert = vi.fn().mockReturnValue({ values });
+        const fakeTx = { insert } as unknown as DbExecutor;
+
+        await expect(
+            writeAuditLog(fakeTx, {
+                actorId: "exec-1",
+                action: "ATTENDANCE_OVERRIDDEN",
+                entityType: "attendance_record",
+                entityId: "att-1",
+                historicalOverride: true,
+                reason: "short",
+            }),
+        ).rejects.toThrow(/10 characters/);
+
+        await writeAuditLog(fakeTx, {
+            actorId: "exec-1",
+            action: "ATTENDANCE_OVERRIDDEN",
+            entityType: "attendance_record",
+            entityId: "att-1",
+            beforeState: { status: "ABSENT" },
+            afterState: { status: "PRESENT" },
+            historicalOverride: true,
+            reason: "Verified signed physical attendance sheet for completed event.",
+        });
+
+        expect(values).toHaveBeenLastCalledWith(
+            expect.objectContaining({
+                afterState: { status: "PRESENT", historical_override: true },
+            }),
+        );
+        const execAfter = values.mock.calls[0][0].afterState as Record<string, unknown>;
+        expect(execAfter).not.toHaveProperty("break_glass");
+
+        await writeAuditLog(fakeTx, {
+            actorId: "sa-1",
+            action: "ATTENDANCE_OVERRIDDEN",
+            entityType: "attendance_record",
+            entityId: "att-2",
+            beforeState: { status: "ABSENT" },
+            afterState: { status: "EXCUSED" },
+            historicalOverride: true,
+            breakGlass: true,
+            reason: "Emergency historical correction authorized by Executive.",
+        });
+
+        expect(values).toHaveBeenLastCalledWith(
+            expect.objectContaining({
+                afterState: {
+                    status: "EXCUSED",
+                    break_glass: true,
+                    historical_override: true,
+                },
+            }),
+        );
+    });
 });
