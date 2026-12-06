@@ -4,6 +4,7 @@ import { getEnv } from "@/config/env";
 import { getDb } from "@/db";
 import { users } from "@/db/schema";
 import { writeAuditLog } from "@/lib/audit";
+import { isPgUniqueViolation } from "@/lib/admin/settings";
 import { authorize, createDrizzleAuthorizeDeps } from "@/lib/auth/authorize";
 import { toSessionActorDto } from "@/lib/auth/dto";
 import { consumeVerificationOtp, normalizeUniversityEmail } from "@/lib/auth/otp";
@@ -103,8 +104,8 @@ export async function POST(request: Request) {
                     entityType: "user",
                     entityId: txActor.id,
                     beforeState: {
-                        universityEmail: session!.user.universityEmail,
-                        emailVerifiedAt: session!.user.emailVerifiedAt,
+                        universityEmail: txActor.universityEmail,
+                        emailVerifiedAt: txActor.emailVerifiedAt,
                     },
                     afterState: {
                         universityEmail: updated.universityEmail,
@@ -138,6 +139,13 @@ export async function POST(request: Request) {
 
         return apiJson({ user: toSessionActorDto(outcome.user) });
     } catch (error) {
+        if (isPgUniqueViolation(error)) {
+            return apiError(
+                409,
+                "EMAIL_ALREADY_IN_USE",
+                "That university email is already bound to another account.",
+            );
+        }
         return apiErrorResponse(error);
     }
 }

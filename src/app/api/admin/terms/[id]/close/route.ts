@@ -40,6 +40,41 @@ export async function POST(
             return apiError(404, "TERM_NOT_FOUND", "Academic term not found.");
         }
 
+        const preAppointments = await db
+            .select({
+                userId: officerAppointments.userId,
+                grantedSystemRole: officerAppointments.grantedSystemRole,
+            })
+            .from(officerAppointments)
+            .where(
+                and(
+                    eq(officerAppointments.academicTermId, termId),
+                    eq(officerAppointments.isCurrent, true),
+                ),
+            );
+
+        const hasSuperAdminAppt = preAppointments.some(
+            (a) => a.grantedSystemRole === "SUPER_ADMIN",
+        );
+        const activeSuperAdminRows = hasSuperAdminAppt
+            ? await db
+                  .select({ id: users.id })
+                  .from(users)
+                  .where(
+                      and(
+                          eq(users.systemRole, "SUPER_ADMIN"),
+                          eq(users.accountStatus, "ACTIVE"),
+                      ),
+                  )
+            : [];
+
+        const preUserIds = Array.from(
+            new Set([
+                ...preAppointments.map((a) => a.userId),
+                ...activeSuperAdminRows.map((u) => u.id),
+            ]),
+        );
+
         const now = new Date();
         const ip = getClientIp(request);
 
@@ -50,8 +85,13 @@ export async function POST(
                 permission: "term:manage",
                 academicTermId: termId,
                 academicTermLockMode: "update",
+                actorLockMode: "update",
+                extraLocks:
+                    preUserIds.length > 0
+                        ? { users: preUserIds.map((id) => ({ id, mode: "update" as const })) }
+                        : undefined,
             },
-            async (tx, { actor, term }) => {
+            async (tx, { actor, term, scope }) => {
                 if (!term) {
                     return { kind: "not_found" as const };
                 }
@@ -77,11 +117,12 @@ export async function POST(
                     .returning();
 
                 const uniqueUserIds = Array.from(new Set(endedAppts.map((a) => a.userId))).sort();
-                if (uniqueUserIds.length > 0) {
+                const missingUserIds = uniqueUserIds.filter((uid) => !scope.usersById.has(uid));
+                if (missingUserIds.length > 0) {
                     await tx
                         .select({ id: users.id })
                         .from(users)
-                        .where(inArray(users.id, uniqueUserIds))
+                        .where(inArray(users.id, missingUserIds))
                         .orderBy(asc(users.id))
                         .for("update");
                 }

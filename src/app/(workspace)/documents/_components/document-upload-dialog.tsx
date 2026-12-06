@@ -12,7 +12,6 @@ import {
     X,
 } from "lucide-react";
 import { toast } from "sonner";
-import type { SystemRole } from "@/config/permissions";
 import { ROUTES } from "@/config/routes";
 import {
     ACCEPT_INPUT_ATTR,
@@ -36,7 +35,6 @@ import { Input } from "@/components/ui/input";
 export interface DocumentUploadDialogProps {
     open: boolean;
     initialMode?: "upload" | "external";
-    userRole: SystemRole;
     documentTypes: ActiveDocumentTypeOption[];
     activeTerm: DocumentTermOption | null;
     events?: DocumentEventOption[];

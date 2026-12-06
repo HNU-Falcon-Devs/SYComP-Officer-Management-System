@@ -15,6 +15,7 @@ import {
     apiError,
     apiErrorResponse,
     apiJson,
+    assertActorCanAttemptMutation,
     assertSameOrigin,
     getClientIp,
     getServerSession,
@@ -31,12 +32,7 @@ export async function POST(request: Request) {
 
         const ctx = await loadCheckpointContext(db, input.checkpointId);
         if (!ctx) {
-            await authorize(
-                { actor: session?.user ?? null, breakGlass: input.breakGlass, reason: input.reason },
-                "attendance:scan",
-                {},
-                createDrizzleAuthorizeDeps(db),
-            );
+            await assertActorCanAttemptMutation(db, session?.user ?? null, "attendance:scan");
             return apiError(404, "CHECKPOINT_NOT_FOUND", "Attendance checkpoint not found.");
         }
 
@@ -53,17 +49,7 @@ export async function POST(request: Request) {
             .limit(1);
 
         if (!target) {
-            await authorize(
-                { actor: session?.user ?? null, breakGlass: input.breakGlass, reason: input.reason },
-                "attendance:scan",
-                {
-                    termStatus: ctx.term.status,
-                    eventStatus: ctx.event?.status,
-                    meetingStatus: ctx.meeting?.status,
-                    academicTermId: ctx.term.id,
-                },
-                createDrizzleAuthorizeDeps(db),
-            );
+            await assertActorCanAttemptMutation(db, session?.user ?? null, "attendance:scan");
             return apiError(404, "STUDENT_NOT_FOUND", "Student ID not found in active masterlist.");
         }
 

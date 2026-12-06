@@ -65,7 +65,6 @@ export const uploadInitSchema = z
         filename: z.string().trim().min(1, "Filename is required.").max(255),
         mimeType: z.string().trim().min(1, "MIME type is required.").max(128),
         fileSizeBytes: z.coerce.number().int().positive("File size must be greater than 0."),
-        breakGlass: z.boolean().optional(),
         reason: z.string().trim().max(500).optional(),
     })
     .refine((d) => !(d.eventId && d.meetingId), {
@@ -85,7 +84,6 @@ export const uploadFinalizeSchema = z.object({
         .max(128)
         .regex(/^[A-Za-z0-9_-]+$/, "Invalid Google Drive file ID."),
     uploadIntentToken: z.string().trim().min(10, "Upload intent token is required."),
-    breakGlass: z.boolean().optional(),
     reason: z.string().trim().max(500).optional(),
 });
 
@@ -102,7 +100,6 @@ export const externalDocumentSchema = z
         isProposalAttachment: z.boolean().default(false),
         initialStatus: z.enum(DOCUMENT_INITIAL_STATUSES).default("DRAFT"),
         webViewLink: z.string().trim().min(1, "Google Drive URL is required.").max(2000),
-        breakGlass: z.boolean().optional(),
         reason: z.string().trim().max(500).optional(),
     })
     .refine((d) => !(d.eventId && d.meetingId), {

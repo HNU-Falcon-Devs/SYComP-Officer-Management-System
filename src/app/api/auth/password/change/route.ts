@@ -100,7 +100,7 @@ export async function POST(request: Request) {
                     action: "USER_PASSWORD_CHANGED",
                     entityType: "user",
                     entityId: txActor.id,
-                    beforeState: { mustChangePassword: currentUser.mustChangePassword },
+                    beforeState: { mustChangePassword: txActor.mustChangePassword },
                     afterState: { mustChangePassword: false },
                     ipAddress: ip,
                 });

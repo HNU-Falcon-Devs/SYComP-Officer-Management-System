@@ -842,4 +842,131 @@ describe.skipIf(!directUrl)("M3A dynamic attendance & 2-step QR scanner routes (
         expect(csvText).not.toContain(secretEmail);
         expect(csvText).not.toContain("passwordHash");
     });
+
+    it("returns 404 for missing checkpoint/parent/student for authorized actors and 403 for MEMBER", async () => {
+        const member = await createTestUser("MEMBER");
+        const officer = await createTestUser("OFFICER");
+        const exec = await createTestUser("EXECUTIVE");
+        const superAdmin = await createTestUser("SUPER_ADMIN");
+
+        const publishedEv = await createTestEvent(exec.id, "PUBLISHED");
+        await signInAs(exec);
+        const cpRes = await checkpointsPost(
+            makeRequest("/api/attendance/checkpoints", "POST", {
+                eventId: publishedEv.id,
+                label: "404 Check-In",
+                audienceScope: "ALL",
+            }),
+        );
+        expect(cpRes.status).toBe(201);
+        const cpId = ((await cpRes.json()) as { data: { checkpoint: { id: string } } }).data
+            .checkpoint.id;
+        expect(
+            (
+                await checkpointPatch(
+                    makeRequest(`/api/attendance/checkpoints/${cpId}`, "PATCH", {
+                        status: "OPEN",
+                    }),
+                    { params: Promise.resolve({ id: cpId }) },
+                )
+            ).status,
+        ).toBe(200);
+
+        const missingCheckpointId = randomUUID();
+        const missingParentId = randomUUID();
+
+        // MEMBER receives 403 before 404 existence checks across confirm, checkpoints, and checkpoints/[id]
+        await signInAs(member);
+        expect(
+            (
+                await confirmPost(
+                    makeRequest("/api/attendance/confirm", "POST", {
+                        checkpointId: missingCheckpointId,
+                        studentIdNumber: "NO-SUCH-999",
+                    }),
+                )
+            ).status,
+        ).toBe(403);
+        expect(
+            (
+                await confirmPost(
+                    makeRequest("/api/attendance/confirm", "POST", {
+                        checkpointId: cpId,
+                        studentIdNumber: "NO-SUCH-999",
+                    }),
+                )
+            ).status,
+        ).toBe(403);
+        expect(
+            (
+                await checkpointsPost(
+                    makeRequest("/api/attendance/checkpoints", "POST", {
+                        eventId: missingParentId,
+                        label: "Denied Missing Parent",
+                    }),
+                )
+            ).status,
+        ).toBe(403);
+        expect(
+            (
+                await checkpointPatch(
+                    makeRequest(`/api/attendance/checkpoints/${missingCheckpointId}`, "PATCH", {
+                        status: "OPEN",
+                    }),
+                    { params: Promise.resolve({ id: missingCheckpointId }) },
+                )
+            ).status,
+        ).toBe(403);
+
+        // Authorized actors receive 404 (including SUPER_ADMIN without breakGlass)
+        for (const actor of [officer, exec, superAdmin]) {
+            await signInAs(actor);
+            const missingConfirmCpRes = await confirmPost(
+                makeRequest("/api/attendance/confirm", "POST", {
+                    checkpointId: missingCheckpointId,
+                    studentIdNumber: "NO-SUCH-999",
+                }),
+            );
+            expect(missingConfirmCpRes.status).toBe(404);
+            expect(await missingConfirmCpRes.json()).toMatchObject({
+                error: { code: "CHECKPOINT_NOT_FOUND" },
+            });
+
+            const missingStudentRes = await confirmPost(
+                makeRequest("/api/attendance/confirm", "POST", {
+                    checkpointId: cpId,
+                    studentIdNumber: "NO-SUCH-999",
+                }),
+            );
+            expect(missingStudentRes.status).toBe(404);
+            expect(await missingStudentRes.json()).toMatchObject({
+                error: { code: "STUDENT_NOT_FOUND" },
+            });
+        }
+
+        for (const manager of [exec, superAdmin]) {
+            await signInAs(manager);
+            const missingParentRes = await checkpointsPost(
+                makeRequest("/api/attendance/checkpoints", "POST", {
+                    eventId: missingParentId,
+                    label: "Missing Parent",
+                }),
+            );
+            expect(missingParentRes.status).toBe(404);
+            expect(await missingParentRes.json()).toMatchObject({
+                error: { code: "PARENT_NOT_FOUND" },
+            });
+
+            const missingPatchCpRes = await checkpointPatch(
+                makeRequest(`/api/attendance/checkpoints/${missingCheckpointId}`, "PATCH", {
+                    status: "OPEN",
+                }),
+                { params: Promise.resolve({ id: missingCheckpointId }) },
+            );
+            expect(missingPatchCpRes.status).toBe(404);
+            expect(await missingPatchCpRes.json()).toMatchObject({
+                error: { code: "CHECKPOINT_NOT_FOUND" },
+            });
+        }
+    });
 });

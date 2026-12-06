@@ -674,4 +674,102 @@ describe.skipIf(!directUrl)("M2A admin Terms, Masterlist, and Directory routes (
             }
         }
     });
+
+    it("prevents concurrent ending of the last two term-appointed SUPER_ADMINs with 409 LAST_SUPER_ADMIN", async () => {
+        expect(originalActiveTermId).toBeTruthy();
+        const activeTermId = originalActiveTermId!;
+
+        const appointer = await createTestUser("SUPER_ADMIN");
+        const admin1 = await createTestUser("MEMBER");
+        const admin2 = await createTestUser("MEMBER");
+
+        await signInAs(appointer);
+
+        const apptRes1 = await appointmentsPost(
+            makeRequest(`/api/admin/terms/${activeTermId}/appointments`, "POST", {
+                userId: admin1.id,
+                positionTitle: `Concurrent SA 1 ${randomUUID().slice(0, 6)}`,
+                grantedSystemRole: "SUPER_ADMIN",
+            }),
+            { params: Promise.resolve({ id: activeTermId }) },
+        );
+        expect(apptRes1.status).toBe(201);
+        const appt1 = (await apptRes1.json()).data.appointment as { id: string };
+
+        const apptRes2 = await appointmentsPost(
+            makeRequest(`/api/admin/terms/${activeTermId}/appointments`, "POST", {
+                userId: admin2.id,
+                positionTitle: `Concurrent SA 2 ${randomUUID().slice(0, 6)}`,
+                grantedSystemRole: "SUPER_ADMIN",
+            }),
+            { params: Promise.resolve({ id: activeTermId }) },
+        );
+        expect(apptRes2.status).toBe(201);
+        const appt2 = (await apptRes2.json()).data.appointment as { id: string };
+
+        const token1 = await signInAs(admin1);
+        const token2 = await signInAs(admin2);
+
+        const otherActiveAdmins = await conn.db
+            .select({ id: users.id, statusReason: users.statusReason })
+            .from(users)
+            .where(
+                and(
+                    eq(users.systemRole, "SUPER_ADMIN"),
+                    eq(users.accountStatus, "ACTIVE"),
+                    notInArray(users.id, [admin1.id, admin2.id]),
+                ),
+            );
+
+        if (otherActiveAdmins.length > 0) {
+            await conn.db
+                .update(users)
+                .set({ accountStatus: "NEEDS_REVIEW", statusReason: "Concurrent SA test hold" })
+                .where(inArray(users.id, otherActiveAdmins.map((u) => u.id)));
+        }
+
+        try {
+            cookieJar.value = token1;
+            const p1 = endAppointmentPatch(
+                makeRequest(
+                    `/api/admin/terms/${activeTermId}/appointments/${appt1.id}`,
+                    "PATCH",
+                    { action: "END" },
+                ),
+                { params: Promise.resolve({ id: activeTermId, appointmentId: appt1.id }) },
+            );
+            await Promise.resolve();
+            cookieJar.value = token2;
+            const p2 = endAppointmentPatch(
+                makeRequest(
+                    `/api/admin/terms/${activeTermId}/appointments/${appt2.id}`,
+                    "PATCH",
+                    { action: "END" },
+                ),
+                { params: Promise.resolve({ id: activeTermId, appointmentId: appt2.id }) },
+            );
+
+            const responses = await Promise.all([p1, p2]);
+            const sorted = [...responses].sort((a, b) => a.status - b.status);
+            expect(sorted.map((r) => r.status)).toEqual([200, 409]);
+            expect(await sorted[1].json()).toMatchObject({
+                error: { code: "LAST_SUPER_ADMIN" },
+            });
+
+            const remainingActive = await conn.db
+                .select({ id: users.id })
+                .from(users)
+                .where(
+                    and(eq(users.systemRole, "SUPER_ADMIN"), eq(users.accountStatus, "ACTIVE")),
+                );
+            expect(remainingActive.length).toBeGreaterThanOrEqual(1);
+        } finally {
+            for (const other of otherActiveAdmins) {
+                await conn.db
+                    .update(users)
+                    .set({ accountStatus: "ACTIVE", statusReason: other.statusReason })
+                    .where(eq(users.id, other.id));
+            }
+        }
+    });
 });

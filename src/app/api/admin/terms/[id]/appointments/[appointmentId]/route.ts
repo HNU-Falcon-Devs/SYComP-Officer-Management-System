@@ -6,6 +6,7 @@ import {
     eventCommittees,
     events,
     officerAppointments,
+    users,
 } from "@/db/schema";
 import { recomputeUserSystemRole } from "@/lib/admin/role-sync";
 import { writeAuditLog } from "@/lib/audit";
@@ -25,7 +26,6 @@ const uuidSchema = z.string().uuid("Invalid ID.");
 
 const endAppointmentSchema = z.object({
     action: z.literal("END").default("END"),
-    breakGlass: z.boolean().optional(),
     reason: z.string().optional(),
 });
 
@@ -57,7 +57,10 @@ export async function PATCH(
         }
 
         const [preAppt] = await db
-            .select({ userId: officerAppointments.userId })
+            .select({
+                userId: officerAppointments.userId,
+                grantedSystemRole: officerAppointments.grantedSystemRole,
+            })
             .from(officerAppointments)
             .where(
                 and(
@@ -79,6 +82,21 @@ export async function PATCH(
             return apiError(404, "APPOINTMENT_NOT_FOUND", "Officer appointment not found.");
         }
 
+        const activeSuperAdminIds =
+            preAppt.grantedSystemRole === "SUPER_ADMIN"
+                ? (
+                      await db
+                          .select({ id: users.id })
+                          .from(users)
+                          .where(
+                              and(
+                                  eq(users.systemRole, "SUPER_ADMIN"),
+                                  eq(users.accountStatus, "ACTIVE"),
+                              ),
+                          )
+                  ).map((row) => ({ id: row.id, mode: "update" as const }))
+                : [];
+
         const now = new Date();
         const ip = getClientIp(request);
 
@@ -87,12 +105,13 @@ export async function PATCH(
             {
                 actorUserId: session?.user.id,
                 permission: "appointment:manage",
-                breakGlass: input.breakGlass,
                 reason: input.reason,
                 academicTermId: term.id,
                 academicTermLockMode: "share",
                 targetUserId: preAppt.userId,
                 targetUserLockMode: "update",
+                extraLocks:
+                    activeSuperAdminIds.length > 0 ? { users: activeSuperAdminIds } : undefined,
             },
             async (tx, { auth, term: lockedTerm }) => {
                 if (!lockedTerm) {
@@ -162,9 +181,8 @@ export async function PATCH(
                         nextSystemRole: syncResult?.nextRole ?? null,
                         sessionsRevoked: syncResult?.sessionsRevoked ?? false,
                     },
-                    reason: auth.isBreakGlass ? auth.reason : input.reason?.trim() || null,
+                    reason: input.reason?.trim() || null,
                     ipAddress: ip,
-                    breakGlass: auth.isBreakGlass,
                     historicalOverride: auth.isHistoricalOverride,
                 });
 

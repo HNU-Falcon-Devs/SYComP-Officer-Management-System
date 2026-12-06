@@ -928,4 +928,179 @@ describe.skipIf(!directUrl)("M4A Google Drive & Documents routes (local Supabase
         expect(limitedRes.status).toBe(429);
         expect(limitedRes.headers.get("Retry-After")).toBeTruthy();
     });
+
+    it("rejects foreign-parent files and Drive folders with 400 INVALID_DRIVE_PARENT without deleting them, even on a COMPLETED meeting", async () => {
+        const officer = await createTestUser("OFFICER");
+        const executive = await createTestUser("EXECUTIVE");
+        const mockDrive = getMockDriveProvider();
+
+        const [meeting] = await conn.db
+            .insert(meetings)
+            .values({
+                academicTermId: activeTermId,
+                title: `Parent Check Meeting ${randomUUID().slice(0, 6)}`,
+                scheduledStartAt: new Date(),
+                status: "ONGOING",
+                createdBy: executive.user.id,
+            })
+            .returning();
+
+        cookieJar.value = officer.token;
+        const initRes = await uploadInitPost(
+            makeJsonRequest("/api/documents/upload-init", "POST", {
+                title: "Parent Validation Doc",
+                documentTypeId: commLetterTypeId,
+                meetingId: meeting.id,
+                filename: "parent-check.pdf",
+                mimeType: "application/pdf",
+                fileSizeBytes: 64,
+            }),
+        );
+        expect(initRes.status).toBe(200);
+        const initJson = (await initRes.json()) as {
+            data: { uploadIntentToken: string; folderCacheId: string };
+        };
+        createdFolderCacheIds.push(initJson.data.folderCacheId);
+
+        const [folderCacheRow] = await conn.db
+            .select({ driveFolderId: driveFolderCache.driveFolderId })
+            .from(driveFolderCache)
+            .where(eq(driveFolderCache.id, initJson.data.folderCacheId))
+            .limit(1);
+        expect(folderCacheRow).toBeDefined();
+
+        const foreignParentFileId = mockDrive.seedFileForTest({
+            name: "foreign.pdf",
+            mimeType: "application/pdf",
+            size: 64,
+            parents: ["foreign-folder-id"],
+            headerBytes: Buffer.from("%PDF-1.7\nForeign"),
+        });
+        const folderMimeFileId = mockDrive.seedFileForTest({
+            name: "Spoofed Folder",
+            mimeType: "application/vnd.google-apps.folder",
+            size: 64,
+            parents: [folderCacheRow.driveFolderId],
+            headerBytes: Buffer.from("%PDF-1.7\nFolder"),
+        });
+
+        const foreignRes = await uploadFinalizePost(
+            makeJsonRequest("/api/documents/upload-finalize", "POST", {
+                driveFileId: foreignParentFileId,
+                uploadIntentToken: initJson.data.uploadIntentToken,
+            }),
+        );
+        expect(foreignRes.status).toBe(400);
+        expect(await foreignRes.json()).toMatchObject({ error: { code: "INVALID_DRIVE_PARENT" } });
+        expect(mockDrive.hasFile(foreignParentFileId)).toBe(true);
+
+        const folderRes = await uploadFinalizePost(
+            makeJsonRequest("/api/documents/upload-finalize", "POST", {
+                driveFileId: folderMimeFileId,
+                uploadIntentToken: initJson.data.uploadIntentToken,
+            }),
+        );
+        expect(folderRes.status).toBe(400);
+        expect(await folderRes.json()).toMatchObject({ error: { code: "INVALID_DRIVE_PARENT" } });
+        expect(mockDrive.hasFile(folderMimeFileId)).toBe(true);
+
+        // Even after the meeting transitions to COMPLETED, parent/folder validation fires before cleanup arming
+        await conn.db
+            .update(meetings)
+            .set({ status: "COMPLETED", completedAt: new Date() })
+            .where(eq(meetings.id, meeting.id));
+
+        const lockedForeignRes = await uploadFinalizePost(
+            makeJsonRequest("/api/documents/upload-finalize", "POST", {
+                driveFileId: foreignParentFileId,
+                uploadIntentToken: initJson.data.uploadIntentToken,
+            }),
+        );
+        expect(lockedForeignRes.status).toBe(400);
+        expect(await lockedForeignRes.json()).toMatchObject({
+            error: { code: "INVALID_DRIVE_PARENT" },
+        });
+        expect(mockDrive.hasFile(foreignParentFileId)).toBe(true);
+
+        const lockedFolderRes = await uploadFinalizePost(
+            makeJsonRequest("/api/documents/upload-finalize", "POST", {
+                driveFileId: folderMimeFileId,
+                uploadIntentToken: initJson.data.uploadIntentToken,
+            }),
+        );
+        expect(lockedFolderRes.status).toBe(400);
+        expect(await lockedFolderRes.json()).toMatchObject({
+            error: { code: "INVALID_DRIVE_PARENT" },
+        });
+        expect(mockDrive.hasFile(folderMimeFileId)).toBe(true);
+    });
+
+    it("serializes concurrent upload-finalize retries for the same driveFileId to 201 + 409 DUPLICATE_DRIVE_FILE without deleting the file", async () => {
+        const officer = await createTestUser("OFFICER");
+        const mockDrive = getMockDriveProvider();
+
+        cookieJar.value = officer.token;
+        const initRes = await uploadInitPost(
+            makeJsonRequest("/api/documents/upload-init", "POST", {
+                title: "Concurrent Finalize Retry PDF",
+                documentTypeId: commLetterTypeId,
+                filename: "concurrent.pdf",
+                mimeType: "application/pdf",
+                fileSizeBytes: 64,
+            }),
+        );
+        expect(initRes.status).toBe(200);
+        const initJson = (await initRes.json()) as {
+            data: { uploadUrl: string; uploadIntentToken: string; folderCacheId: string };
+        };
+        createdFolderCacheIds.push(initJson.data.folderCacheId);
+
+        const putRes = await mockUploadPut(
+            makePutBinaryRequest(
+                initJson.data.uploadUrl,
+                Buffer.from("%PDF-1.7\nConcurrent"),
+                "application/pdf",
+            ),
+        );
+        expect(putRes.status).toBe(200);
+        const driveFileId = ((await putRes.json()) as { data: { id: string } }).data.id;
+
+        const [resA, resB] = await Promise.all([
+            uploadFinalizePost(
+                makeJsonRequest("/api/documents/upload-finalize", "POST", {
+                    driveFileId,
+                    uploadIntentToken: initJson.data.uploadIntentToken,
+                }),
+            ),
+            uploadFinalizePost(
+                makeJsonRequest("/api/documents/upload-finalize", "POST", {
+                    driveFileId,
+                    uploadIntentToken: initJson.data.uploadIntentToken,
+                }),
+            ),
+        ]);
+
+        const responses = [
+            { status: resA.status, body: (await resA.json()) as Record<string, unknown> },
+            { status: resB.status, body: (await resB.json()) as Record<string, unknown> },
+        ];
+        const sortedStatuses = responses.map((r) => r.status).sort((a, b) => a - b);
+        expect(sortedStatuses).toEqual([201, 409]);
+
+        const createdResp = responses.find((r) => r.status === 201);
+        const createdDoc = (createdResp?.body.data as { document?: { id: string } } | undefined)
+            ?.document;
+        expect(createdDoc?.id).toBeTruthy();
+        createdDocumentIds.push(createdDoc!.id);
+
+        const dupResp = responses.find((r) => r.status === 409);
+        expect(dupResp?.body).toMatchObject({ error: { code: "DUPLICATE_DRIVE_FILE" } });
+
+        const rows = await conn.db
+            .select({ id: documents.id })
+            .from(documents)
+            .where(eq(documents.driveFileId, driveFileId));
+        expect(rows).toHaveLength(1);
+        expect(mockDrive.hasFile(driveFileId)).toBe(true);
+    });
 });

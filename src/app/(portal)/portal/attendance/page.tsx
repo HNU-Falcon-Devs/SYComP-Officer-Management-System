@@ -40,7 +40,9 @@ function AttendanceStatusBadge({ status }: { status: "PRESENT" | "LATE" | "EXCUS
 }
 
 export default async function PortalAttendancePage() {
-    const { actor } = await requireServerAuth("attendance:self:view");
+    const { actor } = await requireServerAuth("attendance:self:view", (user) => ({
+        targetUserId: user.id,
+    }));
     const db = getDb();
 
     const rows = await db

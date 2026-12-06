@@ -40,8 +40,6 @@ export async function POST(request: Request) {
         const { actor } = await authorize(
             {
                 actor: session?.user ?? null,
-                breakGlass: input.breakGlass,
-                reason: input.reason,
             },
             "document:upload",
             {
@@ -105,8 +103,6 @@ export async function POST(request: Request) {
             {
                 actorUserId: session?.user.id,
                 permission: "document:upload",
-                breakGlass: input.breakGlass,
-                reason: input.reason,
                 academicTermId: targetCtx.academicTerm.id,
                 academicTermLockMode: "share",
                 eventId: targetCtx.event?.id,
@@ -183,10 +179,8 @@ export async function POST(request: Request) {
                         storageMode: "EXTERNAL_LINK",
                         webViewLink: urlCheck.normalizedUrl,
                     },
-                    reason: auth.isBreakGlass ? auth.reason : input.reason?.trim() || null,
+                    reason: input.reason?.trim() || null,
                     ipAddress: ip,
-                    breakGlass: auth.isBreakGlass,
-                    historicalOverride: auth.isHistoricalOverride,
                 });
 
                 return { kind: "ok" as const, insertedId: inserted.id };

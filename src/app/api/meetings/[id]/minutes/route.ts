@@ -53,7 +53,7 @@ export async function PATCH(
                 academicTermId: loaded.raw.academicTermId,
                 academicTermLockMode: "share",
                 meetingId,
-                meetingLockMode: "share",
+                meetingLockMode: "update",
             },
             async (tx, { auth, meeting: existing }) => {
                 if (!existing) {

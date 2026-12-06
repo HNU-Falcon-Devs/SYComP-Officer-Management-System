@@ -40,8 +40,6 @@ export async function POST(request: Request) {
         const { actor } = await authorize(
             {
                 actor: session?.user ?? null,
-                breakGlass: input.breakGlass,
-                reason: input.reason,
             },
             "document:upload",
             {

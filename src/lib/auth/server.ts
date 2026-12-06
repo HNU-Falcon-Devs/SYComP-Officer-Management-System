@@ -154,16 +154,18 @@ export async function assertActorCanAttemptMutation(
 
 export async function requireServerAuth(
     permission: Permission,
-    resource: AuthorizeResourceContext = {},
+    resource: AuthorizeResourceContext | ((user: UserRecordLike) => AuthorizeResourceContext) = {},
 ) {
     const session = await getServerSession();
     const db = getDb();
+    const resolvedResource =
+        typeof resource === "function" ? (session?.user ? resource(session.user) : {}) : resource;
 
     try {
         const authorized = await authorize(
             { actor: session?.user ?? null },
             permission,
-            resource,
+            resolvedResource,
             createDrizzleAuthorizeDeps(db),
         );
         return {

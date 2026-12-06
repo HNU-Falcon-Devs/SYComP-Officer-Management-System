@@ -291,7 +291,6 @@ export function EventDocumentsTab({
             <DocumentUploadDialog
                 open={uploadDialogMode !== null}
                 initialMode={uploadDialogMode ?? "upload"}
-                userRole={userRole}
                 documentTypes={documentTypes}
                 activeTerm={activeTerm}
                 lockedEvent={eventMeta}

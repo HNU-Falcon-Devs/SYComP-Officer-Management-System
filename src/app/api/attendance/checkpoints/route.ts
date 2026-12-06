@@ -17,6 +17,7 @@ import {
     apiError,
     apiErrorResponse,
     apiJson,
+    assertActorCanAttemptMutation,
     assertSameOrigin,
     getClientIp,
     getServerSession,
@@ -80,12 +81,7 @@ export async function POST(request: Request) {
         });
 
         if (!parent) {
-            await authorize(
-                { actor: session?.user ?? null, breakGlass: input.breakGlass, reason: input.reason },
-                "checkpoint:manage",
-                {},
-                createDrizzleAuthorizeDeps(db),
-            );
+            await assertActorCanAttemptMutation(db, session?.user ?? null, "checkpoint:manage");
             return apiError(404, "PARENT_NOT_FOUND", "Target event or meeting was not found.");
         }
 

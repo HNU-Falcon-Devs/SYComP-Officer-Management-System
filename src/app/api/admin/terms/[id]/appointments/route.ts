@@ -23,7 +23,6 @@ const createAppointmentSchema = z.object({
     userId: z.string().uuid("Valid userId is required."),
     positionTitle: z.string().trim().min(2, "Position title is required.").max(120),
     grantedSystemRole: z.enum(["SUPER_ADMIN", "EXECUTIVE", "OFFICER"]),
-    breakGlass: z.boolean().optional(),
     reason: z.string().optional(),
 });
 
@@ -120,7 +119,6 @@ export async function POST(
             {
                 actorUserId: session?.user.id,
                 permission: "appointment:manage",
-                breakGlass: input.breakGlass,
                 reason: input.reason,
                 academicTermId: termId,
                 academicTermLockMode: "share",
@@ -169,9 +167,8 @@ export async function POST(
                         grantedSystemRole: created.grantedSystemRole,
                         syncedSystemRole: syncResult?.nextRole ?? targetUser.systemRole,
                     },
-                    reason: auth.isBreakGlass ? auth.reason : input.reason?.trim() || null,
+                    reason: input.reason?.trim() || null,
                     ipAddress: ip,
-                    breakGlass: auth.isBreakGlass,
                     historicalOverride: auth.isHistoricalOverride,
                 });
 

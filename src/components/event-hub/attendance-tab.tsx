@@ -117,10 +117,11 @@ export function EventAttendanceTab({
         eventStatus === "DRAFT" ||
         eventStatus === "PENDING_REVIEW" ||
         eventStatus === "NEEDS_REVISION";
-    const canMutate = canManage && (!isEventLocked || isSuperAdmin);
-    const canCreateCheckpoint = canMutate && !isPreApproval;
-    const canOpenCheckpoint =
-        eventStatus === "PUBLISHED" || (eventStatus === "COMPLETED" && isSuperAdmin);
+    const canManageCheckpoints = canManage && !isEventLocked;
+    const canCreateCheckpoint = canManageCheckpoints && !isPreApproval;
+    const canOpenCheckpoint = canManageCheckpoints && eventStatus === "PUBLISHED";
+    const canOverrideAttendance = canManage && eventStatus !== "REJECTED";
+    const isHistoricalOverride = eventStatus === "COMPLETED";
 
     const [loading, setLoading] = useState(true);
     const [checkpoints, setCheckpoints] = useState<CheckpointDto[]>([]);
@@ -448,7 +449,7 @@ export function EventAttendanceTab({
 
     const totalPages = Math.max(1, Math.ceil(total / ATTENDANCE_DEFAULT_LIMIT));
     const exportHref = `${ROUTES.api.attendance.export}?${buildRecordParams().toString()}`;
-    const minOverrideReason = isSuperAdmin ? 10 : 5;
+    const minOverrideReason = isSuperAdmin || isHistoricalOverride ? 10 : 5;
 
     return (
         <div className="flex flex-col gap-6">
@@ -472,49 +473,54 @@ export function EventAttendanceTab({
                             <span className="font-mono text-xs text-foreground">{eventStatus}</span>
                         </CardDescription>
                     </div>
-                    {canMutate ? (
+                    {canManageCheckpoints || canOverrideAttendance ? (
                         <div className="flex flex-wrap gap-2">
-                            <Button
-                                type="button"
-                                variant="secondary"
-                                size="sm"
-                                disabled={!canCreateCheckpoint}
-                                title={
-                                    isPreApproval
-                                        ? "Checkpoints require an APPROVED or PUBLISHED event."
-                                        : undefined
-                                }
-                                onClick={() => setShowAddCp((v) => !v)}
-                            >
-                                <Plus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                                <span>Add Checkpoint</span>
-                            </Button>
-                            <Button
-                                type="button"
-                                size="sm"
-                                disabled={checkpoints.length === 0}
-                                onClick={() => {
-                                    setOverrideMode("create");
-                                    setOverrideRecord(null);
-                                    setOverrideCheckpointId(checkpoints[0]?.id ?? "");
-                                    setOverrideStatus("PRESENT");
-                                    setOverrideReason("");
-                                }}
-                            >
-                                <UserPlus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                                <span>Manual Entry</span>
-                            </Button>
+                            {canManageCheckpoints ? (
+                                <Button
+                                    type="button"
+                                    variant="secondary"
+                                    size="sm"
+                                    disabled={!canCreateCheckpoint}
+                                    title={
+                                        isPreApproval
+                                            ? "Checkpoints require an APPROVED or PUBLISHED event."
+                                            : undefined
+                                    }
+                                    onClick={() => setShowAddCp((v) => !v)}
+                                >
+                                    <Plus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                    <span>Add Checkpoint</span>
+                                </Button>
+                            ) : null}
+                            {canOverrideAttendance ? (
+                                <Button
+                                    type="button"
+                                    size="sm"
+                                    disabled={checkpoints.length === 0}
+                                    onClick={() => {
+                                        setOverrideMode("create");
+                                        setOverrideRecord(null);
+                                        setOverrideCheckpointId(checkpoints[0]?.id ?? "");
+                                        setOverrideStatus("PRESENT");
+                                        setOverrideReason("");
+                                    }}
+                                >
+                                    <UserPlus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                    <span>Manual Entry</span>
+                                </Button>
+                            ) : null}
                         </div>
                     ) : null}
                 </CardHeader>
 
                 <CardContent className="flex flex-col gap-4">
-                    {isEventLocked && !isSuperAdmin ? (
+                    {isEventLocked ? (
                         <div className="flex items-center gap-2 rounded-md border border-border bg-muted/50 px-3 py-2.5 text-xs text-muted-foreground">
                             <Lock className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
                             <span>
-                                Attendance is read-only for {eventStatus.toLowerCase()} events.
-                                Only Super Admin break-glass overrides can modify locked records.
+                                {eventStatus === "REJECTED"
+                                    ? "Checkpoints and attendance records are permanently locked for rejected events."
+                                    : "Checkpoints are permanently locked for completed events. Audited historical attendance overrides remain available with an explanation of at least 10 characters."}
                             </span>
                         </div>
                     ) : canManage && isPreApproval ? (
@@ -531,7 +537,7 @@ export function EventAttendanceTab({
                         </div>
                     ) : null}
 
-                    {canMutate && isSuperAdmin ? (
+                    {canManageCheckpoints && isSuperAdmin ? (
                         <div className="flex flex-col gap-1.5 rounded-md border border-warning/40 bg-warning/10 p-3">
                             <label
                                 htmlFor="hub-cp-bg-reason"
@@ -659,7 +665,7 @@ export function EventAttendanceTab({
                                                     <span>Scan Checkpoint</span>
                                                 </Link>
                                             ) : null}
-                                            {canMutate && cp.status !== "OPEN" ? (
+                                            {canManageCheckpoints && cp.status !== "OPEN" ? (
                                                 <Button
                                                     type="button"
                                                     variant="secondary"
@@ -680,7 +686,7 @@ export function EventAttendanceTab({
                                                     Open
                                                 </Button>
                                             ) : null}
-                                            {canMutate && cp.status === "OPEN" ? (
+                                            {canManageCheckpoints && cp.status === "OPEN" ? (
                                                 <Button
                                                     type="button"
                                                     variant="secondary"
@@ -705,7 +711,7 @@ export function EventAttendanceTab({
                 </CardContent>
             </Card>
 
-            {canMutate && overrideMode ? (
+            {canOverrideAttendance && overrideMode ? (
                 <Card>
                     <CardHeader>
                         <CardTitle>
@@ -801,7 +807,7 @@ export function EventAttendanceTab({
                                             Break-Glass Edit Reason (min 10 chars)
                                         </span>
                                     ) : (
-                                        "Audit Reason (min 5 chars)"
+                                        `Audit Reason (min ${minOverrideReason} chars)`
                                     )}
                                 </label>
                                 <Input
@@ -936,14 +942,16 @@ export function EventAttendanceTab({
                                 <th className="px-4 py-3">Checkpoint</th>
                                 <th className="px-4 py-3">Status</th>
                                 <th className="px-4 py-3">Recorded (PHT)</th>
-                                {canMutate ? <th className="px-4 py-3 text-right">Action</th> : null}
+                                {canOverrideAttendance ? (
+                                    <th className="px-4 py-3 text-right">Action</th>
+                                ) : null}
                             </tr>
                         </thead>
                         <tbody className="divide-y divide-border">
                             {records.length === 0 ? (
                                 <tr>
                                     <td
-                                        colSpan={canMutate ? 6 : 5}
+                                        colSpan={canOverrideAttendance ? 6 : 5}
                                         className="px-4 py-10 text-center text-muted-foreground"
                                     >
                                         No attendance records found.
@@ -965,7 +973,7 @@ export function EventAttendanceTab({
                                         <td className="px-4 py-3 font-mono text-xs text-muted-foreground">
                                             {formatManilaTimestamp(rec.recordedAt)}
                                         </td>
-                                        {canMutate ? (
+                                        {canOverrideAttendance ? (
                                             <td className="px-4 py-3 text-right">
                                                 <Button
                                                     type="button"

@@ -14,6 +14,7 @@ import {
     apiError,
     apiErrorResponse,
     apiJson,
+    assertActorCanAttemptMutation,
     assertSameOrigin,
     getClientIp,
     getServerSession,
@@ -38,12 +39,7 @@ export async function PATCH(
 
         const ctx = await loadCheckpointContext(db, checkpointId);
         if (!ctx) {
-            await authorize(
-                { actor: session?.user ?? null, breakGlass: input.breakGlass, reason: input.reason },
-                "checkpoint:manage",
-                {},
-                createDrizzleAuthorizeDeps(db),
-            );
+            await assertActorCanAttemptMutation(db, session?.user ?? null, "checkpoint:manage");
             return apiError(404, "CHECKPOINT_NOT_FOUND", "Attendance checkpoint not found.");
         }
 

@@ -758,4 +758,48 @@ describe.skipIf(!directUrl)("M4A Officer Meetings routes (local Supabase)", () =
             await locker.client.end({ timeout: 5 });
         }
     });
+
+    it("handles concurrent PATCH /api/meetings/[id]/minutes calls on an ONGOING meeting without deadlock", async () => {
+        const exec = await createTestUser("EXECUTIVE");
+        const officer = await createTestUser("OFFICER", { withAppointment: true });
+
+        const [meeting] = await conn.db
+            .insert(meetings)
+            .values({
+                academicTermId: activeTermId,
+                title: `Concurrent Minutes Meeting ${randomUUID().slice(0, 6)}`,
+                scheduledStartAt: new Date(),
+                status: "ONGOING",
+                minutesHtml: null,
+                createdBy: exec.user.id,
+            })
+            .returning();
+
+        cookieJar.value = officer.token;
+        const [resA, resB] = await Promise.all([
+            minutesPatch(
+                makeJsonRequest(`/api/meetings/${meeting.id}/minutes`, "PATCH", {
+                    minutesHtml: "<p>Concurrent minutes update A</p>",
+                }),
+                { params: Promise.resolve({ id: meeting.id }) },
+            ),
+            minutesPatch(
+                makeJsonRequest(`/api/meetings/${meeting.id}/minutes`, "PATCH", {
+                    minutesHtml: "<p>Concurrent minutes update B</p>",
+                }),
+                { params: Promise.resolve({ id: meeting.id }) },
+            ),
+        ]);
+
+        expect(resA.status).toBe(200);
+        expect(resB.status).toBe(200);
+
+        const [freshMeeting] = await conn.db
+            .select({ minutesHtml: meetings.minutesHtml })
+            .from(meetings)
+            .where(eq(meetings.id, meeting.id));
+        expect(freshMeeting.minutesHtml).toMatch(
+            /^<p>Concurrent minutes update [AB]<\/p>$/,
+        );
+    });
 });

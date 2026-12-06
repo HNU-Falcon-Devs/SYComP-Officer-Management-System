@@ -1232,7 +1232,6 @@ export function MeetingDetailWorkspace({
             <DocumentUploadDialog
                 open={uploadMode !== null}
                 initialMode={uploadMode ?? "upload"}
-                userRole={userRole}
                 documentTypes={documentTypes}
                 activeTerm={activeTerm}
                 lockedMeeting={{

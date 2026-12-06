@@ -2,7 +2,9 @@ import { AccountSecurityForms } from "@/components/auth/account-security-forms";
 import { requireServerAuth } from "@/lib/auth/server";
 
 export default async function PortalAccountPage() {
-    const { actor } = await requireServerAuth("account:self:update", {});
+    const { actor } = await requireServerAuth("account:self:update", (user) => ({
+        targetUserId: user.id,
+    }));
     const universityDomain = process.env.UNIVERSITY_EMAIL_DOMAIN ?? "hnu.edu.ph";
 
     return (

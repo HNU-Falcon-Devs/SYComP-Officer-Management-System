@@ -47,6 +47,50 @@ export async function POST(
             .where(eq(academicTerms.status, "ACTIVE"))
             .limit(1);
 
+        const hasDistinctOutgoing = Boolean(preOutgoing && preOutgoing.id !== termId);
+        const preTermIds = hasDistinctOutgoing ? [termId, preOutgoing!.id] : [termId];
+
+        const preAppointments = await db
+            .select({
+                academicTermId: officerAppointments.academicTermId,
+                userId: officerAppointments.userId,
+                grantedSystemRole: officerAppointments.grantedSystemRole,
+            })
+            .from(officerAppointments)
+            .where(
+                and(
+                    inArray(officerAppointments.academicTermId, preTermIds),
+                    eq(officerAppointments.isCurrent, true),
+                ),
+            );
+
+        const hasOutgoingSuperAdmin =
+            hasDistinctOutgoing &&
+            preAppointments.some(
+                (a) =>
+                    a.academicTermId === preOutgoing!.id &&
+                    a.grantedSystemRole === "SUPER_ADMIN",
+            );
+
+        const activeSuperAdminRows = hasOutgoingSuperAdmin
+            ? await db
+                  .select({ id: users.id })
+                  .from(users)
+                  .where(
+                      and(
+                          eq(users.systemRole, "SUPER_ADMIN"),
+                          eq(users.accountStatus, "ACTIVE"),
+                      ),
+                  )
+            : [];
+
+        const preUserIds = Array.from(
+            new Set([
+                ...preAppointments.map((a) => a.userId),
+                ...activeSuperAdminRows.map((u) => u.id),
+            ]),
+        );
+
         const now = new Date();
         const ip = getClientIp(request);
 
@@ -57,12 +101,29 @@ export async function POST(
                 permission: "term:manage",
                 academicTermId: termId,
                 academicTermLockMode: "update",
+                actorLockMode: "update",
                 extraLocks:
-                    preOutgoing && preOutgoing.id !== termId
-                        ? { academicTerms: [{ id: preOutgoing.id, mode: "update" }] }
+                    hasDistinctOutgoing || preUserIds.length > 0
+                        ? {
+                              ...(hasDistinctOutgoing
+                                  ? {
+                                        academicTerms: [
+                                            { id: preOutgoing!.id, mode: "update" as const },
+                                        ],
+                                    }
+                                  : {}),
+                              ...(preUserIds.length > 0
+                                  ? {
+                                        users: preUserIds.map((id) => ({
+                                            id,
+                                            mode: "update" as const,
+                                        })),
+                                    }
+                                  : {}),
+                          }
                         : undefined,
             },
-            async (tx, { actor, term }) => {
+            async (tx, { actor, term, scope }) => {
                 if (!term) {
                     return { kind: "not_found" as const };
                 }
@@ -70,12 +131,12 @@ export async function POST(
                     return { kind: "invalid_status" as const, status: term.status };
                 }
 
-                const [outgoingTerm] = await tx
-                    .select()
-                    .from(academicTerms)
-                    .where(eq(academicTerms.status, "ACTIVE"))
-                    .for("update")
-                    .limit(1);
+                const preOutgoingRow =
+                    preOutgoing && preOutgoing.id !== term.id
+                        ? scope.termsById.get(preOutgoing.id)
+                        : undefined;
+                const outgoingTerm =
+                    preOutgoingRow?.status === "ACTIVE" ? preOutgoingRow : undefined;
 
                 const affectedUserIds = new Set<string>();
                 let endedAppointmentsCount = 0;
@@ -135,11 +196,14 @@ export async function POST(
                 }
 
                 const sortedAffectedIds = Array.from(affectedUserIds).sort();
-                if (sortedAffectedIds.length > 0) {
+                const missingAffectedIds = sortedAffectedIds.filter(
+                    (uid) => !scope.usersById.has(uid),
+                );
+                if (missingAffectedIds.length > 0) {
                     await tx
                         .select({ id: users.id })
                         .from(users)
-                        .where(inArray(users.id, sortedAffectedIds))
+                        .where(inArray(users.id, missingAffectedIds))
                         .orderBy(asc(users.id))
                         .for("update");
                 }
