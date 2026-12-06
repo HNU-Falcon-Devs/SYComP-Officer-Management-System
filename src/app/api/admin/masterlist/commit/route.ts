@@ -7,7 +7,6 @@ import {
     hashRowsWithBoundedConcurrency,
     MasterlistParseError,
     MAX_MASTERLIST_ROWS,
-    MAX_NEW_USERS_PER_COMMIT_BATCH,
 } from "@/lib/admin/masterlist";
 import { writeAuditLog } from "@/lib/audit";
 import { AuthorizationError } from "@/lib/auth/authorize";
@@ -71,18 +70,6 @@ export async function POST(request: Request) {
                 "MASTERLIST_HAS_BLOCKING_WARNINGS",
                 "Resolve duplicate, malformed, or formula-prefixed rows before committing.",
                 { warnings: preview.warnings.filter((w) => w.blocking) },
-            );
-        }
-
-        if (preview.toCreate.length > MAX_NEW_USERS_PER_COMMIT_BATCH) {
-            return apiError(
-                400,
-                "BATCH_LIMIT_EXCEEDED",
-                `Too many new student accounts in a single commit request (max ${MAX_NEW_USERS_PER_COMMIT_BATCH}). Split the upload into smaller batches.`,
-                {
-                    maxNewUsersPerBatch: MAX_NEW_USERS_PER_COMMIT_BATCH,
-                    requestedNewUsers: preview.toCreate.length,
-                },
             );
         }
 

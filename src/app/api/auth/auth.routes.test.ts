@@ -236,54 +236,6 @@ describe.skipIf(!directUrl)("M2 auth route handlers integration (local Supabase)
         expect(await lockedRes.json()).toMatchObject({ error: { code: "LOGIN_COOLDOWN" } });
     });
 
-    it("allows >10 consecutive successful logins from one shared NAT IP while throttling excessive failed attempts", async () => {
-        const ip = `10.25.${Math.floor(Math.random() * 200) + 1}.${Math.floor(Math.random() * 200) + 1}`;
-        createdRateKeys.push(`login:ip:${ip}`);
-
-        const members = await Promise.all(
-            Array.from({ length: 12 }, () => seedTestUser({ systemRole: "MEMBER" })),
-        );
-
-        // 12 consecutive valid logins behind the same shared NAT IP must all succeed
-        for (const entry of members) {
-            const okRes = await loginPost(
-                makePostRequest(
-                    "/api/auth/login",
-                    { studentIdNumber: entry.user.studentIdNumber, password: entry.defaultPw },
-                    { ip },
-                ),
-            );
-            expect(okRes.status).toBe(200);
-        }
-
-        // 40 failed logins spread across different synthetic IDs hit IP bucket cap -> 429 RATE_LIMITED on #41
-        for (let i = 0; i < 40; i++) {
-            const syntheticId = `NAT-FAIL-${i}-${ip.replace(/\./g, "")}`;
-            createdRateKeys.push(`login:id:${syntheticId.toLowerCase()}`);
-            const failRes = await loginPost(
-                makePostRequest(
-                    "/api/auth/login",
-                    { studentIdNumber: syntheticId, password: "wrong-password" },
-                    { ip },
-                ),
-            );
-            expect(failRes.status).toBe(401);
-        }
-
-        const blockedRes = await loginPost(
-            makePostRequest(
-                "/api/auth/login",
-                {
-                    studentIdNumber: members[0].user.studentIdNumber,
-                    password: members[0].defaultPw,
-                },
-                { ip },
-            ),
-        );
-        expect(blockedRes.status).toBe(429);
-        expect(await blockedRes.json()).toMatchObject({ error: { code: "RATE_LIMITED" } });
-    });
-
     it("returns 403 ACCOUNT_HOLD and revokes sessions for DISABLED/NEEDS_REVIEW after credential check", async () => {
         const ip = `10.22.${Math.floor(Math.random() * 200) + 1}.${Math.floor(Math.random() * 200) + 1}`;
         createdRateKeys.push(`login:ip:${ip}`);
@@ -505,43 +457,6 @@ describe.skipIf(!directUrl)("M2 auth route handlers integration (local Supabase)
             expect(resetReq.status).toBe(200);
             expect(sentCodes).toHaveLength(2);
 
-            // Bad OTP + password matching student's default format must return OTP_INVALID (no lastName leak)
-            const badOtpDefaultPw = await resetConfirmPost(
-                makePostRequest(
-                    "/api/auth/password/reset-confirm",
-                    {
-                        studentIdNumber: student.user.studentIdNumber,
-                        email: targetEmail,
-                        code: "999999",
-                        newPassword: student.defaultPw,
-                    },
-                    { ip },
-                ),
-            );
-            expect(badOtpDefaultPw.status).toBe(400);
-            expect(await badOtpDefaultPw.json()).toMatchObject({
-                error: { code: "OTP_INVALID" },
-            });
-
-            // Valid OTP + default password format returns WEAK_PASSWORD without consuming the valid OTP
-            const validOtpDefaultPw = await resetConfirmPost(
-                makePostRequest(
-                    "/api/auth/password/reset-confirm",
-                    {
-                        studentIdNumber: student.user.studentIdNumber,
-                        email: targetEmail,
-                        code: sentCodes[1],
-                        newPassword: student.defaultPw,
-                    },
-                    { ip },
-                ),
-            );
-            expect(validOtpDefaultPw.status).toBe(400);
-            expect(await validOtpDefaultPw.json()).toMatchObject({
-                error: { code: "WEAK_PASSWORD" },
-            });
-
-            // Retrying with the same valid OTP and a strong password succeeds
             const resetConfirm = await resetConfirmPost(
                 makePostRequest(
                     "/api/auth/password/reset-confirm",

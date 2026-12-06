@@ -1,10 +1,13 @@
 "use client";
 
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
+    AlertCircle,
     CalendarPlus,
+    ChevronLeft,
+    ChevronRight,
     Loader2,
     MapPin,
     RotateCcw,
@@ -14,15 +17,12 @@ import {
 import type { SystemRole } from "@/config/permissions";
 import { ROUTES } from "@/config/routes";
 import { formatManilaTimestamp } from "@/lib/admin/audit-logs";
-import { apiFetch } from "@/lib/api-client";
 import {
     MEETING_STATUSES,
     MEETINGS_DEFAULT_LIMIT,
     type MeetingListItemDto,
     type MeetingTermOption,
 } from "@/app/api/meetings/_lib/validation";
-import { ErrorAlert } from "@/components/shared/error-alert";
-import { PaginationBar } from "@/components/shared/pagination-bar";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { MeetingFormDialog } from "./meeting-form-dialog";
@@ -59,14 +59,8 @@ export function MeetingsWorkspace({
     const [loading, setLoading] = useState(false);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
     const [createOpen, setCreateOpen] = useState(false);
-    const abortRef = useRef<AbortController | null>(null);
 
-    useEffect(() => {
-        return () => {
-            abortRef.current?.abort();
-        };
-    }, []);
-
+    const totalPages = Math.max(1, Math.ceil(total / MEETINGS_DEFAULT_LIMIT));
     const hasActiveFilters = Boolean(q.trim() || status || academicTermId || fromDate || toDate);
 
     function buildParams(targetPage: number) {
@@ -83,10 +77,6 @@ export function MeetingsWorkspace({
     }
 
     async function fetchMeetings(targetPage: number, reset = false) {
-        abortRef.current?.abort();
-        const controller = new AbortController();
-        abortRef.current = controller;
-
         setLoading(true);
         setErrorMsg(null);
         try {
@@ -97,26 +87,23 @@ export function MeetingsWorkspace({
                   })
                 : buildParams(targetPage);
 
-            const res = await apiFetch<{
-                items: MeetingListItemDto[];
-                pagination: { page: number; total: number };
-            }>(`${ROUTES.api.meetings}?${params.toString()}`, {
-                signal: controller.signal,
-                fallbackError: "Failed to load officer meetings.",
-            });
-            if (!res.ok) {
-                if (!res.aborted) {
-                    setErrorMsg(res.message);
-                }
+            const res = await fetch(`${ROUTES.api.meetings}?${params.toString()}`);
+            const payload = (await res.json()) as {
+                data?: {
+                    items: MeetingListItemDto[];
+                    pagination: { page: number; total: number };
+                };
+                error?: { message?: string };
+            };
+            if (!res.ok || !payload.data) {
+                setErrorMsg(payload.error?.message ?? "Failed to load officer meetings.");
                 return;
             }
-            setItems(res.data.items);
-            setTotal(res.data.pagination.total);
-            setPage(res.data.pagination.page);
+            setItems(payload.data.items);
+            setTotal(payload.data.pagination.total);
+            setPage(payload.data.pagination.page);
         } finally {
-            if (abortRef.current === controller) {
-                setLoading(false);
-            }
+            setLoading(false);
         }
     }
 
@@ -164,7 +151,16 @@ export function MeetingsWorkspace({
                 ) : null}
             </div>
 
-            <ErrorAlert message={errorMsg} />
+            {errorMsg ? (
+                <div
+                    role="alert"
+                    aria-live="polite"
+                    className="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/10 p-3.5 text-sm font-medium text-destructive"
+                >
+                    <AlertCircle className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                    <span>{errorMsg}</span>
+                </div>
+            ) : null}
 
             <div className="overflow-hidden rounded-lg border border-border bg-card">
                 <form
@@ -349,14 +345,36 @@ export function MeetingsWorkspace({
                     </div>
                 )}
 
-                <PaginationBar
-                    page={page}
-                    limit={MEETINGS_DEFAULT_LIMIT}
-                    total={total}
-                    disabled={loading}
-                    itemLabel="meetings"
-                    onPageChange={(nextPage) => void fetchMeetings(nextPage)}
-                />
+                {total > MEETINGS_DEFAULT_LIMIT ? (
+                    <div className="flex items-center justify-between border-t border-border px-4 py-3 text-xs text-muted-foreground">
+                        <span>
+                            Page <span className="font-mono text-foreground">{page}</span> of{" "}
+                            <span className="font-mono text-foreground">{totalPages}</span>
+                        </span>
+                        <div className="flex gap-2">
+                            <Button
+                                type="button"
+                                variant="secondary"
+                                size="sm"
+                                disabled={loading || page <= 1}
+                                onClick={() => void fetchMeetings(page - 1)}
+                            >
+                                <ChevronLeft className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                <span>Previous</span>
+                            </Button>
+                            <Button
+                                type="button"
+                                variant="secondary"
+                                size="sm"
+                                disabled={loading || page >= totalPages}
+                                onClick={() => void fetchMeetings(page + 1)}
+                            >
+                                <span>Next</span>
+                                <ChevronRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                            </Button>
+                        </div>
+                    </div>
+                ) : null}
             </div>
 
             <MeetingFormDialog

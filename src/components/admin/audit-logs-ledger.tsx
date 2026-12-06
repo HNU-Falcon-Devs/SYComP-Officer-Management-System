@@ -1,8 +1,11 @@
 "use client";
 
-import { Fragment, useEffect, useRef, useState, type FormEvent } from "react";
+import { Fragment, useState, type FormEvent } from "react";
 import {
+    AlertCircle,
     ChevronDown,
+    ChevronLeft,
+    ChevronRight,
     ChevronUp,
     Download,
     History,
@@ -22,9 +25,6 @@ import {
     formatManilaTimestamp,
     type AuditLogDto,
 } from "@/lib/admin/audit-logs";
-import { apiFetch } from "@/lib/api-client";
-import { ErrorAlert } from "@/components/shared/error-alert";
-import { PaginationBar } from "@/components/shared/pagination-bar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -64,14 +64,8 @@ export function AuditLogsLedger({
     const [expandedId, setExpandedId] = useState<string | null>(null);
     const [loading, setLoading] = useState(false);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
-    const abortRef = useRef<AbortController | null>(null);
 
-    useEffect(() => {
-        return () => {
-            abortRef.current?.abort();
-        };
-    }, []);
-
+    const totalPages = Math.max(1, Math.ceil(total / AUDIT_LOG_DEFAULT_LIMIT));
     const hasActiveFilters = Boolean(
         q.trim() || action || entityType || fromDate || toDate || breakGlassOnly,
     );
@@ -92,10 +86,6 @@ export function AuditLogsLedger({
     }
 
     async function fetchLogs(targetPage: number, overrides?: { reset?: boolean }) {
-        abortRef.current?.abort();
-        const controller = new AbortController();
-        abortRef.current = controller;
-
         setLoading(true);
         setErrorMsg(null);
         try {
@@ -106,27 +96,24 @@ export function AuditLogsLedger({
                   })
                 : buildFilterParams(targetPage);
 
-            const res = await apiFetch<{
-                items: AuditLogDto[];
-                pagination: { page: number; limit: number; total: number };
-            }>(`${ROUTES.api.adminAuditLogs}?${params.toString()}`, {
-                signal: controller.signal,
-                fallbackError: "Failed to query audit logs.",
-            });
-            if (!res.ok) {
-                if (!res.aborted) {
-                    setErrorMsg(res.message);
-                }
+            const res = await fetch(`${ROUTES.api.adminAuditLogs}?${params.toString()}`);
+            const payload = (await res.json()) as {
+                data?: {
+                    items: AuditLogDto[];
+                    pagination: { page: number; limit: number; total: number };
+                };
+                error?: { message?: string };
+            };
+            if (!res.ok || !payload.data) {
+                setErrorMsg(payload.error?.message ?? "Failed to query audit logs.");
                 return;
             }
-            setItems(res.data.items);
-            setTotal(res.data.pagination.total);
-            setPage(res.data.pagination.page);
+            setItems(payload.data.items);
+            setTotal(payload.data.pagination.total);
+            setPage(payload.data.pagination.page);
             setExpandedId(null);
         } finally {
-            if (abortRef.current === controller) {
-                setLoading(false);
-            }
+            setLoading(false);
         }
     }
 
@@ -156,7 +143,16 @@ export function AuditLogsLedger({
 
     return (
         <div className="flex flex-col gap-6">
-            <ErrorAlert message={errorMsg} />
+            {errorMsg ? (
+                <div
+                    role="alert"
+                    aria-live="polite"
+                    className="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/10 p-3.5 text-sm font-medium text-destructive"
+                >
+                    <AlertCircle className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                    <span>{errorMsg}</span>
+                </div>
+            ) : null}
 
             <Card>
                 <CardContent className="p-4">
@@ -602,14 +598,35 @@ export function AuditLogsLedger({
                     </table>
                 </div>
 
-                <PaginationBar
-                    page={page}
-                    limit={AUDIT_LOG_DEFAULT_LIMIT}
-                    total={total}
-                    disabled={loading}
-                    itemLabel="audit entries"
-                    onPageChange={(nextPage) => void fetchLogs(nextPage)}
-                />
+                {total > 0 ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-muted/40 px-4 py-2.5 text-xs">
+                        <span className="font-mono text-muted-foreground">
+                            Page {page} of {totalPages}
+                        </span>
+                        <div className="flex items-center gap-2">
+                            <Button
+                                type="button"
+                                variant="secondary"
+                                size="sm"
+                                disabled={loading || page <= 1}
+                                onClick={() => void fetchLogs(page - 1)}
+                            >
+                                <ChevronLeft className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                <span>Previous</span>
+                            </Button>
+                            <Button
+                                type="button"
+                                variant="secondary"
+                                size="sm"
+                                disabled={loading || page >= totalPages}
+                                onClick={() => void fetchLogs(page + 1)}
+                            >
+                                <span>Next</span>
+                                <ChevronRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                            </Button>
+                        </div>
+                    </div>
+                ) : null}
             </div>
         </div>
     );

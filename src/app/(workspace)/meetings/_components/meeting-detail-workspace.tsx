@@ -1,46 +1,55 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useState, type FormEvent } from "react";
 import Link from "next/link";
 import {
+    AlertCircle,
     ArrowLeft,
     Ban,
+    CalendarClock,
+    Check,
     CheckCheck,
+    ClockAlert,
     Download,
+    FileCheck,
     FileUp,
+    FolderOpen,
     Link2,
     Lock,
     MapPin,
     Pencil,
     PlayCircle,
     Plus,
+    QrCode,
+    Radio,
     ShieldAlert,
     UserPlus,
+    X,
 } from "lucide-react";
 import { toast } from "sonner";
 import type { SystemRole } from "@/config/permissions";
 import { ROUTES } from "@/config/routes";
 import { formatManilaTimestamp } from "@/lib/admin/audit-logs";
-import { apiFetch } from "@/lib/api-client";
 import {
-    ATTENDANCE_DEFAULT_LIMIT,
+    ATTENDANCE_STATUSES,
     type AttendanceRecordDto,
+    type AttendanceStatus,
     type CheckpointDto,
 } from "@/lib/attendance/validation";
-import type {
-    ActiveDocumentTypeOption,
-    DocumentDto,
-    DocumentTermOption,
+import {
+    formatFileSizeBytes,
+    type ActiveDocumentTypeOption,
+    type DocumentDto,
+    type DocumentTermOption,
 } from "@/lib/drive/validation";
 import type { MeetingDetailDto } from "@/app/api/meetings/_lib/validation";
 import { BreakGlassDialog } from "@/app/(workspace)/documents/_components/break-glass-dialog";
 import { DocumentDetailDrawer } from "@/app/(workspace)/documents/_components/document-detail-drawer";
+import {
+    DocumentStatusBadge,
+    StorageModeBadge,
+} from "@/app/(workspace)/documents/_components/document-status-badge";
 import { DocumentUploadDialog } from "@/app/(workspace)/documents/_components/document-upload-dialog";
-import { AttendanceOverrideForm } from "@/components/shared/attendance-override-form";
-import { AttendanceBadge, CheckpointManager } from "@/components/shared/checkpoint-manager";
-import { DocumentsTable } from "@/components/shared/documents-table";
-import { ErrorAlert } from "@/components/shared/error-alert";
-import { PaginationBar } from "@/components/shared/pagination-bar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -55,12 +64,69 @@ interface MeetingDetailWorkspaceProps {
     initialMeeting: MeetingDetailDto;
     initialCheckpoints: CheckpointDto[];
     initialAttendance: AttendanceRecordDto[];
-    initialAttendanceTotal: number;
     initialDocuments: DocumentDto[];
     documentTypes: ActiveDocumentTypeOption[];
     activeTerm: DocumentTermOption | null;
     driveShareMode: "domain" | "unlisted";
     maxUploadSizeBytes: number;
+}
+
+function CheckpointBadge({ status }: { status: CheckpointDto["status"] }) {
+    if (status === "OPEN") {
+        return (
+            <Badge variant="success">
+                <Radio className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                OPEN
+            </Badge>
+        );
+    }
+    if (status === "CLOSED") {
+        return (
+            <Badge variant="neutral">
+                <Lock className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                CLOSED
+            </Badge>
+        );
+    }
+    return (
+        <Badge variant="neutral">
+            <CalendarClock className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+            SCHEDULED
+        </Badge>
+    );
+}
+
+function AttendanceBadge({ status }: { status: AttendanceStatus }) {
+    if (status === "PRESENT") {
+        return (
+            <Badge variant="success">
+                <Check className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                PRESENT
+            </Badge>
+        );
+    }
+    if (status === "LATE") {
+        return (
+            <Badge variant="warning">
+                <ClockAlert className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                LATE
+            </Badge>
+        );
+    }
+    if (status === "EXCUSED") {
+        return (
+            <Badge variant="info">
+                <FileCheck className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                EXCUSED
+            </Badge>
+        );
+    }
+    return (
+        <Badge variant="destructive">
+            <X className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+            ABSENT
+        </Badge>
+    );
 }
 
 export function MeetingDetailWorkspace({
@@ -69,7 +135,6 @@ export function MeetingDetailWorkspace({
     initialMeeting,
     initialCheckpoints,
     initialAttendance,
-    initialAttendanceTotal,
     initialDocuments,
     documentTypes,
     activeTerm,
@@ -82,17 +147,8 @@ export function MeetingDetailWorkspace({
     const [meeting, setMeeting] = useState<MeetingDetailDto>(initialMeeting);
     const [checkpoints, setCheckpoints] = useState<CheckpointDto[]>(initialCheckpoints);
     const [attendance, setAttendance] = useState<AttendanceRecordDto[]>(initialAttendance);
-    const [attendanceTotal, setAttendanceTotal] = useState(initialAttendanceTotal);
-    const [attendancePage, setAttendancePage] = useState(1);
     const [docs, setDocs] = useState<DocumentDto[]>(initialDocuments);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
-    const bundleAbortRef = useRef<AbortController | null>(null);
-
-    useEffect(() => {
-        return () => {
-            bundleAbortRef.current?.abort();
-        };
-    }, []);
 
     // Edit details & agenda modal
     const [editOpen, setEditOpen] = useState(false);
@@ -114,10 +170,24 @@ export function MeetingDetailWorkspace({
     const [minutesBgReason, setMinutesBgReason] = useState("");
     const [savingMinutes, setSavingMinutes] = useState(false);
 
-    // Officer Attendance Checkpoints & Manual Override
+    // Officer Attendance Checkpoints (reusing M3A /api/attendance/*)
     const [showAddCp, setShowAddCp] = useState(false);
+    const [cpLabel, setCpLabel] = useState("");
+    const [cpSort, setCpSort] = useState("1");
+    const [cpBgReason, setCpBgReason] = useState("");
+    const [savingCp, setSavingCp] = useState(false);
+    const [togglingCpId, setTogglingCpId] = useState<string | null>(null);
+
+    // Executive manual officer attendance entry / override
     const [overrideMode, setOverrideMode] = useState<"create" | "edit" | null>(null);
     const [overrideRecord, setOverrideRecord] = useState<AttendanceRecordDto | null>(null);
+    const [overrideCheckpointId, setOverrideCheckpointId] = useState(
+        initialCheckpoints[0]?.id ?? "",
+    );
+    const [overrideStudentId, setOverrideStudentId] = useState("");
+    const [overrideStatus, setOverrideStatus] = useState<AttendanceStatus>("PRESENT");
+    const [overrideReason, setOverrideReason] = useState("");
+    const [savingOverride, setSavingOverride] = useState(false);
 
     // Documents (reusing M4A /api/documents/*)
     const [uploadMode, setUploadMode] = useState<"upload" | "external" | null>(null);
@@ -141,62 +211,45 @@ export function MeetingDetailWorkspace({
             userRole === "EXECUTIVE" ||
             (userRole === "OFFICER" && hasActiveAppointment));
 
-    const loadAttendancePage = useCallback(
-        async (targetPage: number, signal?: AbortSignal) => {
-            const recRes = await apiFetch<{
-                items: AttendanceRecordDto[];
-                pagination: { page: number; total: number };
-            }>(
-                `${ROUTES.api.attendance.records}?${new URLSearchParams({
-                    meetingId: meeting.id,
-                    page: String(targetPage),
-                    limit: String(ATTENDANCE_DEFAULT_LIMIT),
-                }).toString()}`,
-                { signal, fallbackError: "Failed to load officer attendance records." },
-            );
-            if (!recRes.ok) {
-                if (!recRes.aborted) {
-                    setErrorMsg(recRes.message);
-                }
-                return;
-            }
-            setAttendance(recRes.data.items);
-            setAttendancePage(recRes.data.pagination.page);
-            setAttendanceTotal(recRes.data.pagination.total);
-        },
-        [meeting.id],
-    );
-
-    const refreshMeetingBundle = useCallback(
-        async (targetAttendancePage = attendancePage) => {
-            bundleAbortRef.current?.abort();
-            const controller = new AbortController();
-            bundleAbortRef.current = controller;
-
-            const [bundleRes] = await Promise.all([
-                apiFetch<{
+    const refreshMeetingBundle = useCallback(async () => {
+        try {
+            const res = await fetch(`${ROUTES.api.meetings}/${meeting.id}`);
+            const payload = (await res.json()) as {
+                data?: {
                     meeting: MeetingDetailDto;
                     checkpoints: CheckpointDto[];
                     documents: DocumentDto[];
-                }>(`${ROUTES.api.meetings}/${meeting.id}`, {
-                    signal: controller.signal,
-                    fallbackError: "Failed to refresh meeting data.",
-                }),
-                loadAttendancePage(targetAttendancePage, controller.signal),
-            ]);
-
-            if (!bundleRes.ok) {
-                if (!bundleRes.aborted) {
-                    setErrorMsg(bundleRes.message);
-                }
-                return;
+                };
+                error?: { message?: string };
+            };
+            if (!res.ok || !payload.data) {
+                setErrorMsg(payload.error?.message ?? "Failed to refresh meeting data.");
+            } else {
+                setMeeting(payload.data.meeting);
+                setCheckpoints(payload.data.checkpoints);
+                setDocs(payload.data.documents);
+                setOverrideCheckpointId((prev) => prev || payload.data!.checkpoints[0]?.id || "");
             }
-            setMeeting(bundleRes.data.meeting);
-            setCheckpoints(bundleRes.data.checkpoints);
-            setDocs(bundleRes.data.documents);
-        },
-        [attendancePage, loadAttendancePage, meeting.id],
-    );
+
+            const recRes = await fetch(
+                `${ROUTES.api.attendance.records}?${new URLSearchParams({
+                    meetingId: meeting.id,
+                    page: "1",
+                    limit: "25",
+                }).toString()}`,
+            );
+            if (recRes.ok) {
+                const recPayload = (await recRes.json()) as {
+                    data?: { items: AttendanceRecordDto[] };
+                };
+                if (recPayload.data) {
+                    setAttendance(recPayload.data.items);
+                }
+            }
+        } catch {
+            setErrorMsg("Network error while refreshing meeting details.");
+        }
+    }, [meeting.id]);
 
     async function runStatusTransition(
         nextStatus: "ONGOING" | "COMPLETED" | "CANCELLED",
@@ -205,28 +258,30 @@ export function MeetingDetailWorkspace({
         setErrorMsg(null);
         setSavingTransition(true);
         try {
-            const res = await apiFetch<{ meeting: MeetingDetailDto }>(
-                `${ROUTES.api.meetings}/${meeting.id}`,
-                {
-                    method: "PATCH",
-                    headers: { "Content-Type": "application/json" },
-                    fallbackError: "Failed to update meeting status.",
-                    body: JSON.stringify({
-                        status: nextStatus,
-                        ...(reason ? { reason } : {}),
-                        ...(isSuperAdmin ? { breakGlass: true } : {}),
-                    }),
-                },
-            );
-            if (!res.ok || !res.data.meeting) {
-                setErrorMsg(res.ok ? "Failed to update meeting status." : res.message);
+            const res = await fetch(`${ROUTES.api.meetings}/${meeting.id}`, {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    status: nextStatus,
+                    ...(reason ? { reason } : {}),
+                    ...(isSuperAdmin ? { breakGlass: true } : {}),
+                }),
+            });
+            const payload = (await res.json()) as {
+                data?: { meeting: MeetingDetailDto };
+                error?: { message?: string };
+            };
+            if (!res.ok || !payload.data?.meeting) {
+                setErrorMsg(payload.error?.message ?? "Failed to update meeting status.");
                 return;
             }
-            setMeeting(res.data.meeting);
+            setMeeting(payload.data.meeting);
             setBgTransition(null);
             setCancelOpen(false);
             setCancelReason("");
             toast.success(`Meeting status updated to ${nextStatus}.`);
+        } catch {
+            setErrorMsg("Network error while updating meeting status. Please try again.");
         } finally {
             setSavingTransition(false);
         }
@@ -241,35 +296,151 @@ export function MeetingDetailWorkspace({
         }
         setSavingMinutes(true);
         try {
-            const res = await apiFetch<{ meeting: MeetingDetailDto }>(
-                `${ROUTES.api.meetings}/${meeting.id}/minutes`,
-                {
-                    method: "PATCH",
-                    headers: { "Content-Type": "application/json" },
-                    fallbackError: "Failed to save meeting minutes.",
-                    body: JSON.stringify({
-                        minutesHtml: minutesDraft.trim() || null,
-                        ...(isSuperAdmin
-                            ? { breakGlass: true, reason: minutesBgReason.trim() }
-                            : {}),
-                    }),
-                },
-            );
-            if (!res.ok || !res.data.meeting) {
-                setErrorMsg(res.ok ? "Failed to save meeting minutes." : res.message);
+            const res = await fetch(`${ROUTES.api.meetings}/${meeting.id}/minutes`, {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    minutesHtml: minutesDraft.trim() || null,
+                    ...(isSuperAdmin
+                        ? { breakGlass: true, reason: minutesBgReason.trim() }
+                        : {}),
+                }),
+            });
+            const payload = (await res.json()) as {
+                data?: { meeting: MeetingDetailDto };
+                error?: { message?: string };
+            };
+            if (!res.ok || !payload.data?.meeting) {
+                setErrorMsg(payload.error?.message ?? "Failed to save meeting minutes.");
                 return;
             }
-            setMeeting(res.data.meeting);
-            setMinutesDraft(res.data.meeting.minutesHtml ?? "");
+            setMeeting(payload.data.meeting);
+            setMinutesDraft(payload.data.meeting.minutesHtml ?? "");
             setMinutesBgReason("");
             setEditingMinutes(false);
             toast.success("Minutes of Meeting saved.");
+        } catch {
+            setErrorMsg("Network error while saving meeting minutes. Please try again.");
         } finally {
             setSavingMinutes(false);
         }
     }
 
+    async function handleCreateCheckpoint(event: FormEvent<HTMLFormElement>) {
+        event.preventDefault();
+        setErrorMsg(null);
+        setSavingCp(true);
+        try {
+            const res = await fetch(ROUTES.api.attendance.checkpoints, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    meetingId: meeting.id,
+                    label: cpLabel,
+                    audienceScope: "OFFICERS_ONLY",
+                    sortOrder: Number(cpSort) || 1,
+                    ...(isSuperAdmin
+                        ? { breakGlass: true, reason: cpBgReason.trim() }
+                        : {}),
+                }),
+            });
+            const payload = (await res.json()) as { error?: { message?: string } };
+            if (!res.ok) {
+                setErrorMsg(payload.error?.message ?? "Failed to create checkpoint.");
+                return;
+            }
+            toast.success(`Officer checkpoint "${cpLabel.trim()}" created.`);
+            setCpLabel("");
+            setShowAddCp(false);
+            await refreshMeetingBundle();
+        } catch {
+            setErrorMsg("Network error while creating checkpoint. Please try again.");
+        } finally {
+            setSavingCp(false);
+        }
+    }
+
+    async function handleToggleCheckpoint(cp: CheckpointDto, nextStatus: "OPEN" | "CLOSED") {
+        if (isSuperAdmin && cpBgReason.trim().length < 10) {
+            setErrorMsg(
+                "Super Admin break-glass changes require a reason of at least 10 characters.",
+            );
+            return;
+        }
+        setErrorMsg(null);
+        setTogglingCpId(cp.id);
+        try {
+            const res = await fetch(`${ROUTES.api.attendance.checkpoints}/${cp.id}`, {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    status: nextStatus,
+                    ...(isSuperAdmin
+                        ? { breakGlass: true, reason: cpBgReason.trim() }
+                        : {}),
+                }),
+            });
+            const payload = (await res.json()) as { error?: { message?: string } };
+            if (!res.ok) {
+                setErrorMsg(payload.error?.message ?? "Failed to update checkpoint.");
+                return;
+            }
+            toast.success(`Checkpoint "${cp.label}" is now ${nextStatus}.`);
+            await refreshMeetingBundle();
+        } catch {
+            setErrorMsg("Network error while updating checkpoint. Please try again.");
+        } finally {
+            setTogglingCpId(null);
+        }
+    }
+
+    async function handleOverrideSubmit(event: FormEvent<HTMLFormElement>) {
+        event.preventDefault();
+        if (!overrideMode) return;
+        setErrorMsg(null);
+        setSavingOverride(true);
+        try {
+            const isEdit = overrideMode === "edit" && overrideRecord;
+            const res = await fetch(ROUTES.api.attendance.override, {
+                method: isEdit ? "PATCH" : "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(
+                    isEdit
+                        ? {
+                              recordId: overrideRecord.id,
+                              status: overrideStatus,
+                              editReason: overrideReason,
+                              ...(isSuperAdmin ? { breakGlass: true } : {}),
+                          }
+                        : {
+                              checkpointId: overrideCheckpointId,
+                              studentIdNumber: overrideStudentId,
+                              status: overrideStatus,
+                              editReason: overrideReason,
+                              ...(isSuperAdmin ? { breakGlass: true } : {}),
+                          },
+                ),
+            });
+            const payload = (await res.json()) as { error?: { message?: string } };
+            if (!res.ok) {
+                setErrorMsg(payload.error?.message ?? "Failed to save officer attendance.");
+                return;
+            }
+            toast.success(isEdit ? "Attendance record updated." : "Officer attendance logged.");
+            setOverrideMode(null);
+            setOverrideRecord(null);
+            setOverrideStudentId("");
+            setOverrideReason("");
+            await refreshMeetingBundle();
+        } catch {
+            setErrorMsg("Network error while saving officer attendance. Please try again.");
+        } finally {
+            setSavingOverride(false);
+        }
+    }
+
     const minCancelLen = isSuperAdmin ? 10 : 5;
+    const minOverrideLen = isSuperAdmin || isHistoricalAttendanceOverride ? 10 : 5;
     const exportHref = `${ROUTES.api.attendance.export}?${new URLSearchParams({ meetingId: meeting.id }).toString()}`;
 
     return (
@@ -329,7 +500,6 @@ export function MeetingDetailWorkspace({
                                         disabled={savingTransition}
                                         onClick={() => {
                                             if (isSuperAdmin) {
-                                                setErrorMsg(null);
                                                 setBgTransition({
                                                     actionLabel: "MEETING_STARTED",
                                                     status: "ONGOING",
@@ -365,7 +535,6 @@ export function MeetingDetailWorkspace({
                                     disabled={savingTransition}
                                     onClick={() => {
                                         if (isSuperAdmin) {
-                                            setErrorMsg(null);
                                             setBgTransition({
                                                 actionLabel: "MEETING_COMPLETED",
                                                 status: "COMPLETED",
@@ -401,7 +570,16 @@ export function MeetingDetailWorkspace({
                 </div>
             ) : null}
 
-            {!bgTransition ? <ErrorAlert message={errorMsg} /> : null}
+            {errorMsg ? (
+                <div
+                    role="alert"
+                    aria-live="polite"
+                    className="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/10 p-3.5 text-sm font-medium text-destructive"
+                >
+                    <AlertCircle className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                    <span>{errorMsg}</span>
+                </div>
+            ) : null}
 
             {canManageMutate && cancelOpen && meeting.status === "SCHEDULED" ? (
                 <Card>
@@ -591,6 +769,9 @@ export function MeetingDetailWorkspace({
                                 onClick={() => {
                                     setOverrideMode("create");
                                     setOverrideRecord(null);
+                                    setOverrideCheckpointId(checkpoints[0]?.id ?? "");
+                                    setOverrideStatus("PRESENT");
+                                    setOverrideReason("");
                                 }}
                             >
                                 <UserPlus
@@ -605,38 +786,253 @@ export function MeetingDetailWorkspace({
                 </CardHeader>
 
                 <CardContent className="flex flex-col gap-4">
-                    <CheckpointManager
-                        parentKind="MEETING"
-                        parentId={meeting.id}
-                        checkpoints={checkpoints}
-                        canManage={canManage}
-                        canCreateCheckpoint={canManageMutate}
-                        canOpenCheckpoint={canManageMutate && canOpenCheckpoint}
-                        isSuperAdmin={isSuperAdmin}
-                        showAddForm={showAddCp}
-                        onToggleAddForm={setShowAddCp}
-                        onError={setErrorMsg}
-                        onMutated={() => refreshMeetingBundle()}
-                        openBlockedReason="Checkpoints cannot be opened for completed or cancelled meetings."
-                        emptyMessage="No officer attendance checkpoints configured for this meeting yet."
-                    />
+                    {canManageMutate && isSuperAdmin ? (
+                        <div className="flex flex-col gap-1.5 rounded-md border border-warning/40 bg-warning/10 p-3">
+                            <label
+                                htmlFor="mtg-cp-bg-reason"
+                                className="flex items-center gap-1.5 text-xs font-medium text-warning"
+                            >
+                                <ShieldAlert className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                Super Admin Break-Glass Reason (min 10 chars for checkpoint mutations)
+                            </label>
+                            <Input
+                                id="mtg-cp-bg-reason"
+                                placeholder="Explain why Super Admin is configuring or toggling this checkpoint..."
+                                value={cpBgReason}
+                                onChange={(e) => setCpBgReason(e.target.value)}
+                            />
+                        </div>
+                    ) : null}
 
-                    {canOverrideAttendance ? (
-                        <AttendanceOverrideForm
-                            mode={overrideMode}
-                            record={overrideRecord}
-                            checkpoints={checkpoints}
-                            initialCheckpointId={checkpoints[0]?.id}
-                            isSuperAdmin={isSuperAdmin}
-                            isHistoricalOverride={isHistoricalAttendanceOverride}
-                            idPrefix="mtg-ovr"
-                            onError={setErrorMsg}
-                            onClose={() => {
-                                setOverrideMode(null);
-                                setOverrideRecord(null);
-                            }}
-                            onSaved={() => refreshMeetingBundle()}
-                        />
+                    {canManageMutate && showAddCp ? (
+                        <form
+                            onSubmit={handleCreateCheckpoint}
+                            className="grid gap-3 rounded-md border border-border bg-muted/40 p-3.5 sm:grid-cols-4"
+                        >
+                            <div className="flex flex-col gap-1.5 sm:col-span-2">
+                                <label htmlFor="mtg-cp-label" className="text-xs font-medium">
+                                    Checkpoint Label
+                                </label>
+                                <Input
+                                    id="mtg-cp-label"
+                                    required
+                                    placeholder="Officer Roll Call"
+                                    value={cpLabel}
+                                    onChange={(e) => setCpLabel(e.target.value)}
+                                />
+                            </div>
+                            <div className="flex flex-col gap-1.5">
+                                <label htmlFor="mtg-cp-sort" className="text-xs font-medium">
+                                    Sort Order
+                                </label>
+                                <Input
+                                    id="mtg-cp-sort"
+                                    type="number"
+                                    min={1}
+                                    max={100}
+                                    className="font-mono"
+                                    value={cpSort}
+                                    onChange={(e) => setCpSort(e.target.value)}
+                                />
+                            </div>
+                            <div className="flex items-end gap-2">
+                                <Button
+                                    type="submit"
+                                    size="sm"
+                                    disabled={
+                                        savingCp || (isSuperAdmin && cpBgReason.trim().length < 10)
+                                    }
+                                >
+                                    {savingCp ? "Creating..." : "Create"}
+                                </Button>
+                                <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={() => setShowAddCp(false)}
+                                >
+                                    Cancel
+                                </Button>
+                            </div>
+                        </form>
+                    ) : null}
+
+                    {checkpoints.length === 0 ? (
+                        <p className="py-4 text-center text-sm text-muted-foreground">
+                            No officer attendance checkpoints configured for this meeting yet.
+                        </p>
+                    ) : (
+                        <div className="divide-y divide-border rounded-lg border border-border">
+                            {checkpoints.map((cp) => {
+                                const busy = togglingCpId === cp.id;
+                                return (
+                                    <div
+                                        key={cp.id}
+                                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                                    >
+                                        <div className="flex flex-wrap items-center gap-2.5">
+                                            <span className="font-medium">{cp.label}</span>
+                                            <CheckpointBadge status={cp.status} />
+                                            <Badge variant="neutral">OFFICERS ONLY</Badge>
+                                            <span className="font-mono text-xs text-muted-foreground">
+                                                {cp.recordCount} logs
+                                            </span>
+                                        </div>
+                                        <div className="flex flex-wrap items-center gap-2">
+                                            {cp.status === "OPEN" && canManage ? (
+                                                <Link
+                                                    href={`${ROUTES.workspace.scanner}?checkpointId=${cp.id}`}
+                                                    className="inline-flex min-h-11 items-center gap-1.5 rounded-md border border-primary bg-primary px-3 text-xs font-medium text-primary-foreground hover:bg-primary/90 sm:min-h-9"
+                                                >
+                                                    <QrCode
+                                                        className="size-3.5"
+                                                        strokeWidth={1.75}
+                                                        aria-hidden="true"
+                                                    />
+                                                    <span>Scan Checkpoint</span>
+                                                </Link>
+                                            ) : null}
+                                            {canManageMutate &&
+                                            cp.status !== "OPEN" &&
+                                            canOpenCheckpoint ? (
+                                                <Button
+                                                    type="button"
+                                                    variant="secondary"
+                                                    size="sm"
+                                                    disabled={busy}
+                                                    onClick={() =>
+                                                        void handleToggleCheckpoint(cp, "OPEN")
+                                                    }
+                                                >
+                                                    Open
+                                                </Button>
+                                            ) : null}
+                                            {canManageMutate && cp.status === "OPEN" ? (
+                                                <Button
+                                                    type="button"
+                                                    variant="secondary"
+                                                    size="sm"
+                                                    disabled={busy}
+                                                    onClick={() =>
+                                                        void handleToggleCheckpoint(cp, "CLOSED")
+                                                    }
+                                                >
+                                                    Close
+                                                </Button>
+                                            ) : null}
+                                        </div>
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    )}
+
+                    {canOverrideAttendance && overrideMode ? (
+                        <form
+                            onSubmit={handleOverrideSubmit}
+                            className="grid gap-3 rounded-lg border border-border bg-muted/40 p-4 md:grid-cols-4"
+                        >
+                            {overrideMode === "create" ? (
+                                <>
+                                    <div className="flex flex-col gap-1.5">
+                                        <label htmlFor="mtg-ovr-cp" className="text-xs font-medium">
+                                            Checkpoint
+                                        </label>
+                                        <select
+                                            id="mtg-ovr-cp"
+                                            value={overrideCheckpointId}
+                                            onChange={(e) => setOverrideCheckpointId(e.target.value)}
+                                            className="min-h-11 rounded-md border border-border bg-card px-3 text-sm sm:min-h-10"
+                                        >
+                                            {checkpoints.map((cp) => (
+                                                <option key={cp.id} value={cp.id}>
+                                                    {cp.label}
+                                                </option>
+                                            ))}
+                                        </select>
+                                    </div>
+                                    <div className="flex flex-col gap-1.5">
+                                        <label
+                                            htmlFor="mtg-ovr-student"
+                                            className="text-xs font-medium"
+                                        >
+                                            Officer Student ID
+                                        </label>
+                                        <Input
+                                            id="mtg-ovr-student"
+                                            required
+                                            className="font-mono"
+                                            placeholder="2024-00002"
+                                            value={overrideStudentId}
+                                            onChange={(e) => setOverrideStudentId(e.target.value)}
+                                        />
+                                    </div>
+                                </>
+                            ) : null}
+
+                            <div className="flex flex-col gap-1.5">
+                                <label htmlFor="mtg-ovr-status" className="text-xs font-medium">
+                                    Attendance Status
+                                </label>
+                                <select
+                                    id="mtg-ovr-status"
+                                    value={overrideStatus}
+                                    onChange={(e) =>
+                                        setOverrideStatus(e.target.value as AttendanceStatus)
+                                    }
+                                    className="min-h-11 rounded-md border border-border bg-card px-3 text-sm sm:min-h-10"
+                                >
+                                    {ATTENDANCE_STATUSES.map((st) => (
+                                        <option key={st} value={st}>
+                                            {st}
+                                        </option>
+                                    ))}
+                                </select>
+                            </div>
+
+                            <div
+                                className={
+                                    overrideMode === "edit"
+                                        ? "flex flex-col gap-1.5 md:col-span-3"
+                                        : "flex flex-col gap-1.5"
+                                }
+                            >
+                                <label htmlFor="mtg-ovr-reason" className="text-xs font-medium">
+                                    Audit Reason (min {minOverrideLen} chars)
+                                </label>
+                                <Input
+                                    id="mtg-ovr-reason"
+                                    required
+                                    placeholder="Verified present at roll call / excused notice..."
+                                    value={overrideReason}
+                                    onChange={(e) => setOverrideReason(e.target.value)}
+                                />
+                            </div>
+
+                            <div className="flex flex-wrap gap-2 md:col-span-4">
+                                <Button
+                                    type="submit"
+                                    size="sm"
+                                    disabled={
+                                        savingOverride ||
+                                        overrideReason.trim().length < minOverrideLen
+                                    }
+                                >
+                                    {savingOverride ? "Saving..." : "Save Attendance"}
+                                </Button>
+                                <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={() => {
+                                        setOverrideMode(null);
+                                        setOverrideRecord(null);
+                                    }}
+                                >
+                                    Cancel
+                                </Button>
+                            </div>
+                        </form>
                     ) : null}
 
                     {attendance.length === 0 ? (
@@ -644,67 +1040,60 @@ export function MeetingDetailWorkspace({
                             No officer attendance records logged yet.
                         </p>
                     ) : (
-                        <div className="overflow-hidden rounded-lg border border-border">
-                            <div className="overflow-x-auto">
-                                <table className="w-full min-w-[640px] border-collapse text-left text-sm">
-                                    <thead>
-                                        <tr className="border-b border-border bg-muted/60 text-xs font-medium text-muted-foreground">
-                                            <th className="px-4 py-2.5">Officer</th>
-                                            <th className="px-4 py-2.5">Checkpoint</th>
-                                            <th className="px-4 py-2.5">Status</th>
-                                            <th className="px-4 py-2.5">Recorded (PHT)</th>
+                        <div className="overflow-x-auto rounded-lg border border-border">
+                            <table className="w-full min-w-[640px] border-collapse text-left text-sm">
+                                <thead>
+                                    <tr className="border-b border-border bg-muted/60 text-xs font-medium text-muted-foreground">
+                                        <th className="px-4 py-2.5">Officer</th>
+                                        <th className="px-4 py-2.5">Checkpoint</th>
+                                        <th className="px-4 py-2.5">Status</th>
+                                        <th className="px-4 py-2.5">Recorded (PHT)</th>
+                                        {canOverrideAttendance ? (
+                                            <th className="px-4 py-2.5 text-right">Edit</th>
+                                        ) : null}
+                                    </tr>
+                                </thead>
+                                <tbody className="divide-y divide-border">
+                                    {attendance.map((rec) => (
+                                        <tr key={rec.id} className="hover:bg-muted/30">
+                                            <td className="px-4 py-2.5">
+                                                <div className="font-medium text-foreground">
+                                                    {rec.fullName}
+                                                </div>
+                                                <div className="font-mono text-xs text-muted-foreground">
+                                                    {rec.studentIdNumber}
+                                                </div>
+                                            </td>
+                                            <td className="px-4 py-2.5 text-xs text-foreground">
+                                                {rec.checkpointLabel}
+                                            </td>
+                                            <td className="px-4 py-2.5">
+                                                <AttendanceBadge status={rec.status} />
+                                            </td>
+                                            <td className="px-4 py-2.5 font-mono text-xs text-muted-foreground">
+                                                {formatManilaTimestamp(rec.recordedAt)}
+                                            </td>
                                             {canOverrideAttendance ? (
-                                                <th className="px-4 py-2.5 text-right">Edit</th>
+                                                <td className="px-4 py-2.5 text-right">
+                                                    <Button
+                                                        type="button"
+                                                        variant="secondary"
+                                                        size="sm"
+                                                        onClick={() => {
+                                                            setOverrideMode("edit");
+                                                            setOverrideRecord(rec);
+                                                            setOverrideStatus(rec.status);
+                                                            setOverrideReason("");
+                                                        }}
+                                                    >
+                                                        Override
+                                                    </Button>
+                                                </td>
                                             ) : null}
                                         </tr>
-                                    </thead>
-                                    <tbody className="divide-y divide-border">
-                                        {attendance.map((rec) => (
-                                            <tr key={rec.id} className="hover:bg-muted/30">
-                                                <td className="px-4 py-2.5">
-                                                    <div className="font-medium text-foreground">
-                                                        {rec.fullName}
-                                                    </div>
-                                                    <div className="font-mono text-xs text-muted-foreground">
-                                                        {rec.studentIdNumber}
-                                                    </div>
-                                                </td>
-                                                <td className="px-4 py-2.5 text-xs text-foreground">
-                                                    {rec.checkpointLabel}
-                                                </td>
-                                                <td className="px-4 py-2.5">
-                                                    <AttendanceBadge status={rec.status} />
-                                                </td>
-                                                <td className="px-4 py-2.5 font-mono text-xs text-muted-foreground">
-                                                    {formatManilaTimestamp(rec.recordedAt)}
-                                                </td>
-                                                {canOverrideAttendance ? (
-                                                    <td className="px-4 py-2.5 text-right">
-                                                        <Button
-                                                            type="button"
-                                                            variant="secondary"
-                                                            size="sm"
-                                                            onClick={() => {
-                                                                setOverrideMode("edit");
-                                                                setOverrideRecord(rec);
-                                                            }}
-                                                        >
-                                                            Override
-                                                        </Button>
-                                                    </td>
-                                                ) : null}
-                                            </tr>
-                                        ))}
-                                    </tbody>
-                                </table>
-                            </div>
-                            <PaginationBar
-                                page={attendancePage}
-                                limit={ATTENDANCE_DEFAULT_LIMIT}
-                                total={attendanceTotal}
-                                itemLabel="records"
-                                onPageChange={(nextPage) => void loadAttendancePage(nextPage)}
-                            />
+                                    ))}
+                                </tbody>
+                            </table>
                         </div>
                     )}
                 </CardContent>
@@ -746,11 +1135,74 @@ export function MeetingDetailWorkspace({
                 </CardHeader>
 
                 <CardContent className="p-0">
-                    <DocumentsTable
-                        items={docs}
-                        emptyMessage="No minutes or attachment files linked to this meeting yet."
-                        onSelectDocument={setSelectedDoc}
-                    />
+                    {docs.length === 0 ? (
+                        <div className="flex flex-col items-center justify-center gap-2 border-t border-border px-6 py-10 text-center">
+                            <FolderOpen
+                                className="size-10 text-muted-foreground"
+                                strokeWidth={1.5}
+                                aria-hidden="true"
+                            />
+                            <p className="text-sm text-muted-foreground">
+                                No minutes or attachment files linked to this meeting yet.
+                            </p>
+                        </div>
+                    ) : (
+                        <div className="overflow-x-auto border-t border-border">
+                            <table className="w-full min-w-[660px] border-collapse text-left text-sm">
+                                <thead>
+                                    <tr className="border-b border-border bg-muted/60 text-xs font-medium text-muted-foreground">
+                                        <th className="px-4 py-3">Document</th>
+                                        <th className="px-4 py-3">Type</th>
+                                        <th className="px-4 py-3">Status</th>
+                                        <th className="px-4 py-3">Source</th>
+                                        <th className="px-4 py-3">Uploaded (PHT)</th>
+                                        <th className="px-4 py-3 text-right">Actions</th>
+                                    </tr>
+                                </thead>
+                                <tbody className="divide-y divide-border">
+                                    {docs.map((doc) => (
+                                        <tr key={doc.id} className="hover:bg-muted/30">
+                                            <td className="px-4 py-3">
+                                                <div className="font-medium text-foreground">
+                                                    {doc.title}
+                                                </div>
+                                                <div className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
+                                                    {doc.drivePathDisplay}
+                                                </div>
+                                            </td>
+                                            <td className="px-4 py-3 text-xs text-foreground">
+                                                {doc.documentType.name}
+                                            </td>
+                                            <td className="px-4 py-3">
+                                                <DocumentStatusBadge status={doc.status} />
+                                            </td>
+                                            <td className="px-4 py-3">
+                                                <div className="flex flex-col items-start gap-1">
+                                                    <StorageModeBadge mode={doc.storageMode} />
+                                                    <span className="font-mono text-xs text-muted-foreground">
+                                                        {formatFileSizeBytes(doc.fileSizeBytes)}
+                                                    </span>
+                                                </div>
+                                            </td>
+                                            <td className="px-4 py-3 font-mono text-xs text-muted-foreground">
+                                                {formatManilaTimestamp(doc.createdAt)}
+                                            </td>
+                                            <td className="px-4 py-3 text-right">
+                                                <Button
+                                                    type="button"
+                                                    variant="secondary"
+                                                    size="sm"
+                                                    onClick={() => setSelectedDoc(doc)}
+                                                >
+                                                    Inspect
+                                                </Button>
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    )}
                 </CardContent>
             </Card>
 
@@ -770,11 +1222,7 @@ export function MeetingDetailWorkspace({
                 actionLabel={bgTransition?.actionLabel ?? ""}
                 targetLabel={meeting.title}
                 submitting={savingTransition}
-                error={errorMsg}
-                onCancel={() => {
-                    setBgTransition(null);
-                    setErrorMsg(null);
-                }}
+                onCancel={() => setBgTransition(null)}
                 onConfirm={(reason) => {
                     if (!bgTransition) return;
                     return runStatusTransition(bgTransition.status, reason);

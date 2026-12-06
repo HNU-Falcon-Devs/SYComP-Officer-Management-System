@@ -5,21 +5,16 @@ import type { SessionActorDto } from "@/lib/auth/dto";
 interface SecurityOnboardingBannerProps {
     actor: SessionActorDto;
     accountHref: string;
-    universityDomain?: string;
 }
 
-export function SecurityOnboardingBanner({
-    actor,
-    accountHref,
-    universityDomain = "hnu.edu.ph",
-}: SecurityOnboardingBannerProps) {
+export function SecurityOnboardingBanner({ actor, accountHref }: SecurityOnboardingBannerProps) {
     if (!actor.mustChangePassword && actor.emailVerified) {
         return null;
     }
 
     const actionsNeeded: string[] = [];
     if (!actor.emailVerified) {
-        actionsNeeded.push(`bind and verify your @${universityDomain} email`);
+        actionsNeeded.push("bind and verify your @hnu.edu.ph email");
     }
     if (actor.mustChangePassword) {
         actionsNeeded.push("replace your default password");

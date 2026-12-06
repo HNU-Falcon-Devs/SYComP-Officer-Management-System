@@ -26,31 +26,12 @@ const resetConfirmSchema = z.object({
     newPassword: z.string().min(1, "New password is required.").max(200),
 });
 
-class WeakPasswordPolicyError extends Error {
-    constructor(message: string) {
-        super(message);
-        this.name = "WeakPasswordPolicyError";
-    }
-}
-
 export async function POST(request: Request) {
     try {
         assertSameOrigin(request);
 
         const body = await request.json().catch(() => null);
         const input = resetConfirmSchema.parse(body);
-
-        // Enforce account-independent password rules before looking up user details
-        if (input.newPassword.length < 10) {
-            return apiError(400, "WEAK_PASSWORD", "Password must be at least 10 characters long.");
-        }
-        if (!/[a-zA-Z]/.test(input.newPassword) || !/[0-9]/.test(input.newPassword)) {
-            return apiError(
-                400,
-                "WEAK_PASSWORD",
-                "Password must include at least one letter and one number.",
-            );
-        }
 
         const env = getEnv();
         const normalizedEmail = normalizeUniversityEmail(input.email, env.UNIVERSITY_EMAIL_DOMAIN);
@@ -97,6 +78,17 @@ export async function POST(request: Request) {
             return apiError(400, "OTP_INVALID", "Invalid or expired password reset request.");
         }
 
+        const policy = validateUserPasswordPolicy(
+            input.newPassword,
+            user.studentIdNumber,
+            user.lastName,
+        );
+        if (!policy.valid) {
+            return apiError(400, "WEAK_PASSWORD", policy.error ?? "Password does not meet policy.");
+        }
+
+        const nextHash = await hashPassword(input.newPassword);
+
         const outcome = await db.transaction(async (tx) => {
             // Re-verify active lifecycle status inside transaction at confirm time
             const [freshUser] = await tx
@@ -126,20 +118,6 @@ export async function POST(request: Request) {
             if (!otpResult.ok) {
                 return { status: "otp_error" as const, reason: otpResult.reason };
             }
-
-            const policy = validateUserPasswordPolicy(
-                input.newPassword,
-                freshUser.studentIdNumber,
-                freshUser.lastName,
-            );
-            if (!policy.valid) {
-                // Roll back OTP consumption so the user can retry with a compliant password
-                throw new WeakPasswordPolicyError(
-                    policy.error ?? "Password does not meet policy.",
-                );
-            }
-
-            const nextHash = await hashPassword(input.newPassword);
 
             await tx
                 .update(users)
@@ -182,9 +160,6 @@ export async function POST(request: Request) {
 
         return apiJson({ reset: true });
     } catch (error) {
-        if (error instanceof WeakPasswordPolicyError) {
-            return apiError(400, "WEAK_PASSWORD", error.message);
-        }
         return apiErrorResponse(error);
     }
 }

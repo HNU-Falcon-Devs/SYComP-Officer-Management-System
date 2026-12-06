@@ -1,17 +1,15 @@
 "use client";
 
 import { useEffect, useState, type FormEvent } from "react";
-import { ShieldAlert, X } from "lucide-react";
+import { AlertCircle, ShieldAlert, X } from "lucide-react";
 import { toast } from "sonner";
 import type { SystemRole } from "@/config/permissions";
 import { ROUTES } from "@/config/routes";
-import { apiFetch } from "@/lib/api-client";
 import {
     isoToManilaDateTimeLocal,
     manilaDateTimeLocalToIso,
     type MeetingDetailDto,
 } from "@/app/api/meetings/_lib/validation";
-import { ErrorAlert } from "@/components/shared/error-alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { MeetingRichTextEditor } from "./meeting-rich-text-editor";
@@ -98,10 +96,9 @@ function MeetingFormDialogBody({
                 : ROUTES.api.meetings;
             const method = isEdit ? "PATCH" : "POST";
 
-            const res = await apiFetch<{ meeting: MeetingDetailDto }>(url, {
+            const res = await fetch(url, {
                 method,
                 headers: { "Content-Type": "application/json" },
-                fallbackError: "Failed to save officer meeting.",
                 body: JSON.stringify({
                     title: title.trim(),
                     scheduledStartAt: startIso,
@@ -113,12 +110,17 @@ function MeetingFormDialogBody({
                         : {}),
                 }),
             });
-            if (!res.ok || !res.data.meeting) {
-                setErrorMsg(res.ok ? "Failed to save officer meeting." : res.message);
+
+            const payload = (await res.json()) as {
+                data?: { meeting: MeetingDetailDto };
+                error?: { message?: string };
+            };
+            if (!res.ok || !payload.data?.meeting) {
+                setErrorMsg(payload.error?.message ?? "Failed to save officer meeting.");
                 return;
             }
             toast.success(isEdit ? "Officer meeting updated." : "Officer meeting scheduled.");
-            onSuccess(res.data.meeting);
+            onSuccess(payload.data.meeting);
         } finally {
             setSaving(false);
         }
@@ -156,7 +158,16 @@ function MeetingFormDialogBody({
                     </Button>
                 </div>
 
-                <ErrorAlert message={errorMsg} className="mt-4" />
+                {errorMsg ? (
+                    <div
+                        role="alert"
+                        aria-live="polite"
+                        className="mt-4 flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm font-medium text-destructive"
+                    >
+                        <AlertCircle className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                        <span>{errorMsg}</span>
+                    </div>
+                ) : null}
 
                 <form onSubmit={handleSubmit} className="mt-4 flex flex-col gap-4">
                     <div className="flex flex-col gap-1.5">

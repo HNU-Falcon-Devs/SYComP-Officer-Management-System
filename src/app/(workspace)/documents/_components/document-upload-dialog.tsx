@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from "react";
 import {
+    AlertCircle,
     FileUp,
     FolderTree,
     Link2,
@@ -12,31 +13,13 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { ROUTES } from "@/config/routes";
-import { apiFetch } from "@/lib/api-client";
 import {
     ACCEPT_INPUT_ATTR,
     ACCEPTED_FILE_EXTENSIONS,
-    ALLOWED_UPLOAD_EXTENSION_MIMES,
-    extractFileExtension,
     resolveDriveFolderPath,
     validateExternalDriveUrl,
     validateUploadFileDescriptor,
 } from "@/lib/drive/classifier";
-import { ErrorAlert } from "@/components/shared/error-alert";
-
-function resolveUploadMimeType(file: File): string {
-    if (file.type) {
-        return file.type;
-    }
-    const ext = extractFileExtension(file.name);
-    if (ext) {
-        const mapped = ALLOWED_UPLOAD_EXTENSION_MIMES[ext];
-        if (mapped && mapped.length > 0) {
-            return mapped[0];
-        }
-    }
-    return "application/octet-stream";
-}
 import {
     DOCUMENT_INITIAL_STATUSES,
     formatFileSizeBytes,
@@ -183,7 +166,7 @@ function DocumentUploadDialogBody({
         }
         const check = validateUploadFileDescriptor({
             filename: file.name,
-            mimeType: resolveUploadMimeType(file),
+            mimeType: file.type || "application/octet-stream",
             fileSizeBytes: file.size,
             maxUploadSizeBytes,
         });
@@ -231,29 +214,29 @@ function DocumentUploadDialogBody({
             }
             setPhase("finalize");
             try {
-                const res = await apiFetch<{ document: DocumentDto }>(
-                    `${ROUTES.api.documents}/external`,
-                    {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        fallbackError: "Failed to link Google Drive URL.",
-                        body: JSON.stringify({
-                            title: title.trim(),
-                            documentTypeId: selectedDocType.id,
-                            eventId: effectiveEvent?.id,
-                            meetingId: lockedMeeting?.id,
-                            isProposalAttachment: Boolean(effectiveEvent && isProposalAttachment),
-                            initialStatus,
-                            webViewLink: urlCheck.normalizedUrl,
-                        }),
-                    },
-                );
-                if (!res.ok || !res.data.document) {
-                    setErrorMsg(res.ok ? "Failed to link Google Drive URL." : res.message);
+                const res = await fetch(`${ROUTES.api.documents}/external`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        title: title.trim(),
+                        documentTypeId: selectedDocType.id,
+                        eventId: effectiveEvent?.id,
+                        meetingId: lockedMeeting?.id,
+                        isProposalAttachment: Boolean(effectiveEvent && isProposalAttachment),
+                        initialStatus,
+                        webViewLink: urlCheck.normalizedUrl,
+                    }),
+                });
+                const payload = (await res.json()) as {
+                    data?: { document: DocumentDto };
+                    error?: { message?: string };
+                };
+                if (!res.ok || !payload.data?.document) {
+                    setErrorMsg(payload.error?.message ?? "Failed to link Google Drive URL.");
                     return;
                 }
                 toast.success("Google Drive link registered.");
-                onSuccess(res.data.document);
+                onSuccess(payload.data.document);
             } catch {
                 setErrorMsg("Network error while registering Google Drive link. Please try again.");
             } finally {
@@ -269,7 +252,7 @@ function DocumentUploadDialogBody({
 
         const fileCheck = validateUploadFileDescriptor({
             filename: selectedFile.name,
-            mimeType: resolveUploadMimeType(selectedFile),
+            mimeType: selectedFile.type || "application/octet-stream",
             fileSizeBytes: selectedFile.size,
             maxUploadSizeBytes,
         });
@@ -280,13 +263,9 @@ function DocumentUploadDialogBody({
 
         try {
             setPhase("init");
-            const initRes = await apiFetch<{
-                uploadUrl: string;
-                uploadIntentToken: string;
-            }>(`${ROUTES.api.documents}/upload-init`, {
+            const initRes = await fetch(`${ROUTES.api.documents}/upload-init`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                fallbackError: "Failed to initialize Drive upload.",
                 body: JSON.stringify({
                     title: title.trim(),
                     documentTypeId: selectedDocType.id,
@@ -299,13 +278,21 @@ function DocumentUploadDialogBody({
                     fileSizeBytes: selectedFile.size,
                 }),
             });
-            if (!initRes.ok) {
-                setErrorMsg(initRes.message);
+
+            const initPayload = (await initRes.json()) as {
+                data?: {
+                    uploadUrl: string;
+                    uploadIntentToken: string;
+                };
+                error?: { message?: string };
+            };
+            if (!initRes.ok || !initPayload.data) {
+                setErrorMsg(initPayload.error?.message ?? "Failed to initialize Drive upload.");
                 return;
             }
 
             setPhase("uploading");
-            const putRes = await fetch(initRes.data.uploadUrl, {
+            const putRes = await fetch(initPayload.data.uploadUrl, {
                 method: "PUT",
                 headers: {
                     "Content-Type": fileCheck.canonicalMimeType,
@@ -326,27 +313,25 @@ function DocumentUploadDialogBody({
             }
 
             setPhase("finalize");
-            const finalizeRes = await apiFetch<{ document: DocumentDto }>(
-                `${ROUTES.api.documents}/upload-finalize`,
-                {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    fallbackError: "Failed to finalize document upload.",
-                    body: JSON.stringify({
-                        driveFileId,
-                        uploadIntentToken: initRes.data.uploadIntentToken,
-                    }),
-                },
-            );
-            if (!finalizeRes.ok || !finalizeRes.data.document) {
-                setErrorMsg(
-                    finalizeRes.ok ? "Failed to finalize document upload." : finalizeRes.message,
-                );
+            const finalizeRes = await fetch(`${ROUTES.api.documents}/upload-finalize`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    driveFileId,
+                    uploadIntentToken: initPayload.data.uploadIntentToken,
+                }),
+            });
+            const finalizePayload = (await finalizeRes.json()) as {
+                data?: { document: DocumentDto };
+                error?: { message?: string };
+            };
+            if (!finalizeRes.ok || !finalizePayload.data?.document) {
+                setErrorMsg(finalizePayload.error?.message ?? "Failed to finalize document upload.");
                 return;
             }
 
             toast.success("Document uploaded and classified in Google Drive.");
-            onSuccess(finalizeRes.data.document);
+            onSuccess(finalizePayload.data.document);
         } catch {
             setErrorMsg("Network error during upload. Check your connection and try again.");
         } finally {
@@ -428,7 +413,16 @@ function DocumentUploadDialogBody({
                     </button>
                 </div>
 
-                <ErrorAlert message={errorMsg} className="mt-4" />
+                {errorMsg ? (
+                    <div
+                        role="alert"
+                        aria-live="polite"
+                        className="mt-4 flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm font-medium text-destructive"
+                    >
+                        <AlertCircle className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                        <span>{errorMsg}</span>
+                    </div>
+                ) : null}
 
                 <form onSubmit={handleSubmit} className="mt-4 flex flex-col gap-4">
                     <div className="flex flex-col gap-1.5">
