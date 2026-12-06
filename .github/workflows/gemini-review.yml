@@ -1,116 +1,299 @@
-name: '🔎 Gemini Review'
+name: Gemini PR Review
 
 on:
-  workflow_call:
-    inputs:
-      additional_context:
-        type: 'string'
-        description: 'Any additional context from the request'
-        required: false
+  workflow_run:
+    workflows: ["Validation"]
+    types: [completed]
+  issue_comment:
+    types: [created]
+
+permissions: {}
 
 concurrency:
-  group: '${{ github.workflow }}-review-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number }}'
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_sha || github.event.issue.number || github.ref }}
   cancel-in-progress: true
 
 defaults:
   run:
-    shell: 'bash'
+    shell: bash
 
 jobs:
   review:
-    runs-on: 'ubuntu-latest'
-    timeout-minutes: 7
+    name: PR Code Review
+    if: >-
+      vars.ENABLE_GEMINI_PR_REVIEW == 'true' && (
+        (
+          github.event_name == 'workflow_run' &&
+          github.event.workflow_run.event == 'pull_request' &&
+          github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.head_repository.full_name == github.repository
+        ) || (
+          github.event_name == 'issue_comment' &&
+          github.event.issue.pull_request != null &&
+          github.event.sender.type == 'User' &&
+          startsWith(github.event.comment.body, '@gemini-cli /review') &&
+          contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+        )
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
-      contents: 'read'
-      id-token: 'write'
-      issues: 'write'
-      pull-requests: 'write'
+      contents: read
+      pull-requests: write
+
     steps:
-      - name: 'Mint identity token'
-        id: 'mint_identity_token'
-        if: |-
-          ${{ vars.APP_ID }}
-        uses: 'actions/create-github-app-token@29824e69f54612133e76f7eaac726eef6c875baf' # ratchet:actions/create-github-app-token@v2
-        with:
-          app-id: '${{ vars.APP_ID }}'
-          private-key: '${{ secrets.APP_PRIVATE_KEY }}'
-          permission-contents: 'read'
-          permission-issues: 'write'
-          permission-pull-requests: 'write'
-
-      - name: 'Checkout repository'
-        uses: 'actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8' # ratchet:actions/checkout@v6
-
-      - name: 'Run Gemini pull request review'
-        uses: 'google-github-actions/run-gemini-cli@v0' # ratchet:exclude
-        id: 'gemini_pr_review'
+      - name: Check Gemini API key
+        id: check_secret
         env:
-          GITHUB_TOKEN: '${{ steps.mint_identity_token.outputs.token || secrets.GITHUB_TOKEN || github.token }}'
-          ISSUE_TITLE: '${{ github.event.pull_request.title || github.event.issue.title }}'
-          ISSUE_BODY: '${{ github.event.pull_request.body || github.event.issue.body }}'
-          PULL_REQUEST_NUMBER: '${{ github.event.pull_request.number || github.event.issue.number }}'
-          REPOSITORY: '${{ github.repository }}'
-          ADDITIONAL_CONTEXT: '${{ inputs.additional_context }}'
-          GEMINI_API_KEY: '${{ secrets.GEMINI_API_KEY }}'
+          HAS_GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY != '' }}
+        run: |
+          if [[ "${HAS_GEMINI_API_KEY}" == "true" ]]; then
+            echo "configured=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "configured=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice title=Gemini PR Review skipped::GEMINI_API_KEY secret is not configured."
+          fi
+
+      - name: Preflight PR snapshot and freshness
+        id: preflight
+        if: steps.check_secret.outputs.configured == 'true'
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         with:
-          gcp_location: '${{ vars.GOOGLE_CLOUD_LOCATION }}'
-          gcp_project_id: '${{ vars.GOOGLE_CLOUD_PROJECT }}'
-          gcp_service_account: '${{ vars.SERVICE_ACCOUNT_EMAIL }}'
-          gcp_workload_identity_provider: '${{ vars.GCP_WIF_PROVIDER }}'
-          gemini_api_key: '${{ secrets.GEMINI_API_KEY }}'
-          gemini_cli_version: '${{ vars.GEMINI_CLI_VERSION }}'
-          gemini_debug: '${{ fromJSON(vars.GEMINI_DEBUG || vars.ACTIONS_STEP_DEBUG || false) }}'
-          gemini_model: '${{ vars.GEMINI_MODEL }}'
-          google_api_key: '${{ secrets.GOOGLE_API_KEY }}'
-          use_gemini_code_assist: '${{ vars.GOOGLE_GENAI_USE_GCA }}'
-          use_vertex_ai: '${{ vars.GOOGLE_GENAI_USE_VERTEXAI }}'
-          upload_artifacts: '${{ vars.UPLOAD_ARTIFACTS }}'
-          workflow_name: 'gemini-review'
-          # Explicitly set the PR number to handle `issue_comment` triggers (which GitHub treats as issues, not PRs)
-          github_pr_number: '${{ github.event.pull_request.number }}'
-          settings: |-
-            {
-              "model": {
-                "maxSessionTurns": 25
-              },
-              "telemetry": {
-                "enabled": true,
-                "target": "local",
-                "outfile": ".gemini/telemetry.log"
-              },
-              "mcpServers": {
-                "github": {
-                  "command": "docker",
-                  "args": [
-                    "run",
-                    "-i",
-                    "--rm",
-                    "-e",
-                    "GITHUB_PERSONAL_ACCESS_TOKEN",
-                    "ghcr.io/github/github-mcp-server:v0.27.0"
-                  ],
-                  "includeTools": [
-                    "add_comment_to_pending_review",
-                    "pull_request_read",
-                    "pull_request_review_write"
-                  ],
-                  "env": {
-                    "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}"
-                  }
-                }
-              },
-              "tools": {
-                "core": [
-                  "run_shell_command(cat)",
-                  "run_shell_command(echo)",
-                  "run_shell_command(grep)",
-                  "run_shell_command(head)",
-                  "run_shell_command(tail)"
-                ]
+          script: |
+            const { owner, repo } = context.repo;
+            const fullRepo = `${owner}/${repo}`;
+            const failClosed = (reason) => {
+              core.notice(`Gemini PR Review skipped: ${reason}`);
+              core.setOutput('should_run', 'false');
+            };
+
+            let pullNumber = null;
+            let expectedHeadSha = null;
+
+            if (context.eventName === 'issue_comment') {
+              if (!context.payload.issue?.pull_request) {
+                return failClosed('Comment is not on a pull request.');
+              }
+              pullNumber = context.payload.issue.number;
+            } else if (context.eventName === 'workflow_run') {
+              const run = context.payload.workflow_run;
+              expectedHeadSha = run?.head_sha || null;
+              if (!expectedHeadSha) {
+                return failClosed('Missing workflow_run head_sha.');
+              }
+
+              const eventPrs = Array.isArray(run.pull_requests) ? run.pull_requests : [];
+              const matchingEventPrs = eventPrs.filter(
+                (pr) => pr?.head?.sha === expectedHeadSha && pr?.head?.repo?.url?.endsWith(`/${fullRepo}`)
+              );
+
+              let candidates = matchingEventPrs.map((pr) => pr.number);
+              if (candidates.length === 0) {
+                const openPrs = await github.paginate(github.rest.pulls.list, {
+                  owner,
+                  repo,
+                  state: 'open',
+                  per_page: 100,
+                });
+                candidates = openPrs
+                  .filter((pr) => pr.head?.sha === expectedHeadSha && pr.head?.repo?.full_name === fullRepo)
+                  .map((pr) => pr.number);
+              }
+
+              const uniqueCandidates = [...new Set(candidates)];
+              if (uniqueCandidates.length !== 1) {
+                return failClosed(`Expected 1 matching same-repo PR for head ${expectedHeadSha}, found ${uniqueCandidates.length}.`);
+              }
+              pullNumber = uniqueCandidates[0];
+            } else {
+              return failClosed(`Unsupported event: ${context.eventName}`);
+            }
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: pullNumber,
+            });
+
+            if (pr.state !== 'open') {
+              return failClosed(`PR #${pullNumber} is not open (${pr.state}).`);
+            }
+            if (pr.draft) {
+              return failClosed(`PR #${pullNumber} is a draft.`);
+            }
+            if (pr.head?.repo?.full_name !== fullRepo) {
+              return failClosed(`PR #${pullNumber} is from an external repository.`);
+            }
+            if (expectedHeadSha && pr.head?.sha !== expectedHeadSha) {
+              return failClosed(`PR #${pullNumber} head moved (${expectedHeadSha} -> ${pr.head?.sha}).`);
+            }
+
+            const baseSha = pr.base?.sha;
+            const headSha = pr.head?.sha;
+            if (!baseSha || !headSha) {
+              return failClosed(`PR #${pullNumber} is missing base or head SHA.`);
+            }
+
+            if (context.eventName === 'workflow_run') {
+              const marker = `<!-- sycomp-gemini-review:base=${baseSha}:head=${headSha} -->`;
+              const reviews = await github.paginate(github.rest.pulls.listReviews, {
+                owner,
+                repo,
+                pull_number: pullNumber,
+                per_page: 100,
+              });
+              if (reviews.some((r) => typeof r.body === 'string' && r.body.includes(marker))) {
+                return failClosed(`PR #${pullNumber} snapshot ${baseSha.slice(0, 7)}..${headSha.slice(0, 7)} already reviewed.`);
               }
             }
-          extensions: |
-            [
-              "https://github.com/gemini-cli-extensions/code-review"
-            ]
-          prompt: '/pr-code-review'
+
+            core.setOutput('should_run', 'true');
+            core.setOutput('pr_number', String(pullNumber));
+            core.setOutput('base_sha', baseSha);
+            core.setOutput('head_sha', headSha);
+
+      - name: Checkout trusted default branch
+        if: steps.preflight.outputs.should_run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        if: steps.preflight.outputs.should_run == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Install pinned Gemini CLI
+        if: steps.preflight.outputs.should_run == 'true'
+        env:
+          GEMINI_CLI_VERSION: ${{ vars.GEMINI_CLI_VERSION || '0.72.0' }}
+        run: npm install --silent --no-audit --global "@google/gemini-cli@${GEMINI_CLI_VERSION}"
+
+      - name: Run Gemini PR review
+        if: steps.preflight.outputs.should_run == 'true'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.preflight.outputs.pr_number }}
+          BASE_SHA: ${{ steps.preflight.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
+          PRIVATE_SECURITY_REPO: ${{ secrets.PRIVATE_SECURITY_REPO }}
+          PRIVATE_SECURITY_REPO_TOKEN: ${{ secrets.PRIVATE_SECURITY_REPO_TOKEN }}
+        run: |
+          rm -rf .gemini "${RUNNER_TEMP}/gemini-review" "${RUNNER_TEMP}/bin"
+          mkdir -p "${RUNNER_TEMP}/gemini-review" "${RUNNER_TEMP}/bin" ".gemini/commands"
+
+          cat <<'EOF' > "${RUNNER_TEMP}/bin/gh-security-issue"
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          TITLE=""
+          PR_VAL="${PR_NUMBER:-}"
+          HEAD_VAL="${HEAD_SHA:-}"
+
+          while [[ $# -gt 0 ]]; do
+            case "$1" in
+              --title)
+                TITLE="${2:-}"
+                shift 2
+                ;;
+              --pr)
+                PR_VAL="${2:-}"
+                shift 2
+                ;;
+              --head)
+                HEAD_VAL="${2:-}"
+                shift 2
+                ;;
+              *)
+                echo "Unknown argument: $1" >&2
+                exit 2
+                ;;
+            esac
+          done
+
+          if [[ -z "${TITLE}" || -z "${PR_VAL}" || -z "${HEAD_VAL}" ]]; then
+            echo "Missing required --title, --pr, or --head." >&2
+            exit 2
+          fi
+
+          BODY_INPUT="$(cat)"
+          if [[ -z "${BODY_INPUT}" ]]; then
+            echo "Empty issue body on stdin." >&2
+            exit 2
+          fi
+
+          if [[ -z "${PRIVATE_SECURITY_REPO:-}" || -z "${PRIVATE_SECURITY_REPO_TOKEN:-}" ]]; then
+            echo "Private security destination not configured; skipped."
+            exit 0
+          fi
+
+          MARKER="<!-- sycomp-sec:pr=${PR_VAL}:head=${HEAD_VAL} -->"
+          export GH_TOKEN="${PRIVATE_SECURITY_REPO_TOKEN}"
+
+          EXISTING_COUNT="$(gh issue list \
+            --repo "${PRIVATE_SECURITY_REPO}" \
+            --state open \
+            --search "sycomp-sec:pr=${PR_VAL}:head=${HEAD_VAL} in:body" \
+            --json number \
+            --jq 'length')"
+
+          if [[ "${EXISTING_COUNT}" -ge 1 ]]; then
+            echo "Private security issue already recorded for this snapshot."
+            exit 0
+          fi
+
+          FULL_BODY="${BODY_INPUT}"$'\n\n'"${MARKER}"
+          gh issue create \
+            --repo "${PRIVATE_SECURITY_REPO}" \
+            --title "${TITLE}" \
+            --body "${FULL_BODY}" >/dev/null
+
+          echo "Private security issue recorded."
+          EOF
+          chmod 700 "${RUNNER_TEMP}/bin/gh-security-issue"
+          export PATH="${RUNNER_TEMP}/bin:${PATH}"
+
+          cp .github/commands/gemini-review.toml .gemini/commands/gemini-review.toml
+
+          cat <<'EOF' > .gemini/settings.json
+          {
+            "model": {
+              "maxSessionTurns": 20
+            },
+            "telemetry": {
+              "enabled": false
+            },
+            "mcpServers": {},
+            "tools": {
+              "core": [
+                "run_shell_command(gh)",
+                "run_shell_command(gh-security-issue)"
+              ]
+            }
+          }
+          EOF
+
+          CMD=(gemini)
+          if [[ -n "${GEMINI_MODEL:-}" ]]; then
+            CMD+=(-m "${GEMINI_MODEL}")
+          fi
+          CMD+=(--yolo --prompt "/gemini-review repository=${REPOSITORY} pr_number=${PR_NUMBER} base_sha=${BASE_SHA} head_sha=${HEAD_SHA}" --output-format json)
+
+          set +e
+          "${CMD[@]}" > "${RUNNER_TEMP}/gemini-review/stdout.json" 2> "${RUNNER_TEMP}/gemini-review/stderr.log"
+          EXIT_CODE=$?
+          set -e
+
+          if [[ "${EXIT_CODE}" -ne 0 ]]; then
+            echo "::error::Gemini PR review execution failed with exit code ${EXIT_CODE}."
+            exit "${EXIT_CODE}"
+          fi
+
+      - name: Cleanup temporary files
+        if: always()
+        run: rm -rf .gemini "${RUNNER_TEMP}/gemini-review" "${RUNNER_TEMP}/bin"
