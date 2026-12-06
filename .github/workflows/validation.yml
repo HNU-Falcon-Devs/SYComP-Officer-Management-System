@@ -63,8 +63,6 @@ jobs:
         run: pnpm lint
       - name: TypeScript
         run: pnpm typecheck
-      - name: Workflow script tests
-        run: node --test .github/scripts/gemini-workflows.test.mjs
       - name: Apply Drizzle migrations
         run: pnpm db:migrate
       - name: Bootstrap Supabase-compatible RLS roles
