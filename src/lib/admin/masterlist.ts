@@ -11,6 +11,7 @@ import { formatCsvRow } from "@/lib/security/csv-safe";
 
 export const MAX_MASTERLIST_BYTES = 5 * 1024 * 1024;
 export const MAX_MASTERLIST_ROWS = 2_000;
+export const MAX_NEW_USERS_PER_COMMIT_BATCH = 120;
 const MAX_XLSX_SHARED_STRINGS = MAX_MASTERLIST_ROWS * 20;
 
 const FORMULA_PREFIX = /^[=+\-@\t\r]/;

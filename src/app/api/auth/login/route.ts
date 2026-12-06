@@ -28,6 +28,7 @@ const loginSchema = z.object({
 });
 
 const FIFTEEN_MINUTES_MS = 15 * 60 * 1000;
+const IP_FAILED_LOGIN_LIMIT = 40;
 
 export async function POST(request: Request) {
     try {
@@ -39,24 +40,25 @@ export async function POST(request: Request) {
         const db = getDb();
         const now = new Date();
         const ip = getClientIp(request);
+        const ipRateKey = `login:ip:${ip}`;
         const normalizedId = input.studentIdNumber.trim().toLowerCase();
         const idRateKey = `login:id:${normalizedId}`;
 
-        const ipLimit = await consumeRateLimit(db, {
-            key: `login:ip:${ip}`,
-            limit: 10,
-            windowMs: FIFTEEN_MINUTES_MS,
-            now,
-        });
-        if (!ipLimit.allowed) {
+        const [ipBucket] = await db
+            .select()
+            .from(rateLimitBuckets)
+            .where(eq(rateLimitBuckets.key, ipRateKey))
+            .limit(1);
+
+        if (ipBucket && ipBucket.count >= IP_FAILED_LOGIN_LIMIT && ipBucket.windowExpiresAt > now) {
             const retrySeconds = Math.max(
                 1,
-                Math.ceil((ipLimit.resetAt.getTime() - now.getTime()) / 1000),
+                Math.ceil((ipBucket.windowExpiresAt.getTime() - now.getTime()) / 1000),
             );
             return apiError(
                 429,
                 "RATE_LIMITED",
-                "Too many login attempts from this network. Try again shortly.",
+                "Too many failed login attempts from this network. Try again shortly.",
                 undefined,
                 { "Retry-After": String(retrySeconds) },
             );
@@ -90,12 +92,20 @@ export async function POST(request: Request) {
 
         const passwordValid = await verifyPasswordOrDummy(input.password, user?.passwordHash);
         if (!user || !passwordValid) {
-            await consumeRateLimit(db, {
-                key: idRateKey,
-                limit: 5,
-                windowMs: FIFTEEN_MINUTES_MS,
-                now,
-            });
+            await Promise.all([
+                consumeRateLimit(db, {
+                    key: idRateKey,
+                    limit: 5,
+                    windowMs: FIFTEEN_MINUTES_MS,
+                    now,
+                }),
+                consumeRateLimit(db, {
+                    key: ipRateKey,
+                    limit: IP_FAILED_LOGIN_LIMIT,
+                    windowMs: FIFTEEN_MINUTES_MS,
+                    now,
+                }),
+            ]);
             return apiError(401, "INVALID_CREDENTIALS", "Invalid Student ID or password.");
         }
 

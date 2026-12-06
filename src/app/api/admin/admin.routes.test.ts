@@ -559,6 +559,83 @@ describe.skipIf(!directUrl)("M2A admin Terms, Masterlist, and Directory routes (
         }
     });
 
+    it("rejects commit batches exceeding 120 new users with 400 BATCH_LIMIT_EXCEEDED and commits split batches cleanly", async () => {
+        const superAdmin = await createTestUser("SUPER_ADMIN");
+        await signInAs(superAdmin);
+
+        const prefix = randomUUID().slice(0, 4).toUpperCase();
+        const csvLines = ["student_id_number,first_name,last_name"];
+        for (let i = 1; i <= 125; i++) {
+            csvLines.push(`MBAT-${prefix}-${String(i).padStart(3, "0")},Batch${i},Member`);
+        }
+
+        const file = new File([csvLines.join("\n")], "batch125.csv", { type: "text/csv" });
+        const formData = new FormData();
+        formData.append("file", file);
+
+        const prevRes = await previewPost(
+            makeRequest("/api/admin/masterlist/preview", "POST", formData),
+        );
+        expect(prevRes.status).toBe(200);
+        const prevBody = await prevRes.json();
+        expect(prevBody.data.preview.toCreate).toHaveLength(125);
+
+        // Single commit with >120 new users must fail cleanly
+        const oversizedRes = await commitPost(
+            makeRequest("/api/admin/masterlist/commit", "POST", {
+                sourceFilename: "batch125.csv",
+                rows: prevBody.data.parsedRows,
+                flagMissingAsNeedsReview: false,
+            }),
+        );
+        expect(oversizedRes.status).toBe(400);
+        expect(await oversizedRes.json()).toMatchObject({
+            error: { code: "BATCH_LIMIT_EXCEEDED" },
+        });
+
+        // Split cleanly into 100 new users + final full-roster commit (25 remaining new users)
+        const batch1Res = await commitPost(
+            makeRequest("/api/admin/masterlist/commit", "POST", {
+                sourceFilename: "batch125.csv (batch 1/2)",
+                rows: prevBody.data.parsedRows.slice(0, 100),
+                flagMissingAsNeedsReview: false,
+            }),
+        );
+        expect(batch1Res.status).toBe(201);
+        const batch1Body = await batch1Res.json();
+        createdImportIds.push(batch1Body.data.importRecord.id);
+        expect(batch1Body.data.importRecord.createdCount).toBe(100);
+
+        const batch2Res = await commitPost(
+            makeRequest("/api/admin/masterlist/commit", "POST", {
+                sourceFilename: "batch125.csv",
+                rows: prevBody.data.parsedRows,
+                flagMissingAsNeedsReview: false,
+            }),
+        );
+        expect(batch2Res.status).toBe(201);
+        const batch2Body = await batch2Res.json();
+        createdImportIds.push(batch2Body.data.importRecord.id);
+        expect(batch2Body.data.importRecord.createdCount).toBe(25);
+        expect(batch2Body.data.importRecord.skippedExistingCount).toBe(100);
+
+        const batchUsers = await conn.db
+            .select({ id: users.id })
+            .from(users)
+            .where(
+                inArray(
+                    users.studentIdNumber,
+                    prevBody.data.preview.toCreate.map(
+                        (r: { studentIdNumber: string }) => r.studentIdNumber,
+                    ),
+                ),
+            );
+        expect(batchUsers).toHaveLength(125);
+        for (const u of batchUsers) {
+            createdUserIds.push(u.id);
+        }
+    });
+
     it("enforces soft-disable revocation (AC-08), last-SUPER_ADMIN guard (409), admin reset, and safe directory export", async () => {
         const superAdmin = await createTestUser("SUPER_ADMIN");
         const officer = await createTestUser("OFFICER");

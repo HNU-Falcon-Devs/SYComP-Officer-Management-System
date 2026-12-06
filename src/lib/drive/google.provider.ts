@@ -12,6 +12,7 @@ const OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const DRIVE_API_BASE = "https://www.googleapis.com/drive/v3";
 const DRIVE_UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3";
 const FOLDER_MIME_TYPE = "application/vnd.google-apps.folder";
+const DRIVE_FETCH_TIMEOUT_MS = 8_000;
 
 export interface GoogleDriveProviderConfig {
     clientId: string;
@@ -19,10 +20,18 @@ export interface GoogleDriveProviderConfig {
     refreshToken: string;
     rootFolderId: string;
     fetchFn?: typeof fetch;
+    timeoutMs?: number;
 }
 
 function escapeDriveQueryLiteral(value: string): string {
     return value.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+}
+
+function isTimeoutOrAbortError(error: unknown): boolean {
+    return (
+        error instanceof Error &&
+        (error.name === "TimeoutError" || error.name === "AbortError")
+    );
 }
 
 export class GoogleDriveProvider implements DriveProvider {
@@ -33,6 +42,7 @@ export class GoogleDriveProvider implements DriveProvider {
     private readonly clientSecret: string;
     private readonly refreshToken: string;
     private readonly fetchFn: typeof fetch;
+    private readonly timeoutMs: number;
     private cachedAccessToken: string | null = null;
     private tokenExpiresAtMs = 0;
 
@@ -42,6 +52,27 @@ export class GoogleDriveProvider implements DriveProvider {
         this.refreshToken = config.refreshToken;
         this.rootFolderId = config.rootFolderId;
         this.fetchFn = config.fetchFn ?? fetch;
+        this.timeoutMs = config.timeoutMs ?? DRIVE_FETCH_TIMEOUT_MS;
+    }
+
+    private async fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+        const timeoutSignal = AbortSignal.timeout(this.timeoutMs);
+        const signal = init.signal
+            ? AbortSignal.any([init.signal, timeoutSignal])
+            : timeoutSignal;
+
+        try {
+            return await this.fetchFn(url, { ...init, signal });
+        } catch (error) {
+            if (isTimeoutOrAbortError(error)) {
+                throw new DriveServiceError(
+                    504,
+                    "DRIVE_TIMEOUT",
+                    "Google Drive request timed out. Please try again.",
+                );
+            }
+            throw error;
+        }
     }
 
     private async getAccessToken(): Promise<string> {
@@ -57,7 +88,7 @@ export class GoogleDriveProvider implements DriveProvider {
             grant_type: "refresh_token",
         });
 
-        const res = await this.fetchFn(OAUTH_TOKEN_URL, {
+        const res = await this.fetchWithTimeout(OAUTH_TOKEN_URL, {
             method: "POST",
             headers: { "Content-Type": "application/x-www-form-urlencoded" },
             body: body.toString(),
@@ -94,7 +125,7 @@ export class GoogleDriveProvider implements DriveProvider {
         const token = await this.getAccessToken();
         const headers = new Headers(init.headers);
         headers.set("Authorization", `Bearer ${token}`);
-        return this.fetchFn(url, { ...init, headers });
+        return this.fetchWithTimeout(url, { ...init, headers });
     }
 
     async verifyFolder(folderId: string): Promise<boolean> {

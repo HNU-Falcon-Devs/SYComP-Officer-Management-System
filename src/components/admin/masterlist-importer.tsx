@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import {
     AlertCircle,
@@ -13,9 +13,12 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { ROUTES } from "@/config/routes";
+import { apiFetch } from "@/lib/api-client";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+
+const NEW_USER_BATCH_SIZE = 100;
 
 export interface ImportHistoryDto {
     id: string;
@@ -27,6 +30,11 @@ export interface ImportHistoryDto {
     skippedExistingCount: number;
     flaggedReviewCount: number;
     createdAt: string;
+}
+
+interface ParsedMasterlistRowPayload {
+    studentIdNumber?: string;
+    [key: string]: unknown;
 }
 
 interface PreviewResponse {
@@ -60,7 +68,7 @@ interface PreviewResponse {
             fullName: string;
         }>;
     };
-    parsedRows: unknown[];
+    parsedRows: ParsedMasterlistRowPayload[];
 }
 
 interface MasterlistImporterProps {
@@ -82,7 +90,11 @@ export function MasterlistImporter({
     const [flagMissing, setFlagMissing] = useState(true);
     const [previewing, setPreviewing] = useState(false);
     const [committing, setCommitting] = useState(false);
+    const [commitProgress, setCommitProgress] = useState<{ current: number; total: number } | null>(
+        null,
+    );
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
+    const fileInputRef = useRef<HTMLInputElement | null>(null);
 
     async function handlePreview(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
@@ -97,21 +109,18 @@ export function MasterlistImporter({
             const formData = new FormData();
             formData.append("file", file);
 
-            const res = await fetch(`${ROUTES.api.adminMasterlist}/preview`, {
+            const res = await apiFetch<PreviewResponse>(`${ROUTES.api.adminMasterlist}/preview`, {
                 method: "POST",
                 body: formData,
+                fallbackError: "Failed to parse masterlist file.",
             });
-            const payload = (await res.json()) as {
-                data?: PreviewResponse;
-                error?: { message?: string };
-            };
-            if (!res.ok || !payload.data) {
-                setErrorMsg(payload.error?.message ?? "Failed to parse masterlist file.");
+            if (!res.ok) {
+                setErrorMsg(res.message);
                 return;
             }
-            setPreviewData(payload.data);
-            setActiveTab(payload.data.preview.warnings.length > 0 ? "warnings" : "create");
-            toast.success(`Preview ready (${payload.data.preview.totalRows} rows parsed).`);
+            setPreviewData(res.data);
+            setActiveTab(res.data.preview.warnings.length > 0 ? "warnings" : "create");
+            toast.success(`Preview ready (${res.data.preview.totalRows} rows parsed).`);
         } finally {
             setPreviewing(false);
         }
@@ -121,49 +130,101 @@ export function MasterlistImporter({
         if (!previewData) return;
         setErrorMsg(null);
         setCommitting(true);
+        setCommitProgress(null);
 
         try {
-            const res = await fetch(`${ROUTES.api.adminMasterlist}/commit`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    sourceFilename: previewData.preview.sourceFilename,
-                    rows: previewData.parsedRows,
-                    flagMissingAsNeedsReview: flagMissing,
-                }),
-            });
-            const payload = (await res.json()) as {
-                data?: {
+            const toCreateIds = new Set(
+                previewData.preview.toCreate.map((r) => r.studentIdNumber),
+            );
+            const createRows = previewData.parsedRows.filter(
+                (r) => typeof r.studentIdNumber === "string" && toCreateIds.has(r.studentIdNumber),
+            );
+
+            const chunks: ParsedMasterlistRowPayload[][] = [];
+            if (createRows.length <= NEW_USER_BATCH_SIZE) {
+                chunks.push(previewData.parsedRows);
+            } else {
+                const batchCount = Math.ceil(createRows.length / NEW_USER_BATCH_SIZE);
+                for (let i = 0; i < batchCount - 1; i += 1) {
+                    chunks.push(
+                        createRows.slice(
+                            i * NEW_USER_BATCH_SIZE,
+                            (i + 1) * NEW_USER_BATCH_SIZE,
+                        ),
+                    );
+                }
+                // Final request sends the full roster so flagMissing checks against all rows
+                chunks.push(previewData.parsedRows);
+            }
+
+            let totalCreated = 0;
+            let totalSkipped = 0;
+            let totalFlagged = 0;
+
+            for (let i = 0; i < chunks.length; i += 1) {
+                const isFinalBatch = i === chunks.length - 1;
+                if (chunks.length > 1) {
+                    setCommitProgress({ current: i + 1, total: chunks.length });
+                }
+
+                const sourceName =
+                    chunks.length > 1 && !isFinalBatch
+                        ? `${previewData.preview.sourceFilename} (batch ${i + 1}/${chunks.length})`
+                        : previewData.preview.sourceFilename;
+
+                const res = await apiFetch<{
                     importRecord: {
                         createdCount: number;
                         skippedExistingCount: number;
                         flaggedReviewCount: number;
                     };
-                };
-                error?: { message?: string };
-            };
-            if (!res.ok) {
-                setErrorMsg(payload.error?.message ?? "Masterlist commit failed.");
-                return;
+                }>(`${ROUTES.api.adminMasterlist}/commit`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    fallbackError: "Masterlist commit failed.",
+                    body: JSON.stringify({
+                        sourceFilename: sourceName,
+                        rows: chunks[i],
+                        flagMissingAsNeedsReview: isFinalBatch ? flagMissing : false,
+                    }),
+                });
+
+                if (!res.ok) {
+                    setErrorMsg(
+                        chunks.length > 1
+                            ? `Batch ${i + 1} of ${chunks.length} failed: ${res.message} Re-run Preview import before retrying remaining rows.`
+                            : res.message,
+                    );
+                    return;
+                }
+
+                totalCreated += res.data.importRecord.createdCount;
+                if (isFinalBatch) {
+                    totalSkipped = res.data.importRecord.skippedExistingCount;
+                    totalFlagged = res.data.importRecord.flaggedReviewCount;
+                }
             }
 
-            const stats = payload.data?.importRecord;
             toast.success(
-                `Masterlist committed: ${stats?.createdCount ?? 0} created, ${stats?.skippedExistingCount ?? 0} skipped, ${stats?.flaggedReviewCount ?? 0} flagged.`,
+                `Masterlist committed: ${totalCreated} created, ${totalSkipped} skipped, ${totalFlagged} flagged.`,
             );
             setPreviewData(null);
             setFile(null);
+            if (fileInputRef.current) {
+                fileInputRef.current.value = "";
+            }
 
-            const listRes = await fetch(ROUTES.api.adminMasterlist);
+            const listRes = await apiFetch<{ imports: ImportHistoryDto[] }>(
+                ROUTES.api.adminMasterlist,
+                { fallbackError: "Failed to refresh import history." },
+            );
             if (listRes.ok) {
-                const listPayload = (await listRes.json()) as {
-                    data: { imports: ImportHistoryDto[] };
-                };
-                setHistory(listPayload.data.imports);
+                setHistory(listRes.data.imports);
             }
             router.refresh();
         } finally {
             setCommitting(false);
+            setCommitProgress(null);
         }
     }
 
@@ -198,6 +259,7 @@ export function MasterlistImporter({
                     <CardContent className="flex flex-col gap-5">
                         <form onSubmit={handlePreview} className="flex flex-wrap items-center gap-3">
                             <input
+                                ref={fileInputRef}
                                 aria-label="Masterlist CSV or XLSX file"
                                 type="file"
                                 accept=".csv,.xlsx"
@@ -295,7 +357,11 @@ export function MasterlistImporter({
                                                 />
                                             )}
                                             <span>
-                                                {committing ? "Committing..." : "Commit Import"}
+                                                {committing
+                                                    ? commitProgress
+                                                        ? `Committing batch ${commitProgress.current}/${commitProgress.total}...`
+                                                        : "Committing..."
+                                                    : "Commit Import"}
                                             </span>
                                         </Button>
                                     </div>

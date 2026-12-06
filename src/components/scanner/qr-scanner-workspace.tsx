@@ -9,12 +9,12 @@ import {
     QrCode,
     RefreshCw,
     Search,
-    WifiOff,
 } from "lucide-react";
 import { toast } from "sonner";
 import type { SystemRole } from "@/config/permissions";
 import { ROUTES } from "@/config/routes";
 import { formatManilaTimestamp } from "@/lib/admin/audit-logs";
+import { apiFetch } from "@/lib/api-client";
 import {
     STUDENT_ID_REGEX,
     type AttendanceRecordDto,
@@ -92,6 +92,10 @@ export function QrScannerWorkspace({
     const scanBusyRef = useRef(false);
     const cameraOpLockRef = useRef(false);
     const unmountedRef = useRef(false);
+    const selectedCheckpointIdRef = useRef(selectedCheckpointId);
+    const isOnlineRef = useRef(isOnline);
+    const runLookupRef = useRef<(rawStudentId: string) => Promise<boolean>>(async () => false);
+    const recordsAbortRef = useRef<AbortController | null>(null);
 
     const selectedCheckpoint = checkpoints.find((c) => c.id === selectedCheckpointId) ?? null;
 
@@ -121,58 +125,78 @@ export function QrScannerWorkspace({
     }, []);
 
     useEffect(() => {
+        selectedCheckpointIdRef.current = selectedCheckpointId;
+    }, [selectedCheckpointId]);
+
+    useEffect(() => {
+        isOnlineRef.current = isOnline;
+    }, [isOnline]);
+
+    useEffect(() => {
         unmountedRef.current = false;
         return () => {
             unmountedRef.current = true;
+            recordsAbortRef.current?.abort();
             void stopCameraSafely();
         };
     }, [stopCameraSafely]);
 
-    const runLookup = useCallback(
-        async (rawStudentId: string) => {
-            if (!selectedCheckpointId) {
-                setErrorMsg("Select an OPEN checkpoint first.");
-                return false;
-            }
-            if (!isOnline) {
-                setErrorMsg("You are offline. Live verification requires an internet connection.");
-                return false;
-            }
+    const runLookup = useCallback(async (rawStudentId: string) => {
+        const activeCheckpointId = selectedCheckpointIdRef.current;
+        if (!activeCheckpointId) {
+            setErrorMsg("Select an OPEN checkpoint first.");
+            return false;
+        }
+        if (!isOnlineRef.current) {
+            setErrorMsg("You are offline. Live verification requires an internet connection.");
+            return false;
+        }
 
-            const candidate = rawStudentId.trim();
-            if (!STUDENT_ID_REGEX.test(candidate)) {
-                setErrorMsg("QR payload or Student ID does not match institutional ID format.");
+        const candidate = rawStudentId.trim();
+        if (!STUDENT_ID_REGEX.test(candidate)) {
+            setErrorMsg("QR payload or Student ID does not match institutional ID format.");
+            return false;
+        }
+
+        setErrorMsg(null);
+        setLookingUp(true);
+        try {
+            const params = new URLSearchParams({
+                checkpointId: activeCheckpointId,
+                studentId: candidate,
+            });
+            const res = await apiFetch<LookupVerificationDto>(
+                `${ROUTES.api.attendance.lookup}?${params.toString()}`,
+                { fallbackError: "Failed to verify student ID." },
+            );
+            if (unmountedRef.current) {
                 return false;
             }
-
-            setErrorMsg(null);
-            setLookingUp(true);
-            try {
-                const params = new URLSearchParams({
-                    checkpointId: selectedCheckpointId,
-                    studentId: candidate,
-                });
-                const res = await fetch(`${ROUTES.api.attendance.lookup}?${params.toString()}`);
-                const payload = (await res.json()) as {
-                    data?: LookupVerificationDto;
-                    error?: { message?: string };
-                };
-                if (!res.ok || !payload.data) {
-                    setErrorMsg(payload.error?.message ?? "Failed to verify student ID.");
-                    return false;
-                }
-                setVerification(payload.data);
-                return true;
-            } finally {
+            if (!res.ok) {
+                setErrorMsg(res.message);
+                return false;
+            }
+            setVerification(res.data);
+            return true;
+        } catch {
+            if (!unmountedRef.current) {
+                setErrorMsg("Failed to verify student ID.");
+            }
+            return false;
+        } finally {
+            if (!unmountedRef.current) {
                 setLookingUp(false);
             }
-        },
-        [isOnline, selectedCheckpointId],
-    );
+        }
+    }, []);
+
+    useEffect(() => {
+        runLookupRef.current = runLookup;
+    }, [runLookup]);
 
     const startCamera = useCallback(
         async (targetFacing: "environment" | "user") => {
-            if (cameraOpLockRef.current || !selectedCheckpointId) {
+            if (cameraOpLockRef.current || !selectedCheckpointIdRef.current) {
                 return;
             }
             cameraOpLockRef.current = true;
@@ -202,16 +226,19 @@ export function QrScannerWorkspace({
                         } catch {
                             // Ignore pause error if camera is stopping
                         }
-                        void runLookup(decodedText).then((ok) => {
-                            if (!ok && !unmountedRef.current) {
-                                scanBusyRef.current = false;
-                                try {
-                                    instance.resume();
-                                } catch {
-                                    // Ignore resume error
+                        void runLookupRef
+                            .current(decodedText)
+                            .catch(() => false)
+                            .then((ok) => {
+                                if (!ok && !unmountedRef.current) {
+                                    scanBusyRef.current = false;
+                                    try {
+                                        instance.resume();
+                                    } catch {
+                                        // Ignore resume error
+                                    }
                                 }
-                            }
-                        });
+                            });
                     },
                     () => {
                         // Ignore per-frame decode misses
@@ -219,6 +246,15 @@ export function QrScannerWorkspace({
                 );
 
                 if (unmountedRef.current) {
+                    if (scannerRef.current === instance) {
+                        scannerRef.current = null;
+                    }
+                    await instance.stop().catch(() => undefined);
+                    try {
+                        instance.clear();
+                    } catch {
+                        // Ignore DOM cleanup race under StrictMode unmount
+                    }
                     await stopCameraSafely();
                     return;
                 }
@@ -237,7 +273,7 @@ export function QrScannerWorkspace({
                 }
             }
         },
-        [runLookup, selectedCheckpointId, stopCameraSafely],
+        [stopCameraSafely],
     );
 
     function resumeCameraIfPaused() {
@@ -254,36 +290,51 @@ export function QrScannerWorkspace({
     }
 
     async function handleCheckpointChange(nextCheckpointId: string) {
+        selectedCheckpointIdRef.current = nextCheckpointId;
         setSelectedCheckpointId(nextCheckpointId);
         setVerification(null);
         setErrorMsg(null);
         resumeCameraIfPaused();
+        recordsAbortRef.current?.abort();
         if (!nextCheckpointId) {
             setRecentScans([]);
             return;
         }
+        const controller = new AbortController();
+        recordsAbortRef.current = controller;
         const params = new URLSearchParams({
             checkpointId: nextCheckpointId,
             limit: "10",
             page: "1",
         });
-        const res = await fetch(`${ROUTES.api.attendance.records}?${params.toString()}`);
-        if (res.ok) {
-            const payload = (await res.json()) as { data?: { items: AttendanceRecordDto[] } };
-            if (payload.data) {
-                setRecentScans(payload.data.items);
+        const res = await apiFetch<{ items: AttendanceRecordDto[] }>(
+            `${ROUTES.api.attendance.records}?${params.toString()}`,
+            { signal: controller.signal, fallbackError: "Failed to load recent scans." },
+        );
+        if (!res.ok) {
+            if (!res.aborted) {
+                setErrorMsg(res.message);
             }
+            return;
         }
+        setRecentScans(res.data.items);
     }
 
     async function handleRefreshCheckpoints() {
-        const res = await fetch(`${ROUTES.api.attendance.checkpoints}?forScanner=true`);
-        if (!res.ok) return;
-        const payload = (await res.json()) as { data?: { checkpoints: CheckpointDto[] } };
-        if (!payload.data) return;
-        const nextList = payload.data.checkpoints;
+        const res = await apiFetch<{ checkpoints: CheckpointDto[] }>(
+            `${ROUTES.api.attendance.checkpoints}?forScanner=true`,
+            { fallbackError: "Failed to refresh checkpoints." },
+        );
+        if (!res.ok) {
+            setErrorMsg(res.message);
+            return;
+        }
+        const nextList = res.data.checkpoints;
         setCheckpoints(nextList);
-        if (!nextList.some((c) => c.id === selectedCheckpointId)) {
+        if (nextList.length === 0) {
+            await stopCameraSafely();
+        }
+        if (!nextList.some((c) => c.id === selectedCheckpointIdRef.current)) {
             await handleCheckpointChange(nextList[0]?.id ?? "");
         }
     }
@@ -304,8 +355,9 @@ export function QrScannerWorkspace({
     }
 
     async function handleConfirm(breakGlassReason?: string) {
-        if (!verification?.target || !selectedCheckpointId) return;
-        if (!isOnline) {
+        if (!verification?.target) return;
+        const targetCheckpointId = verification.checkpoint.id;
+        if (!isOnlineRef.current) {
             setErrorMsg("You are offline. Cannot confirm attendance.");
             return;
         }
@@ -313,34 +365,34 @@ export function QrScannerWorkspace({
         setConfirming(true);
         setErrorMsg(null);
         try {
-            const res = await fetch(ROUTES.api.attendance.confirm, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    checkpointId: selectedCheckpointId,
-                    studentIdNumber: verification.target.studentIdNumber,
-                    ...(breakGlassReason
-                        ? { breakGlass: true, reason: breakGlassReason }
-                        : {}),
-                }),
-            });
-            const payload = (await res.json()) as {
-                data?: { record: AttendanceRecordDto };
-                error?: { message?: string };
-            };
-            if (!res.ok || !payload.data) {
-                setErrorMsg(payload.error?.message ?? "Failed to confirm attendance.");
+            const res = await apiFetch<{ record: AttendanceRecordDto }>(
+                ROUTES.api.attendance.confirm,
+                {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    fallbackError: "Failed to confirm attendance.",
+                    body: JSON.stringify({
+                        checkpointId: targetCheckpointId,
+                        studentIdNumber: verification.target.studentIdNumber,
+                        ...(breakGlassReason
+                            ? { breakGlass: true, reason: breakGlassReason }
+                            : {}),
+                    }),
+                },
+            );
+            if (!res.ok) {
+                setErrorMsg(res.message);
                 return;
             }
 
-            const confirmedRecord = payload.data.record;
+            const confirmedRecord = res.data.record;
             toast.success(
                 `Logged ${confirmedRecord.fullName} (${confirmedRecord.studentIdNumber}).`,
             );
             setRecentScans((prev) => [confirmedRecord, ...prev].slice(0, 10));
             setCheckpoints((prev) =>
                 prev.map((cp) =>
-                    cp.id === selectedCheckpointId
+                    cp.id === targetCheckpointId
                         ? { ...cp, recordCount: cp.recordCount + 1 }
                         : cp,
                 ),
@@ -361,20 +413,6 @@ export function QrScannerWorkspace({
 
     return (
         <div className="flex flex-col gap-6">
-            {!isOnline ? (
-                <div
-                    role="alert"
-                    aria-live="polite"
-                    className="flex items-center gap-2.5 rounded-lg border border-warning/40 bg-warning/10 p-3.5 text-sm font-medium text-warning"
-                >
-                    <WifiOff className="size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                    <span>
-                        You are offline. Live updates and attendance scanning require an internet
-                        connection.
-                    </span>
-                </div>
-            ) : null}
-
             {errorMsg ? (
                 <div
                     role="alert"

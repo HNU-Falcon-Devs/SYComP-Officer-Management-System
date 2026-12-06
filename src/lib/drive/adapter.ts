@@ -47,11 +47,11 @@ export interface DriveProvider {
 }
 
 export class DriveServiceError extends Error {
-    readonly status: 400 | 403 | 404 | 409 | 413 | 502 | 503;
+    readonly status: 400 | 403 | 404 | 409 | 413 | 502 | 503 | 504;
     readonly code: string;
 
     constructor(
-        status: 400 | 403 | 404 | 409 | 413 | 502 | 503,
+        status: 400 | 403 | 404 | 409 | 413 | 502 | 503 | 504,
         code: string,
         message: string,
     ) {

@@ -236,6 +236,54 @@ describe.skipIf(!directUrl)("M2 auth route handlers integration (local Supabase)
         expect(await lockedRes.json()).toMatchObject({ error: { code: "LOGIN_COOLDOWN" } });
     });
 
+    it("allows >10 consecutive successful logins from one shared NAT IP while throttling excessive failed attempts", async () => {
+        const ip = `10.25.${Math.floor(Math.random() * 200) + 1}.${Math.floor(Math.random() * 200) + 1}`;
+        createdRateKeys.push(`login:ip:${ip}`);
+
+        const members = await Promise.all(
+            Array.from({ length: 12 }, () => seedTestUser({ systemRole: "MEMBER" })),
+        );
+
+        // 12 consecutive valid logins behind the same shared NAT IP must all succeed
+        for (const entry of members) {
+            const okRes = await loginPost(
+                makePostRequest(
+                    "/api/auth/login",
+                    { studentIdNumber: entry.user.studentIdNumber, password: entry.defaultPw },
+                    { ip },
+                ),
+            );
+            expect(okRes.status).toBe(200);
+        }
+
+        // 40 failed logins spread across different synthetic IDs hit IP bucket cap -> 429 RATE_LIMITED on #41
+        for (let i = 0; i < 40; i++) {
+            const syntheticId = `NAT-FAIL-${i}-${ip.replace(/\./g, "")}`;
+            createdRateKeys.push(`login:id:${syntheticId.toLowerCase()}`);
+            const failRes = await loginPost(
+                makePostRequest(
+                    "/api/auth/login",
+                    { studentIdNumber: syntheticId, password: "wrong-password" },
+                    { ip },
+                ),
+            );
+            expect(failRes.status).toBe(401);
+        }
+
+        const blockedRes = await loginPost(
+            makePostRequest(
+                "/api/auth/login",
+                {
+                    studentIdNumber: members[0].user.studentIdNumber,
+                    password: members[0].defaultPw,
+                },
+                { ip },
+            ),
+        );
+        expect(blockedRes.status).toBe(429);
+        expect(await blockedRes.json()).toMatchObject({ error: { code: "RATE_LIMITED" } });
+    });
+
     it("returns 403 ACCOUNT_HOLD and revokes sessions for DISABLED/NEEDS_REVIEW after credential check", async () => {
         const ip = `10.22.${Math.floor(Math.random() * 200) + 1}.${Math.floor(Math.random() * 200) + 1}`;
         createdRateKeys.push(`login:ip:${ip}`);
