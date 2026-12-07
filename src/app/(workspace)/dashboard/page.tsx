@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { count, desc, eq, inArray } from "drizzle-orm";
+import { count, desc, eq, inArray, ne, or } from "drizzle-orm";
 import {
     CalendarDays,
     CheckSquare,
@@ -88,6 +88,11 @@ export default async function WorkspaceDashboardPage() {
                 startAt: events.startAt,
             })
             .from(events)
+            .where(
+                actor.systemRole === "OFFICER"
+                    ? or(ne(events.status, "DRAFT"), eq(events.createdBy, actor.id))
+                    : undefined,
+            )
             .orderBy(desc(events.updatedAt))
             .limit(5),
         db

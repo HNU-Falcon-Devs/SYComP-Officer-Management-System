@@ -1,9 +1,10 @@
 import Link from "next/link";
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, gte, inArray } from "drizzle-orm";
 import { ArrowRight, Calendar, ClipboardCheck, Globe, Megaphone, Pin } from "lucide-react";
 import { ROUTES } from "@/config/routes";
 import { getDb } from "@/db";
-import { academicTerms, announcements, attendanceRecords, events } from "@/db/schema";
+import { academicTerms, announcements, attendanceCheckpoints, attendanceRecords, events } from "@/db/schema";
+import { formatManilaTimestamp } from "@/lib/admin/audit-logs";
 import { requireServerAuth } from "@/lib/auth/server";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -27,7 +28,7 @@ export default async function PortalHomePage() {
                 status: events.status,
             })
             .from(events)
-            .where(eq(events.status, "PUBLISHED"))
+            .where(and(eq(events.status, "PUBLISHED"), gte(events.startAt, new Date())))
             .orderBy(events.startAt)
             .limit(3),
         db
@@ -49,10 +50,15 @@ export default async function PortalHomePage() {
         db
             .select({ id: attendanceRecords.id, status: attendanceRecords.status })
             .from(attendanceRecords)
+            .innerJoin(
+                attendanceCheckpoints,
+                eq(attendanceRecords.checkpointId, attendanceCheckpoints.id),
+            )
+            .innerJoin(events, eq(attendanceCheckpoints.eventId, events.id))
             .where(
                 and(
                     eq(attendanceRecords.userId, actor.id),
-                    inArray(attendanceRecords.status, ["PRESENT", "LATE", "EXCUSED"]),
+                    inArray(events.status, ["PUBLISHED", "COMPLETED"]),
                 ),
             ),
     ]);
@@ -140,7 +146,7 @@ export default async function PortalHomePage() {
                                             <p className="truncate text-sm font-medium">{item.title}</p>
                                             <p className="mt-0.5 text-xs text-muted-foreground">
                                                 <span className="font-mono">
-                                                    {item.startAt.toISOString().slice(0, 10)}
+                                                    {formatManilaTimestamp(item.startAt)}
                                                 </span>
                                                 {item.venue ? ` · ${item.venue}` : ""}
                                             </p>
