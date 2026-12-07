@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, inArray, isNull } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { createDb, type DbConnection } from "@/db";
+import { createDb, type DbConnection, type DbTransaction } from "@/db";
 import { seedDatabase } from "@/db/seed";
 import {
     academicTerms,
@@ -9,6 +9,7 @@ import {
     eventCommittees,
     events,
     officerAppointments,
+    taskAssignees,
     tasks,
     userSessions,
     users,
@@ -684,5 +685,331 @@ describe.skipIf(!directUrl)("M3B Tasks & Deliverables routes (local Supabase)", 
                 ),
             );
         expect(heldSessions).toHaveLength(0);
+    });
+
+    it("synchronizes task POST, PATCH, and DELETE authorization behind concurrent committee/task updates and preserves scope/reviewer/break-glass denials", async () => {
+        const executive = await createTestUser("EXECUTIVE", { withAppointment: true });
+        const superAdmin = await createTestUser("SUPER_ADMIN");
+        const headA = await createTestUser("OFFICER", { withAppointment: true });
+        const headB = await createTestUser("OFFICER", { withAppointment: true });
+        const lateAssignee = await createTestUser("OFFICER", { withAppointment: true });
+
+        const activeEvent = await seedEvent(executive.user.id, { status: "PUBLISHED" });
+        const [comA] = await conn.db
+            .insert(eventCommittees)
+            .values({
+                eventId: activeEvent.id,
+                name: `Sync-ComA-${randomUUID().slice(0, 6)}`,
+                headUserId: headA.user.id,
+                createdBy: executive.user.id,
+            })
+            .returning();
+        const [comB] = await conn.db
+            .insert(eventCommittees)
+            .values({
+                eventId: activeEvent.id,
+                name: `Sync-ComB-${randomUUID().slice(0, 6)}`,
+                headUserId: headB.user.id,
+                createdBy: executive.user.id,
+            })
+            .returning();
+
+        const locker = createDb(directUrl!, { max: 1 });
+        try {
+            const [{ pid: lockerPid }] = await locker.client<{ pid: number }[]>`
+                SELECT pg_backend_pid() AS pid
+            `;
+
+            async function runBehindLock<T>(
+                lockAndMutate: (tx: DbTransaction) => Promise<void>,
+                invokeRoute: () => Promise<T>,
+            ): Promise<{ blocked: boolean; response: T }> {
+                let pending: Promise<T> | undefined;
+                let settled = false;
+                let observedBlock = false;
+
+                await locker.db.transaction(async (tx) => {
+                    await tx.execute(sql`SET LOCAL statement_timeout = '10s'`);
+                    await lockAndMutate(tx);
+
+                    pending = invokeRoute().finally(() => {
+                        settled = true;
+                    });
+
+                    const deadline = Date.now() + 5_000;
+                    while (Date.now() < deadline && !settled) {
+                        const [row] = await conn.client<{ blocked: boolean }[]>`
+                            SELECT EXISTS (
+                                SELECT 1
+                                FROM pg_stat_activity
+                                WHERE pid <> ${lockerPid}::int
+                                  AND ${lockerPid}::int = ANY(pg_blocking_pids(pid))
+                            ) AS blocked
+                        `;
+                        if (row?.blocked) {
+                            observedBlock = true;
+                            break;
+                        }
+                        await new Promise((resolve) => setTimeout(resolve, 10));
+                    }
+                });
+
+                return { blocked: observedBlock, response: await pending! };
+            }
+
+            // 1. Task POST: incoming headB waits on committee update lock and succeeds (201)
+            cookieJar.value = headB.token;
+            const postPromoted = await runBehindLock(
+                async (tx) => {
+                    await tx
+                        .select({ id: eventCommittees.id })
+                        .from(eventCommittees)
+                        .where(eq(eventCommittees.id, comA.id))
+                        .for("update");
+                    await tx
+                        .update(eventCommittees)
+                        .set({ headUserId: headB.user.id, updatedAt: new Date() })
+                        .where(eq(eventCommittees.id, comA.id));
+                },
+                () =>
+                    tasksPost(
+                        makeJsonRequest("/api/tasks", "POST", {
+                            title: "Created After Synchronized Promotion",
+                            eventId: activeEvent.id,
+                            committeeId: comA.id,
+                        }),
+                    ),
+            );
+            expect(postPromoted.blocked).toBe(true);
+            expect(postPromoted.response.status).toBe(201);
+            const syncedTaskId = (
+                (await postPromoted.response.json()) as { data: { task: { id: string } } }
+            ).data.task.id;
+            createdTaskIds.push(syncedTaskId);
+
+            // Outgoing headB denied on POST when committee head moves back to headA
+            const postDemoted = await runBehindLock(
+                async (tx) => {
+                    await tx
+                        .select({ id: eventCommittees.id })
+                        .from(eventCommittees)
+                        .where(eq(eventCommittees.id, comA.id))
+                        .for("update");
+                    await tx
+                        .update(eventCommittees)
+                        .set({ headUserId: headA.user.id, updatedAt: new Date() })
+                        .where(eq(eventCommittees.id, comA.id));
+                },
+                () =>
+                    tasksPost(
+                        makeJsonRequest("/api/tasks", "POST", {
+                            title: "Denied After Synchronized Demotion",
+                            eventId: activeEvent.id,
+                            committeeId: comA.id,
+                        }),
+                    ),
+            );
+            expect(postDemoted.blocked).toBe(true);
+            expect(postDemoted.response.status).toBe(403);
+            expect(await postDemoted.response.json()).toMatchObject({
+                error: { code: "COMMITTEE_HEAD_REQUIRED" },
+            });
+
+            // 2. Task PATCH: incoming headB (unassigned) progresses status behind committee promotion lock
+            cookieJar.value = headB.token;
+            const patchPromotedProgress = await runBehindLock(
+                async (tx) => {
+                    await tx
+                        .select({ id: eventCommittees.id })
+                        .from(eventCommittees)
+                        .where(eq(eventCommittees.id, comA.id))
+                        .for("update");
+                    await tx
+                        .update(eventCommittees)
+                        .set({ headUserId: headB.user.id, updatedAt: new Date() })
+                        .where(eq(eventCommittees.id, comA.id));
+                },
+                () =>
+                    taskByIdPatch(
+                        makeJsonRequest(`/api/tasks/${syncedTaskId}`, "PATCH", {
+                            status: "FOR_REVIEW",
+                        }),
+                        { params: Promise.resolve({ id: syncedTaskId }) },
+                    ),
+            );
+            expect(patchPromotedProgress.blocked).toBe(true);
+            expect(patchPromotedProgress.response.status).toBe(200);
+
+            // Task PATCH: newly added assignee progresses status after synchronized task status + assignee update
+            cookieJar.value = lateAssignee.token;
+            const patchLateAssignee = await runBehindLock(
+                async (tx) => {
+                    await tx
+                        .select({ id: tasks.id })
+                        .from(tasks)
+                        .where(eq(tasks.id, syncedTaskId))
+                        .for("update");
+                    await tx
+                        .update(tasks)
+                        .set({ status: "TO_DO", updatedAt: new Date() })
+                        .where(eq(tasks.id, syncedTaskId));
+                    await tx.insert(taskAssignees).values({
+                        taskId: syncedTaskId,
+                        userId: lateAssignee.user.id,
+                        assignedBy: executive.user.id,
+                    });
+                },
+                () =>
+                    taskByIdPatch(
+                        makeJsonRequest(`/api/tasks/${syncedTaskId}`, "PATCH", {
+                            status: "IN_PROGRESS",
+                        }),
+                        { params: Promise.resolve({ id: syncedTaskId }) },
+                    ),
+            );
+            expect(patchLateAssignee.blocked).toBe(true);
+            expect(patchLateAssignee.response.status).toBe(200);
+
+            // Scope-change restriction preserved: Committee Head cannot re-scope task to Event-Wide or another committee (403)
+            cookieJar.value = headB.token;
+            const illegalRescopeRes = await taskByIdPatch(
+                makeJsonRequest(`/api/tasks/${syncedTaskId}`, "PATCH", {
+                    committeeId: comB.id,
+                }),
+                { params: Promise.resolve({ id: syncedTaskId }) },
+            );
+            expect(illegalRescopeRes.status).toBe(403);
+            expect(await illegalRescopeRes.json()).toMatchObject({
+                error: { code: "FORBIDDEN" },
+            });
+
+            // Concurrent re-scope to Event-Wide denies Committee Head metadata PATCH (403 FORBIDDEN)
+            const patchRescopedOut = await runBehindLock(
+                async (tx) => {
+                    await tx
+                        .select({ id: tasks.id })
+                        .from(tasks)
+                        .where(eq(tasks.id, syncedTaskId))
+                        .for("update");
+                    await tx
+                        .update(tasks)
+                        .set({ committeeId: null, updatedAt: new Date() })
+                        .where(eq(tasks.id, syncedTaskId));
+                },
+                () =>
+                    taskByIdPatch(
+                        makeJsonRequest(`/api/tasks/${syncedTaskId}`, "PATCH", {
+                            title: "Blocked After Event-Wide Re-Scope",
+                        }),
+                        { params: Promise.resolve({ id: syncedTaskId }) },
+                    ),
+            );
+            expect(patchRescopedOut.blocked).toBe(true);
+            expect(patchRescopedOut.response.status).toBe(403);
+            expect(await patchRescopedOut.response.json()).toMatchObject({
+                error: { code: "FORBIDDEN" },
+            });
+
+            // Concurrent re-scope from Event-Wide into comA (restoring headA on comA) lets headA complete review (200)
+            await conn.db
+                .update(eventCommittees)
+                .set({ headUserId: headA.user.id })
+                .where(eq(eventCommittees.id, comA.id));
+            cookieJar.value = headA.token;
+            const patchRescopedIn = await runBehindLock(
+                async (tx) => {
+                    await tx
+                        .select({ id: tasks.id })
+                        .from(tasks)
+                        .where(eq(tasks.id, syncedTaskId))
+                        .for("update");
+                    await tx
+                        .update(tasks)
+                        .set({ committeeId: comA.id, updatedAt: new Date() })
+                        .where(eq(tasks.id, syncedTaskId));
+                },
+                () =>
+                    taskByIdPatch(
+                        makeJsonRequest(`/api/tasks/${syncedTaskId}`, "PATCH", {
+                            status: "DONE",
+                        }),
+                        { params: Promise.resolve({ id: syncedTaskId }) },
+                    ),
+            );
+            expect(patchRescopedIn.blocked).toBe(true);
+            expect(patchRescopedIn.response.status).toBe(200);
+
+            // 3. SUPER_ADMIN without break-glass is rejected on POST and DELETE (400 BREAK_GLASS_REASON_REQUIRED)
+            cookieJar.value = superAdmin.token;
+            expect(
+                (
+                    await tasksPost(
+                        makeJsonRequest("/api/tasks", "POST", {
+                            title: "Missing Break-Glass Post",
+                            eventId: activeEvent.id,
+                            committeeId: comA.id,
+                        }),
+                    )
+                ).status,
+            ).toBe(400);
+            expect(
+                (
+                    await taskByIdDelete(
+                        makeJsonRequest(`/api/tasks/${syncedTaskId}`, "DELETE", {}),
+                        { params: Promise.resolve({ id: syncedTaskId }) },
+                    )
+                ).status,
+            ).toBe(400);
+
+            // 4. Task DELETE: concurrent re-scope away to Event-Wide denies headA (403); concurrent re-scope into comB lets headB delete (200)
+            cookieJar.value = headA.token;
+            const deleteRescopedOut = await runBehindLock(
+                async (tx) => {
+                    await tx
+                        .select({ id: tasks.id })
+                        .from(tasks)
+                        .where(eq(tasks.id, syncedTaskId))
+                        .for("update");
+                    await tx
+                        .update(tasks)
+                        .set({ committeeId: null, updatedAt: new Date() })
+                        .where(eq(tasks.id, syncedTaskId));
+                },
+                () =>
+                    taskByIdDelete(
+                        makeJsonRequest(`/api/tasks/${syncedTaskId}`, "DELETE", {}),
+                        { params: Promise.resolve({ id: syncedTaskId }) },
+                    ),
+            );
+            expect(deleteRescopedOut.blocked).toBe(true);
+            expect(deleteRescopedOut.response.status).toBe(403);
+            expect(await deleteRescopedOut.response.json()).toMatchObject({
+                error: { code: "FORBIDDEN" },
+            });
+
+            cookieJar.value = headB.token;
+            const deleteRescopedIn = await runBehindLock(
+                async (tx) => {
+                    await tx
+                        .select({ id: tasks.id })
+                        .from(tasks)
+                        .where(eq(tasks.id, syncedTaskId))
+                        .for("update");
+                    await tx
+                        .update(tasks)
+                        .set({ committeeId: comB.id, updatedAt: new Date() })
+                        .where(eq(tasks.id, syncedTaskId));
+                },
+                () =>
+                    taskByIdDelete(
+                        makeJsonRequest(`/api/tasks/${syncedTaskId}`, "DELETE", {}),
+                        { params: Promise.resolve({ id: syncedTaskId }) },
+                    ),
+            );
+            expect(deleteRescopedIn.blocked).toBe(true);
+            expect(deleteRescopedIn.response.status).toBe(200);
+        } finally {
+            await locker.client.end({ timeout: 5 });
+        }
     });
 });

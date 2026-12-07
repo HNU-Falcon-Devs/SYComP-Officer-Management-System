@@ -28,10 +28,10 @@ import {
 const uuidSchema = z.string().uuid("Invalid committee ID.");
 
 /**
- * Locks the committee row after the governance scope and re-evaluates committee-scoped
- * authority against the locked rows. Returns null when the event or committee is missing.
+ * Locks the committee row after the governance scope and evaluates full mutation
+ * authority against the synchronized rows. Returns null when the event or committee is missing.
  */
-async function lockCommitteeAndReauthorize(
+async function lockCommitteeAndAuthorize(
     tx: DbTransaction,
     ctx: AuthorizeInTransactionResult,
     committeeId: string,
@@ -39,6 +39,7 @@ async function lockCommitteeAndReauthorize(
 ) {
     const event = ctx.event;
     if (!event) {
+        await assertActorCanAttemptMutation(tx, ctx.actor, "committee:members:manage");
         return null;
     }
     const [committee] = await tx
@@ -47,10 +48,7 @@ async function lockCommitteeAndReauthorize(
         .where(and(eq(eventCommittees.id, committeeId), eq(eventCommittees.eventId, event.id)))
         .for("update")
         .limit(1);
-    if (!committee) {
-        return null;
-    }
-    await authorize(
+    const auth = await authorize(
         { actor: ctx.actor, breakGlass: input.breakGlass, reason: input.reason },
         "committee:members:manage",
         {
@@ -58,11 +56,14 @@ async function lockCommitteeAndReauthorize(
             eventStatus: event.status,
             academicTermId: event.academicTermId,
             eventId: event.id,
-            committeeId: committee.id,
+            committeeId: committee?.id ?? committeeId,
         },
         createDrizzleAuthorizeDeps(tx),
     );
-    return { event, committee };
+    if (!committee) {
+        return null;
+    }
+    return { event, committee, auth };
 }
 
 export async function POST(
@@ -90,23 +91,20 @@ export async function POST(
             db,
             {
                 actorUserId: session?.user.id,
-                permission: "committee:members:manage",
-                breakGlass: input.breakGlass,
-                reason: input.reason,
+                permission: "event:workspace:view",
                 academicTermId: loaded.raw.academicTermId,
                 academicTermLockMode: "share",
                 eventId: loaded.raw.id,
                 eventLockMode: "share",
-                resource: { committeeId },
                 extraLocks: { users: [{ id: input.userId, mode: "share" }] },
             },
             async (tx, ctx) => {
-                const locked = await lockCommitteeAndReauthorize(tx, ctx, committeeId, input);
+                const locked = await lockCommitteeAndAuthorize(tx, ctx, committeeId, input);
                 if (!locked) {
                     return apiError(404, "COMMITTEE_NOT_FOUND", "Event or committee not found.");
                 }
-                const { event, committee } = locked;
-                const { actor, isBreakGlass, reason } = ctx.auth;
+                const { event, committee, auth } = locked;
+                const { actor, isBreakGlass, reason } = auth;
 
                 if (!COMMITTEE_ELIGIBLE_EVENT_STATUSES.has(event.status) && !isBreakGlass) {
                     return apiError(
@@ -208,22 +206,19 @@ export async function DELETE(
             db,
             {
                 actorUserId: session?.user.id,
-                permission: "committee:members:manage",
-                breakGlass: input.breakGlass,
-                reason: input.reason,
+                permission: "event:workspace:view",
                 academicTermId: loaded.raw.academicTermId,
                 academicTermLockMode: "share",
                 eventId: loaded.raw.id,
                 eventLockMode: "share",
-                resource: { committeeId },
             },
             async (tx, ctx) => {
-                const locked = await lockCommitteeAndReauthorize(tx, ctx, committeeId, input);
+                const locked = await lockCommitteeAndAuthorize(tx, ctx, committeeId, input);
                 if (!locked) {
                     return apiError(404, "COMMITTEE_NOT_FOUND", "Event or committee not found.");
                 }
-                const { event, committee } = locked;
-                const { actor, isBreakGlass, reason } = ctx.auth;
+                const { event, committee, auth } = locked;
+                const { actor, isBreakGlass, reason } = auth;
                 const ip = getClientIp(request);
 
                 const deleted = await tx

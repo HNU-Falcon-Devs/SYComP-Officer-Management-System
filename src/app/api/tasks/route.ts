@@ -154,28 +154,22 @@ export async function POST(request: Request) {
             db,
             {
                 actorUserId: session?.user.id,
-                permission,
-                breakGlass: input.breakGlass,
-                reason: input.reason,
+                permission: "event:workspace:view",
                 academicTermId,
                 academicTermLockMode: "share",
                 eventId: input.eventId ?? undefined,
                 eventLockMode: "share",
                 extraLocks: { users: input.assigneeIds.map((id) => ({ id, mode: "share" as const })) },
-                resource: {
-                    committeeId: input.committeeId ?? undefined,
-                    eventStatus: input.eventId ? undefined : null,
-                },
             },
-            async (tx, { auth, actor: lockedActor, term, event }) => {
-                const { actor, isBreakGlass, reason } = auth;
-
+            async (tx, { actor: lockedActor, term, event }) => {
                 if (input.eventId && !event) {
+                    await assertActorCanAttemptMutation(tx, lockedActor, permission);
                     return { kind: "event_not_found" as const };
                 }
 
+                let committee: { id: string } | undefined;
                 if (input.committeeId && event) {
-                    const [committee] = await tx
+                    [committee] = await tx
                         .select({ id: eventCommittees.id })
                         .from(eventCommittees)
                         .where(
@@ -186,25 +180,28 @@ export async function POST(request: Request) {
                         )
                         .for("share")
                         .limit(1);
-                    if (!committee) {
-                        return { kind: "committee_not_found" as const };
-                    }
-                    await authorize(
-                        {
-                            actor: lockedActor,
-                            breakGlass: input.breakGlass,
-                            reason: input.reason,
-                        },
-                        permission,
-                        {
-                            academicTermId,
-                            termStatus: term?.status ?? null,
-                            eventId: event.id,
-                            eventStatus: event.status,
-                            committeeId: committee.id,
-                        },
-                        createDrizzleAuthorizeDeps(tx),
-                    );
+                }
+
+                const activeAuth = await authorize(
+                    {
+                        actor: lockedActor,
+                        breakGlass: input.breakGlass,
+                        reason: input.reason,
+                    },
+                    permission,
+                    {
+                        academicTermId,
+                        termStatus: term?.status ?? null,
+                        eventId: event?.id,
+                        eventStatus: event ? event.status : null,
+                        committeeId: input.committeeId ?? undefined,
+                    },
+                    createDrizzleAuthorizeDeps(tx),
+                );
+                const { actor, isBreakGlass, reason } = activeAuth;
+
+                if (input.committeeId && !committee) {
+                    return { kind: "committee_not_found" as const };
                 }
 
                 if (event && !TASK_ELIGIBLE_EVENT_STATUSES.has(event.status) && !isBreakGlass) {

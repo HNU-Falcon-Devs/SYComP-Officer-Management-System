@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, inArray, isNull } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { createDb, type DbConnection } from "@/db";
+import { createDb, type DbConnection, type DbTransaction } from "@/db";
 import { seedDatabase } from "@/db/seed";
 import {
     academicTerms,
     attendanceCheckpoints,
     auditLogs,
+    eventCommittees,
     events,
     officerAppointments,
     userSessions,
@@ -846,5 +847,260 @@ describe.skipIf(!directUrl)("M3B Events, Lifecycle, Event Hub & Committees route
                 ),
             );
         expect(remainingSessions).toHaveLength(0);
+    });
+
+    it("synchronizes committee membership POST/DELETE authorization behind concurrent committee head updates and enforces break-glass & permanent locks", async () => {
+        const executive = await createTestUser("EXECUTIVE", { withAppointment: true });
+        const superAdmin = await createTestUser("SUPER_ADMIN");
+        const headA = await createTestUser("OFFICER", { withAppointment: true });
+        const headB = await createTestUser("OFFICER", { withAppointment: true });
+        const memberOne = await createTestUser("OFFICER", { withAppointment: true });
+        const memberTwo = await createTestUser("OFFICER", { withAppointment: true });
+
+        cookieJar.value = executive.token;
+        const createEvRes = await eventsPost(
+            makeJsonRequest("/api/events", "POST", {
+                title: `Committee Sync ${randomUUID().slice(0, 6)}`,
+                descriptionHtml: "<p>Sync ordering verification</p>",
+                venue: "HNU Hall",
+                publicSummary: "Committee synchronization test event.",
+                startAt: "2026-12-10T08:00:00+08:00",
+                endAt: "2026-12-10T17:00:00+08:00",
+                submitImmediately: true,
+            }),
+        );
+        expect(createEvRes.status).toBe(201);
+        const eventId = (
+            (await createEvRes.json()) as { data: { event: { id: string } } }
+        ).data.event.id;
+
+        expect(
+            (
+                await eventTransitionPost(
+                    makeJsonRequest(`/api/events/${eventId}/transition`, "POST", {
+                        action: "APPROVE",
+                    }),
+                    { params: Promise.resolve({ id: eventId }) },
+                )
+            ).status,
+        ).toBe(200);
+
+        const createComRes = await committeesPost(
+            makeJsonRequest(`/api/events/${eventId}/committees`, "POST", {
+                name: "Sync Committee",
+                headUserId: headA.user.id,
+            }),
+            { params: Promise.resolve({ id: eventId }) },
+        );
+        expect(createComRes.status).toBe(201);
+        const committeeId = (
+            (await createComRes.json()) as { data: { committee: { id: string } } }
+        ).data.committee.id;
+
+        const locker = createDb(directUrl!, { max: 1 });
+        try {
+            const [{ pid: lockerPid }] = await locker.client<{ pid: number }[]>`
+                SELECT pg_backend_pid() AS pid
+            `;
+
+            async function runBehindLockedCommittee<T>(
+                mutateLocked: (tx: DbTransaction) => Promise<void>,
+                invokeRoute: () => Promise<T>,
+            ): Promise<{ blocked: boolean; response: T }> {
+                let pending: Promise<T> | undefined;
+                let settled = false;
+                let observedBlock = false;
+
+                await locker.db.transaction(async (tx) => {
+                    await tx.execute(sql`SET LOCAL statement_timeout = '10s'`);
+                    await tx
+                        .select({ id: eventCommittees.id })
+                        .from(eventCommittees)
+                        .where(eq(eventCommittees.id, committeeId))
+                        .for("update");
+                    await mutateLocked(tx);
+
+                    pending = invokeRoute().finally(() => {
+                        settled = true;
+                    });
+
+                    const deadline = Date.now() + 5_000;
+                    while (Date.now() < deadline && !settled) {
+                        const [row] = await conn.client<{ blocked: boolean }[]>`
+                            SELECT EXISTS (
+                                SELECT 1
+                                FROM pg_stat_activity
+                                WHERE pid <> ${lockerPid}::int
+                                  AND ${lockerPid}::int = ANY(pg_blocking_pids(pid))
+                            ) AS blocked
+                        `;
+                        if (row?.blocked) {
+                            observedBlock = true;
+                            break;
+                        }
+                        await new Promise((resolve) => setTimeout(resolve, 10));
+                    }
+                });
+
+                return { blocked: observedBlock, response: await pending! };
+            }
+
+            // 1. Concurrent head promotion (headA -> headB): incoming headB POST /members waits for lock and succeeds (201)
+            cookieJar.value = headB.token;
+            const postPromoted = await runBehindLockedCommittee(
+                async (tx) => {
+                    await tx
+                        .update(eventCommittees)
+                        .set({ headUserId: headB.user.id, updatedAt: new Date() })
+                        .where(eq(eventCommittees.id, committeeId));
+                },
+                () =>
+                    committeeMemberPost(
+                        makeJsonRequest(
+                            `/api/events/${eventId}/committees/${committeeId}/members`,
+                            "POST",
+                            { userId: memberOne.user.id },
+                        ),
+                        { params: Promise.resolve({ id: eventId, committeeId }) },
+                    ),
+            );
+            expect(postPromoted.blocked).toBe(true);
+            expect(postPromoted.response.status).toBe(201);
+
+            // 2. Concurrent head demotion (headB -> headA): outgoing headB POST /members waits for lock and denies with 403
+            cookieJar.value = headB.token;
+            const postDemoted = await runBehindLockedCommittee(
+                async (tx) => {
+                    await tx
+                        .update(eventCommittees)
+                        .set({ headUserId: headA.user.id, updatedAt: new Date() })
+                        .where(eq(eventCommittees.id, committeeId));
+                },
+                () =>
+                    committeeMemberPost(
+                        makeJsonRequest(
+                            `/api/events/${eventId}/committees/${committeeId}/members`,
+                            "POST",
+                            { userId: memberTwo.user.id },
+                        ),
+                        { params: Promise.resolve({ id: eventId, committeeId }) },
+                    ),
+            );
+            expect(postDemoted.blocked).toBe(true);
+            expect(postDemoted.response.status).toBe(403);
+            expect(await postDemoted.response.json()).toMatchObject({
+                error: { code: "COMMITTEE_HEAD_REQUIRED" },
+            });
+
+            // 3. Concurrent head promotion (headA -> headB): incoming headB DELETE /members waits for lock and succeeds (200)
+            cookieJar.value = headB.token;
+            const deletePromoted = await runBehindLockedCommittee(
+                async (tx) => {
+                    await tx
+                        .update(eventCommittees)
+                        .set({ headUserId: headB.user.id, updatedAt: new Date() })
+                        .where(eq(eventCommittees.id, committeeId));
+                },
+                () =>
+                    committeeMemberDelete(
+                        makeJsonRequest(
+                            `/api/events/${eventId}/committees/${committeeId}/members`,
+                            "DELETE",
+                            { userId: memberOne.user.id },
+                        ),
+                        { params: Promise.resolve({ id: eventId, committeeId }) },
+                    ),
+            );
+            expect(deletePromoted.blocked).toBe(true);
+            expect(deletePromoted.response.status).toBe(200);
+
+            // 4. SUPER_ADMIN requires break-glass on /members (coarse view check never substitutes for mutation auth)
+            cookieJar.value = superAdmin.token;
+            const missingBgPost = await committeeMemberPost(
+                makeJsonRequest(
+                    `/api/events/${eventId}/committees/${committeeId}/members`,
+                    "POST",
+                    { userId: memberOne.user.id },
+                ),
+                { params: Promise.resolve({ id: eventId, committeeId }) },
+            );
+            expect(missingBgPost.status).toBe(400);
+            expect(await missingBgPost.json()).toMatchObject({
+                error: { code: "BREAK_GLASS_REASON_REQUIRED" },
+            });
+
+            const validBgPost = await committeeMemberPost(
+                makeJsonRequest(
+                    `/api/events/${eventId}/committees/${committeeId}/members`,
+                    "POST",
+                    {
+                        userId: memberOne.user.id,
+                        breakGlass: true,
+                        reason: "Restoring verified committee roster assignment via break-glass.",
+                    },
+                ),
+                { params: Promise.resolve({ id: eventId, committeeId }) },
+            );
+            expect(validBgPost.status).toBe(201);
+
+            const [memberBgAudit] = await conn.db
+                .select()
+                .from(auditLogs)
+                .where(
+                    and(
+                        eq(auditLogs.entityType, "event_committee"),
+                        eq(auditLogs.entityId, committeeId),
+                        eq(auditLogs.action, "COMMITTEE_MEMBER_ADDED"),
+                    ),
+                )
+                .orderBy(desc(auditLogs.createdAt))
+                .limit(1);
+            expect((memberBgAudit.afterState as Record<string, unknown> | null)?.break_glass).toBe(
+                true,
+            );
+
+            // 5. Permanent historical lock on COMPLETED event blocks /members even with SUPER_ADMIN break-glass
+            cookieJar.value = executive.token;
+            expect(
+                (
+                    await eventTransitionPost(
+                        makeJsonRequest(`/api/events/${eventId}/transition`, "POST", {
+                            action: "PUBLISH",
+                        }),
+                        { params: Promise.resolve({ id: eventId }) },
+                    )
+                ).status,
+            ).toBe(200);
+            expect(
+                (
+                    await eventTransitionPost(
+                        makeJsonRequest(`/api/events/${eventId}/transition`, "POST", {
+                            action: "COMPLETE",
+                        }),
+                        { params: Promise.resolve({ id: eventId }) },
+                    )
+                ).status,
+            ).toBe(200);
+
+            cookieJar.value = superAdmin.token;
+            const lockedDelete = await committeeMemberDelete(
+                makeJsonRequest(
+                    `/api/events/${eventId}/committees/${committeeId}/members`,
+                    "DELETE",
+                    {
+                        userId: memberOne.user.id,
+                        breakGlass: true,
+                        reason: "Attempting break-glass roster removal on completed event.",
+                    },
+                ),
+                { params: Promise.resolve({ id: eventId, committeeId }) },
+            );
+            expect(lockedDelete.status).toBe(409);
+            expect(await lockedDelete.json()).toMatchObject({
+                error: { code: "RESOURCE_LOCKED" },
+            });
+        } finally {
+            await locker.client.end({ timeout: 5 });
+        }
     });
 });
