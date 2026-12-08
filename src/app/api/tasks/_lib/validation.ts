@@ -265,6 +265,13 @@ export interface EventTaskProgressSummary {
     byCommittee: Record<string, { total: number; done: number }>;
 }
 
+export interface TasksListSummary {
+    openCount: number;
+    overdueCount: number;
+    reviewCount: number;
+    doneCount: number;
+}
+
 export interface TaskWorkspaceEventOption {
     id: string;
     slug: string;
@@ -294,4 +301,5 @@ export interface TaskDocumentOption {
     id: string;
     title: string;
     eventId: string | null;
+    eventStatus?: TaskWorkspaceEventOption["status"] | null;
 }

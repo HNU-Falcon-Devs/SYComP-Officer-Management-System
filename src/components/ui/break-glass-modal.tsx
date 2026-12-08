@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState, type FormEvent } from "react";
-import { ShieldAlert, X } from "lucide-react";
+import { AlertCircle, ShieldAlert, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
 export interface BreakGlassModalProps {
@@ -9,6 +9,7 @@ export interface BreakGlassModalProps {
     actionLabel: string;
     targetLabel: string;
     submitting?: boolean;
+    error?: string | null;
     onCancel: () => void;
     onConfirm: (reason: string) => void | Promise<void>;
 }
@@ -24,6 +25,7 @@ function BreakGlassModalBody({
     actionLabel,
     targetLabel,
     submitting = false,
+    error = null,
     onCancel,
     onConfirm,
 }: BreakGlassModalProps) {
@@ -78,6 +80,21 @@ function BreakGlassModalBody({
                     </Button>
                 </div>
 
+                {error ? (
+                    <div
+                        role="alert"
+                        aria-live="polite"
+                        className="mt-4 flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm font-medium text-destructive"
+                    >
+                        <AlertCircle
+                            className="mt-0.5 size-4 shrink-0"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                        />
+                        <span>{error}</span>
+                    </div>
+                ) : null}
+
                 <form onSubmit={handleSubmit} className="mt-4 flex flex-col gap-4">
                     <div className="rounded-lg border border-warning/30 bg-warning/10 p-3 text-sm">
                         <div className="flex flex-wrap items-center gap-2">
@@ -102,6 +119,7 @@ function BreakGlassModalBody({
                             id="bg-modal-reason"
                             rows={3}
                             required
+                            disabled={submitting}
                             value={reason}
                             onChange={(e) => setReason(e.target.value)}
                             placeholder="Document the administrative justification for this override..."

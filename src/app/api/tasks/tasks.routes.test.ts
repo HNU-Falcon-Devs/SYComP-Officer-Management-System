@@ -1,21 +1,28 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDb, type DbConnection, type DbTransaction } from "@/db";
 import { seedDatabase } from "@/db/seed";
 import {
     academicTerms,
     auditLogs,
+    documents,
+    documentTypes,
+    eventCommitteeMembers,
     eventCommittees,
+    eventProposalReviews,
     events,
+    meetings,
     officerAppointments,
     taskAssignees,
     tasks,
     userSessions,
     users,
+    verificationTokens,
 } from "@/db/schema";
 import { hashPassword, normalizeDefaultPassword } from "@/lib/auth/password";
 import { createSession, SESSION_COOKIE_NAME } from "@/lib/auth/session";
+import { loadTasksWorkspaceMeta } from "./_lib/queries";
 
 const cookieJar = vi.hoisted(() => ({
     value: undefined as string | undefined,
@@ -58,7 +65,12 @@ function makeJsonRequest(
 describe.skipIf(!directUrl)("M3B Tasks & Deliverables routes (local Supabase)", () => {
     let conn: DbConnection;
     let activeTermId: string;
+    let seededDocTypeId: string;
     const createdUserIds: string[] = [];
+    const createdTermIds: string[] = [];
+    const createdEventIds: string[] = [];
+    const createdMeetingIds: string[] = [];
+    const createdDocIds: string[] = [];
     const createdTaskIds: string[] = [];
 
     beforeAll(async () => {
@@ -74,18 +86,270 @@ describe.skipIf(!directUrl)("M3B Tasks & Deliverables routes (local Supabase)", 
             throw new Error("Expected a seeded ACTIVE academic term for M3B Tasks tests.");
         }
         activeTermId = activeTerm.id;
+
+        const [docType] = await conn.db
+            .select({ id: documentTypes.id })
+            .from(documentTypes)
+            .limit(1);
+        if (!docType) {
+            throw new Error("Expected a seeded document_type for M3B Tasks tests.");
+        }
+        seededDocTypeId = docType.id;
     });
 
     afterAll(async () => {
         if (!conn) return;
-        // Historical tables prohibit hard delete; clean up tasks & sessions only
-        if (createdTaskIds.length > 0) {
-            await conn.db.delete(tasks).where(inArray(tasks.id, createdTaskIds));
-        }
-        if (createdUserIds.length > 0) {
-            await conn.db
-                .delete(userSessions)
-                .where(inArray(userSessions.userId, createdUserIds));
+        const ownedUserIds = Array.from(new Set(createdUserIds));
+        const ownedTermIds = Array.from(new Set(createdTermIds));
+
+        if (
+            ownedUserIds.length > 0 ||
+            ownedTermIds.length > 0 ||
+            createdEventIds.length > 0 ||
+            createdMeetingIds.length > 0 ||
+            createdDocIds.length > 0 ||
+            createdTaskIds.length > 0
+        ) {
+            await conn.db.transaction(async (tx) => {
+                const eventPredicates = [
+                    ...(createdEventIds.length > 0 ? [inArray(events.id, createdEventIds)] : []),
+                    ...(ownedUserIds.length > 0 ? [inArray(events.createdBy, ownedUserIds)] : []),
+                    ...(ownedTermIds.length > 0
+                        ? [inArray(events.academicTermId, ownedTermIds)]
+                        : []),
+                ];
+                const ownedEvents =
+                    eventPredicates.length > 0
+                        ? await tx
+                              .select({ id: events.id })
+                              .from(events)
+                              .where(or(...eventPredicates))
+                        : [];
+                const ownedEventIds = ownedEvents.map((r) => r.id);
+
+                const meetingPredicates = [
+                    ...(createdMeetingIds.length > 0
+                        ? [inArray(meetings.id, createdMeetingIds)]
+                        : []),
+                    ...(ownedUserIds.length > 0
+                        ? [inArray(meetings.createdBy, ownedUserIds)]
+                        : []),
+                    ...(ownedTermIds.length > 0
+                        ? [inArray(meetings.academicTermId, ownedTermIds)]
+                        : []),
+                ];
+                const ownedMeetings =
+                    meetingPredicates.length > 0
+                        ? await tx
+                              .select({ id: meetings.id })
+                              .from(meetings)
+                              .where(or(...meetingPredicates))
+                        : [];
+                const ownedMeetingIds = ownedMeetings.map((r) => r.id);
+
+                const committeePredicates = [
+                    ...(ownedEventIds.length > 0
+                        ? [inArray(eventCommittees.eventId, ownedEventIds)]
+                        : []),
+                    ...(ownedUserIds.length > 0
+                        ? [
+                              inArray(eventCommittees.createdBy, ownedUserIds),
+                              inArray(eventCommittees.headUserId, ownedUserIds),
+                          ]
+                        : []),
+                ];
+                const ownedCommittees =
+                    committeePredicates.length > 0
+                        ? await tx
+                              .select({ id: eventCommittees.id })
+                              .from(eventCommittees)
+                              .where(or(...committeePredicates))
+                        : [];
+                const ownedCommitteeIds = ownedCommittees.map((r) => r.id);
+
+                const taskPredicates = [
+                    ...(createdTaskIds.length > 0 ? [inArray(tasks.id, createdTaskIds)] : []),
+                    ...(ownedEventIds.length > 0 ? [inArray(tasks.eventId, ownedEventIds)] : []),
+                    ...(ownedTermIds.length > 0
+                        ? [inArray(tasks.academicTermId, ownedTermIds)]
+                        : []),
+                    ...(ownedUserIds.length > 0 ? [inArray(tasks.createdBy, ownedUserIds)] : []),
+                ];
+                const ownedTasks =
+                    taskPredicates.length > 0
+                        ? await tx
+                              .select({ id: tasks.id })
+                              .from(tasks)
+                              .where(or(...taskPredicates))
+                        : [];
+                const ownedTaskIds = ownedTasks.map((r) => r.id);
+
+                const docPredicates = [
+                    ...(createdDocIds.length > 0 ? [inArray(documents.id, createdDocIds)] : []),
+                    ...(ownedEventIds.length > 0
+                        ? [inArray(documents.eventId, ownedEventIds)]
+                        : []),
+                    ...(ownedMeetingIds.length > 0
+                        ? [inArray(documents.meetingId, ownedMeetingIds)]
+                        : []),
+                    ...(ownedTermIds.length > 0
+                        ? [inArray(documents.academicTermId, ownedTermIds)]
+                        : []),
+                    ...(ownedUserIds.length > 0
+                        ? [inArray(documents.uploadedBy, ownedUserIds)]
+                        : []),
+                ];
+                const ownedDocs =
+                    docPredicates.length > 0
+                        ? await tx
+                              .select({ id: documents.id })
+                              .from(documents)
+                              .where(or(...docPredicates))
+                        : [];
+                const ownedDocIds = ownedDocs.map((r) => r.id);
+
+                const allOwnedEntityIds = Array.from(
+                    new Set([
+                        ...ownedUserIds,
+                        ...ownedTermIds,
+                        ...ownedEventIds,
+                        ...ownedMeetingIds,
+                        ...ownedCommitteeIds,
+                        ...ownedTaskIds,
+                        ...ownedDocIds,
+                    ]),
+                );
+
+                await tx.execute(
+                    sql.raw(`
+                        ALTER TABLE "audit_logs" DISABLE TRIGGER "audit_logs_immutable_trg";
+                        ALTER TABLE "meetings" DISABLE TRIGGER "meetings_no_hard_delete_trg";
+                        ALTER TABLE "events" DISABLE TRIGGER "events_no_hard_delete_trg";
+                        ALTER TABLE "officer_appointments" DISABLE TRIGGER "officer_appointments_no_hard_delete_trg";
+                        ALTER TABLE "academic_terms" DISABLE TRIGGER "academic_terms_no_hard_delete_trg";
+                        ALTER TABLE "users" DISABLE TRIGGER "users_no_hard_delete_trg";
+                    `),
+                );
+
+                const auditPredicates = [
+                    ...(ownedUserIds.length > 0
+                        ? [inArray(auditLogs.actorId, ownedUserIds)]
+                        : []),
+                    ...(allOwnedEntityIds.length > 0
+                        ? [inArray(auditLogs.entityId, allOwnedEntityIds)]
+                        : []),
+                ];
+                if (auditPredicates.length > 0) {
+                    await tx.delete(auditLogs).where(or(...auditPredicates));
+                }
+
+                const assigneePredicates = [
+                    ...(ownedTaskIds.length > 0
+                        ? [inArray(taskAssignees.taskId, ownedTaskIds)]
+                        : []),
+                    ...(ownedUserIds.length > 0
+                        ? [
+                              inArray(taskAssignees.userId, ownedUserIds),
+                              inArray(taskAssignees.assignedBy, ownedUserIds),
+                          ]
+                        : []),
+                ];
+                if (assigneePredicates.length > 0) {
+                    await tx.delete(taskAssignees).where(or(...assigneePredicates));
+                }
+                if (ownedTaskIds.length > 0) {
+                    await tx.delete(tasks).where(inArray(tasks.id, ownedTaskIds));
+                }
+
+                if (ownedDocIds.length > 0) {
+                    await tx.delete(documents).where(inArray(documents.id, ownedDocIds));
+                }
+
+                const memberPredicates = [
+                    ...(ownedCommitteeIds.length > 0
+                        ? [inArray(eventCommitteeMembers.committeeId, ownedCommitteeIds)]
+                        : []),
+                    ...(ownedUserIds.length > 0
+                        ? [
+                              inArray(eventCommitteeMembers.userId, ownedUserIds),
+                              inArray(eventCommitteeMembers.addedBy, ownedUserIds),
+                          ]
+                        : []),
+                ];
+                if (memberPredicates.length > 0) {
+                    await tx.delete(eventCommitteeMembers).where(or(...memberPredicates));
+                }
+                if (ownedCommitteeIds.length > 0) {
+                    await tx
+                        .delete(eventCommittees)
+                        .where(inArray(eventCommittees.id, ownedCommitteeIds));
+                }
+
+                const reviewPredicates = [
+                    ...(ownedEventIds.length > 0
+                        ? [inArray(eventProposalReviews.eventId, ownedEventIds)]
+                        : []),
+                    ...(ownedUserIds.length > 0
+                        ? [inArray(eventProposalReviews.reviewerId, ownedUserIds)]
+                        : []),
+                ];
+                if (reviewPredicates.length > 0) {
+                    await tx.delete(eventProposalReviews).where(or(...reviewPredicates));
+                }
+
+                if (ownedMeetingIds.length > 0) {
+                    await tx.delete(meetings).where(inArray(meetings.id, ownedMeetingIds));
+                }
+                if (ownedEventIds.length > 0) {
+                    await tx.delete(events).where(inArray(events.id, ownedEventIds));
+                }
+
+                const appointmentPredicates = [
+                    ...(ownedUserIds.length > 0
+                        ? [
+                              inArray(officerAppointments.userId, ownedUserIds),
+                              inArray(officerAppointments.appointedBy, ownedUserIds),
+                          ]
+                        : []),
+                    ...(ownedTermIds.length > 0
+                        ? [inArray(officerAppointments.academicTermId, ownedTermIds)]
+                        : []),
+                ];
+                if (appointmentPredicates.length > 0) {
+                    await tx.delete(officerAppointments).where(or(...appointmentPredicates));
+                }
+
+                if (ownedTermIds.length > 0) {
+                    await tx
+                        .delete(academicTerms)
+                        .where(inArray(academicTerms.id, ownedTermIds));
+                }
+
+                if (ownedUserIds.length > 0) {
+                    await tx
+                        .delete(verificationTokens)
+                        .where(inArray(verificationTokens.userId, ownedUserIds));
+                    await tx
+                        .delete(userSessions)
+                        .where(inArray(userSessions.userId, ownedUserIds));
+                    await tx
+                        .update(users)
+                        .set({ disabledBy: null })
+                        .where(inArray(users.disabledBy, ownedUserIds));
+                    await tx.delete(users).where(inArray(users.id, ownedUserIds));
+                }
+
+                await tx.execute(
+                    sql.raw(`
+                        ALTER TABLE "audit_logs" ENABLE TRIGGER "audit_logs_immutable_trg";
+                        ALTER TABLE "meetings" ENABLE TRIGGER "meetings_no_hard_delete_trg";
+                        ALTER TABLE "events" ENABLE TRIGGER "events_no_hard_delete_trg";
+                        ALTER TABLE "officer_appointments" ENABLE TRIGGER "officer_appointments_no_hard_delete_trg";
+                        ALTER TABLE "academic_terms" ENABLE TRIGGER "academic_terms_no_hard_delete_trg";
+                        ALTER TABLE "users" ENABLE TRIGGER "users_no_hard_delete_trg";
+                    `),
+                );
+            });
         }
         await conn.client.end();
     });
@@ -134,11 +398,21 @@ describe.skipIf(!directUrl)("M3B Tasks & Deliverables routes (local Supabase)", 
         creatorId: string,
         opts: {
             termId?: string;
-            status: "DRAFT" | "APPROVED" | "PUBLISHED" | "COMPLETED";
+            status:
+                | "DRAFT"
+                | "PENDING_REVIEW"
+                | "NEEDS_REVISION"
+                | "APPROVED"
+                | "PUBLISHED"
+                | "COMPLETED";
         },
     ) {
         const suffix = randomUUID().slice(0, 8);
         const now = new Date();
+        const isApprovedOrLater =
+            opts.status === "APPROVED" ||
+            opts.status === "PUBLISHED" ||
+            opts.status === "COMPLETED";
         const [ev] = await conn.db
             .insert(events)
             .values({
@@ -152,8 +426,8 @@ describe.skipIf(!directUrl)("M3B Tasks & Deliverables routes (local Supabase)", 
                 endAt: new Date("2026-11-25T17:00:00+08:00"),
                 status: opts.status,
                 createdBy: creatorId,
-                approvedBy: opts.status !== "DRAFT" ? creatorId : null,
-                approvedAt: opts.status !== "DRAFT" ? now : null,
+                approvedBy: isApprovedOrLater ? creatorId : null,
+                approvedAt: isApprovedOrLater ? now : null,
                 publishedBy:
                     opts.status === "PUBLISHED" || opts.status === "COMPLETED" ? creatorId : null,
                 publishedAt:
@@ -162,6 +436,7 @@ describe.skipIf(!directUrl)("M3B Tasks & Deliverables routes (local Supabase)", 
                 completedAt: opts.status === "COMPLETED" ? now : null,
             })
             .returning();
+        createdEventIds.push(ev.id);
         return ev;
     }
 
@@ -530,6 +805,7 @@ describe.skipIf(!directUrl)("M3B Tasks & Deliverables routes (local Supabase)", 
                 createdBy: superAdmin.user.id,
             })
             .returning();
+        createdTermIds.push(closedTerm.id);
         const [closedTask] = await conn.db
             .insert(tasks)
             .values({
@@ -1011,5 +1287,335 @@ describe.skipIf(!directUrl)("M3B Tasks & Deliverables routes (local Supabase)", 
         } finally {
             await locker.client.end({ timeout: 5 });
         }
+    });
+
+    it("enforces linked-document scope rules, workspace metadata filtering, pre-approval task gates under break-glass, and paginated KPI summaries", async () => {
+        const executive = await createTestUser("EXECUTIVE", { withAppointment: true });
+        const superAdmin = await createTestUser("SUPER_ADMIN");
+        const officerReader = await createTestUser("OFFICER", { withAppointment: true });
+
+        const eventA = await seedEvent(executive.user.id, { status: "APPROVED" });
+        const eventB = await seedEvent(executive.user.id, { status: "PUBLISHED" });
+        const draftEvent = await seedEvent(executive.user.id, { status: "DRAFT" });
+        const pendingEvent = await seedEvent(executive.user.id, { status: "PENDING_REVIEW" });
+        const revisionEvent = await seedEvent(executive.user.id, { status: "NEEDS_REVISION" });
+
+        const closedCode = `TK-DOC-CL-${randomUUID().slice(0, 6)}`;
+        const [closedTerm] = await conn.db
+            .insert(academicTerms)
+            .values({
+                code: closedCode,
+                name: `Closed ${closedCode}`,
+                startDate: "2024-01-01",
+                endDate: "2024-05-01",
+                status: "CLOSED",
+                closedAt: new Date(),
+                createdBy: superAdmin.user.id,
+            })
+            .returning();
+        createdTermIds.push(closedTerm.id);
+
+        const [meeting] = await conn.db
+            .insert(meetings)
+            .values({
+                academicTermId: activeTermId,
+                title: `Task Doc Isolation Meeting ${randomUUID().slice(0, 6)}`,
+                scheduledStartAt: new Date("2026-12-10T09:00:00+08:00"),
+                scheduledEndAt: new Date("2026-12-10T10:00:00+08:00"),
+                status: "SCHEDULED",
+                createdBy: executive.user.id,
+            })
+            .returning();
+        createdMeetingIds.push(meeting.id);
+
+        async function insertDoc(opts: {
+            title: string;
+            termId?: string;
+            eventId?: string | null;
+            meetingId?: string | null;
+        }) {
+            const [doc] = await conn.db
+                .insert(documents)
+                .values({
+                    academicTermId: opts.termId ?? activeTermId,
+                    documentTypeId: seededDocTypeId,
+                    eventId: opts.eventId ?? null,
+                    meetingId: opts.meetingId ?? null,
+                    title: opts.title,
+                    status: "APPROVED",
+                    storageMode: "EXTERNAL_LINK",
+                    webViewLink: `https://drive.google.com/file/d/${randomUUID().slice(0, 12)}/view`,
+                    uploadedBy: executive.user.id,
+                    approvedBy: executive.user.id,
+                    approvedAt: new Date(),
+                })
+                .returning();
+            createdDocIds.push(doc.id);
+            return doc;
+        }
+
+        const docTag = randomUUID().slice(0, 6);
+        const eventADoc = await insertDoc({ title: `EventA-Doc-${docTag}`, eventId: eventA.id });
+        const eventBDoc = await insertDoc({ title: `EventB-Doc-${docTag}`, eventId: eventB.id });
+        const draftDoc = await insertDoc({ title: `Draft-Doc-${docTag}`, eventId: draftEvent.id });
+        const generalDoc = await insertDoc({ title: `General-Doc-${docTag}` });
+        const meetingDoc = await insertDoc({
+            title: `Meeting-Doc-${docTag}`,
+            meetingId: meeting.id,
+        });
+        const closedTermDoc = await insertDoc({
+            title: `ClosedTerm-Doc-${docTag}`,
+            termId: closedTerm.id,
+        });
+
+        // Workspace metadata excludes meeting, DRAFT-event, and other-term documents
+        const meta = await loadTasksWorkspaceMeta(conn.db, officerReader.user.id);
+        const metaDocIds = new Set(meta.documents.map((d) => d.id));
+        expect(metaDocIds.has(eventADoc.id)).toBe(true);
+        expect(metaDocIds.has(eventBDoc.id)).toBe(true);
+        expect(metaDocIds.has(generalDoc.id)).toBe(true);
+        expect(metaDocIds.has(draftDoc.id)).toBe(false);
+        expect(metaDocIds.has(meetingDoc.id)).toBe(false);
+        expect(metaDocIds.has(closedTermDoc.id)).toBe(false);
+
+        // Event-scoped task POST/PATCH accepts only matching eventId document
+        cookieJar.value = executive.token;
+        for (const badDocId of [
+            eventBDoc.id,
+            generalDoc.id,
+            draftDoc.id,
+            meetingDoc.id,
+            closedTermDoc.id,
+        ]) {
+            const rejectedRes = await tasksPost(
+                makeJsonRequest("/api/tasks", "POST", {
+                    title: "Out-of-scope event doc link",
+                    eventId: eventA.id,
+                    linkedDocumentId: badDocId,
+                }),
+            );
+            expect(rejectedRes.status).toBe(400);
+            expect(await rejectedRes.json()).toMatchObject({
+                error: { code: "INVALID_LINKED_DOCUMENT" },
+            });
+        }
+
+        const validEventTaskRes = await tasksPost(
+            makeJsonRequest("/api/tasks", "POST", {
+                title: `Scoped Event Task ${docTag}`,
+                eventId: eventA.id,
+                linkedDocumentId: eventADoc.id,
+                dueAt: "2025-02-01T09:00:00+08:00",
+            }),
+        );
+        expect(validEventTaskRes.status).toBe(201);
+        const eventTaskId = (
+            (await validEventTaskRes.json()) as { data: { task: { id: string } } }
+        ).data.task.id;
+        createdTaskIds.push(eventTaskId);
+
+        for (const badDocId of [eventBDoc.id, generalDoc.id, meetingDoc.id, closedTermDoc.id]) {
+            const badPatch = await taskByIdPatch(
+                makeJsonRequest(`/api/tasks/${eventTaskId}`, "PATCH", {
+                    linkedDocumentId: badDocId,
+                }),
+                { params: Promise.resolve({ id: eventTaskId }) },
+            );
+            expect(badPatch.status).toBe(400);
+            expect(await badPatch.json()).toMatchObject({
+                error: { code: "INVALID_LINKED_DOCUMENT" },
+            });
+        }
+
+        // General task POST/PATCH accepts unlinked or non-DRAFT same-term event docs; rejects DRAFT, meeting, and closed-term docs
+        for (const badDocId of [draftDoc.id, meetingDoc.id, closedTermDoc.id]) {
+            const badGeneralPost = await tasksPost(
+                makeJsonRequest("/api/tasks", "POST", {
+                    title: "Out-of-scope general doc link",
+                    linkedDocumentId: badDocId,
+                }),
+            );
+            expect(badGeneralPost.status).toBe(400);
+            expect(await badGeneralPost.json()).toMatchObject({
+                error: { code: "INVALID_LINKED_DOCUMENT" },
+            });
+        }
+
+        const validGeneralRes = await tasksPost(
+            makeJsonRequest("/api/tasks", "POST", {
+                title: `Scoped General Task ${docTag}`,
+                linkedDocumentId: generalDoc.id,
+            }),
+        );
+        expect(validGeneralRes.status).toBe(201);
+        const generalTaskId = (
+            (await validGeneralRes.json()) as { data: { task: { id: string } } }
+        ).data.task.id;
+        createdTaskIds.push(generalTaskId);
+
+        const validNonDraftEventDocPatch = await taskByIdPatch(
+            makeJsonRequest(`/api/tasks/${generalTaskId}`, "PATCH", {
+                linkedDocumentId: eventADoc.id,
+            }),
+            { params: Promise.resolve({ id: generalTaskId }) },
+        );
+        expect(validNonDraftEventDocPatch.status).toBe(200);
+
+        const blockedDraftDocPatch = await taskByIdPatch(
+            makeJsonRequest(`/api/tasks/${generalTaskId}`, "PATCH", {
+                linkedDocumentId: draftDoc.id,
+            }),
+            { params: Promise.resolve({ id: generalTaskId }) },
+        );
+        expect(blockedDraftDocPatch.status).toBe(400);
+        expect(await blockedDraftDocPatch.json()).toMatchObject({
+            error: { code: "INVALID_LINKED_DOCUMENT" },
+        });
+
+        // Pre-approval events reject task POST/PATCH/DELETE even under SUPER_ADMIN break-glass
+        cookieJar.value = superAdmin.token;
+        for (const preEvent of [draftEvent, pendingEvent, revisionEvent]) {
+            const bgPost = await tasksPost(
+                makeJsonRequest("/api/tasks", "POST", {
+                    title: "Pre-Approval Break-Glass Task",
+                    eventId: preEvent.id,
+                    breakGlass: true,
+                    reason: "Testing pre-approval lifecycle enforcement on task creation.",
+                }),
+            );
+            expect(bgPost.status).toBe(409);
+            expect(await bgPost.json()).toMatchObject({
+                error: { code: "EVENT_NOT_APPROVED" },
+            });
+
+            const [seededPreTask] = await conn.db
+                .insert(tasks)
+                .values({
+                    academicTermId: activeTermId,
+                    eventId: preEvent.id,
+                    title: `Seeded Pre-Approval Task ${docTag}`,
+                    status: "TO_DO",
+                    priority: "LOW",
+                    createdBy: executive.user.id,
+                })
+                .returning();
+            createdTaskIds.push(seededPreTask.id);
+
+            const bgPatch = await taskByIdPatch(
+                makeJsonRequest(`/api/tasks/${seededPreTask.id}`, "PATCH", {
+                    status: "IN_PROGRESS",
+                    breakGlass: true,
+                    reason: "Testing pre-approval lifecycle enforcement on task update.",
+                }),
+                { params: Promise.resolve({ id: seededPreTask.id }) },
+            );
+            expect(bgPatch.status).toBe(409);
+            expect(await bgPatch.json()).toMatchObject({
+                error: { code: "EVENT_NOT_APPROVED" },
+            });
+
+            const bgDelete = await taskByIdDelete(
+                makeJsonRequest(`/api/tasks/${seededPreTask.id}`, "DELETE", {
+                    breakGlass: true,
+                    reason: "Testing pre-approval lifecycle enforcement on task delete.",
+                }),
+                { params: Promise.resolve({ id: seededPreTask.id }) },
+            );
+            expect(bgDelete.status).toBe(409);
+            expect(await bgDelete.json()).toMatchObject({
+                error: { code: "EVENT_NOT_APPROVED" },
+            });
+        }
+
+        // Paginated GET /api/tasks returns consistent authorized aggregate KPI summary across pages
+        const kpiTag = `KPI-${randomUUID().slice(0, 8)}`;
+        const seededKpiRows = await conn.db
+            .insert(tasks)
+            .values([
+                {
+                    academicTermId: activeTermId,
+                    eventId: eventA.id,
+                    title: `${kpiTag} Overdue Open`,
+                    status: "TO_DO",
+                    priority: "HIGH",
+                    dueAt: new Date("2025-01-15T10:00:00+08:00"),
+                    createdBy: executive.user.id,
+                },
+                {
+                    academicTermId: activeTermId,
+                    eventId: eventA.id,
+                    title: `${kpiTag} Review Item`,
+                    status: "FOR_REVIEW",
+                    priority: "MEDIUM",
+                    createdBy: executive.user.id,
+                },
+                {
+                    academicTermId: activeTermId,
+                    eventId: eventA.id,
+                    title: `${kpiTag} Completed Item`,
+                    status: "DONE",
+                    priority: "LOW",
+                    createdBy: executive.user.id,
+                    completedBy: executive.user.id,
+                    completedAt: new Date(),
+                },
+                {
+                    academicTermId: activeTermId,
+                    eventId: draftEvent.id,
+                    title: `${kpiTag} Hidden Draft Item`,
+                    status: "FOR_REVIEW",
+                    priority: "URGENT",
+                    dueAt: new Date("2025-01-15T10:00:00+08:00"),
+                    createdBy: executive.user.id,
+                },
+            ])
+            .returning({ id: tasks.id });
+        for (const r of seededKpiRows) {
+            createdTaskIds.push(r.id);
+        }
+
+        cookieJar.value = officerReader.token;
+        const page1Res = await tasksGet(
+            makeJsonRequest(`/api/tasks?q=${encodeURIComponent(kpiTag)}&page=1&limit=2`, "GET"),
+        );
+        const page2Res = await tasksGet(
+            makeJsonRequest(`/api/tasks?q=${encodeURIComponent(kpiTag)}&page=2&limit=2`, "GET"),
+        );
+        expect(page1Res.status).toBe(200);
+        expect(page2Res.status).toBe(200);
+        const page1Body = (await page1Res.json()) as {
+            data: {
+                items: Array<{ id: string }>;
+                pagination: { total: number };
+                summary: {
+                    openCount: number;
+                    overdueCount: number;
+                    reviewCount: number;
+                    doneCount: number;
+                };
+            };
+        };
+        const page2Body = (await page2Res.json()) as {
+            data: {
+                items: Array<{ id: string }>;
+                pagination: { total: number };
+                summary: {
+                    openCount: number;
+                    overdueCount: number;
+                    reviewCount: number;
+                    doneCount: number;
+                };
+            };
+        };
+        expect(page1Body.data.pagination.total).toBe(3);
+        expect(page1Body.data.items).toHaveLength(2);
+        expect(page2Body.data.items).toHaveLength(1);
+        expect(page1Body.data.summary).toEqual({
+            openCount: 2,
+            overdueCount: 1,
+            reviewCount: 1,
+            doneCount: 1,
+        });
+        expect(page2Body.data.summary).toEqual(page1Body.data.summary);
     });
 });

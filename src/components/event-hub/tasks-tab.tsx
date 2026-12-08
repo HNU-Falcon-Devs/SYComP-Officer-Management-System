@@ -1,15 +1,18 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
     AlertCircle,
     ArrowRight,
     CalendarClock,
     CheckCircle2,
     CheckSquare,
+    ChevronLeft,
+    ChevronRight,
     ExternalLink,
     Columns3,
     List,
+    Loader2,
     Lock,
     Pencil,
     Plus,
@@ -30,6 +33,7 @@ import type {
 import {
     TASK_PRIORITIES,
     TASK_STATUSES,
+    TASKS_DEFAULT_LIMIT,
     type EventTaskProgressSummary,
     type TaskDocumentOption,
     type TaskDto,
@@ -99,10 +103,9 @@ export function EventTasksTab({
     );
 
     const canCreateTask =
-        isSuperAdmin ||
-        (!isLocked &&
-            !isPreApproval &&
-            (isExecutive || headedCommitteeIds.size > 0));
+        !isLocked &&
+        !isPreApproval &&
+        (isSuperAdmin || isExecutive || headedCommitteeIds.size > 0);
 
     const committeeOptions: TaskWorkspaceCommitteeOption[] = useMemo(
         () =>
@@ -116,8 +119,12 @@ export function EventTasksTab({
         [committees, eventId, headedCommitteeIds],
     );
 
-    const [loading, setLoading] = useState(true);
+    const [loading, setLoading] = useState(!isPreApproval);
+    const [loadingPage, setLoadingPage] = useState(false);
     const [tasks, setTasks] = useState<TaskDto[]>([]);
+    const [total, setTotal] = useState(0);
+    const [page, setPage] = useState(1);
+    const [eventSummary, setEventSummary] = useState<EventTaskProgressSummary | null>(null);
     const [eventDocs, setEventDocs] = useState<TaskDocumentOption[]>([]);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -139,46 +146,134 @@ export function EventTasksTab({
     } | null>(null);
 
     const onTaskStatsChangeRef = useRef(onTaskStatsChange);
+    const requestSeqRef = useRef(0);
+    const didInitRef = useRef(false);
     useEffect(() => {
         onTaskStatsChangeRef.current = onTaskStatsChange;
     }, [onTaskStatsChange]);
 
+    const applyEventSummary = useCallback((summary?: EventTaskProgressSummary) => {
+        if (!summary) return;
+        setEventSummary(summary);
+        onTaskStatsChangeRef.current?.(summary);
+    }, []);
+
+    const fetchEventTasks = useCallback(
+        async (overrides?: {
+            targetPage?: number;
+            nextCommittee?: string;
+            nextAssignee?: string;
+            nextPriority?: TaskPriority | "";
+            nextStatus?: TaskStatus | "";
+            nextQ?: string;
+        }) => {
+            if (isPreApproval) return;
+            const effPage = overrides?.targetPage ?? 1;
+            const effCommittee = overrides?.nextCommittee ?? committeeFilter;
+            const effAssignee = overrides?.nextAssignee ?? assigneeFilter;
+            const effPriority = overrides?.nextPriority ?? priorityFilter;
+            const effStatus = overrides?.nextStatus ?? statusFilter;
+            const effQ = overrides?.nextQ ?? q;
+
+            const seq = ++requestSeqRef.current;
+            setLoadingPage(true);
+            setErrorMsg(null);
+            try {
+                const params = new URLSearchParams({
+                    eventId,
+                    page: String(effPage),
+                    limit: String(TASKS_DEFAULT_LIMIT),
+                });
+                if (effCommittee === "__event_wide__") {
+                    params.set("generalOnly", "true");
+                } else if (effCommittee) {
+                    params.set("committeeId", effCommittee);
+                }
+                if (effAssignee) params.set("assigneeId", effAssignee);
+                if (effPriority) params.set("priority", effPriority);
+                if (effStatus) params.set("status", effStatus);
+                if (effQ.trim()) params.set("q", effQ.trim());
+
+                const res = await fetch(`${ROUTES.api.tasks}?${params.toString()}`);
+                const payload = (await res.json()) as {
+                    data?: {
+                        items: TaskDto[];
+                        pagination: { page: number; total: number };
+                        eventSummary?: EventTaskProgressSummary;
+                    };
+                    error?: { message?: string };
+                };
+                if (seq !== requestSeqRef.current) return;
+                if (!res.ok || !payload.data) {
+                    setErrorMsg(payload.error?.message ?? "Failed to load event tasks.");
+                    return;
+                }
+                setTasks(payload.data.items);
+                setTotal(payload.data.pagination.total);
+                setPage(payload.data.pagination.page);
+                applyEventSummary(payload.data.eventSummary);
+            } catch {
+                if (seq === requestSeqRef.current) {
+                    setErrorMsg("Network error while loading event tasks.");
+                }
+            } finally {
+                if (seq === requestSeqRef.current) {
+                    setLoadingPage(false);
+                }
+            }
+        },
+        [
+            applyEventSummary,
+            assigneeFilter,
+            committeeFilter,
+            eventId,
+            isPreApproval,
+            priorityFilter,
+            q,
+            statusFilter,
+        ],
+    );
+
     useEffect(() => {
+        if (isPreApproval) {
+            return;
+        }
         let cancelled = false;
         async function loadInitial() {
+            const seq = ++requestSeqRef.current;
             try {
                 const [tasksRes, docsRes] = await Promise.all([
                     fetch(
                         `${ROUTES.api.tasks}?${new URLSearchParams({
                             eventId,
-                            limit: "100",
+                            page: "1",
+                            limit: String(TASKS_DEFAULT_LIMIT),
                         }).toString()}`,
                     ),
                     fetch(
                         `${ROUTES.api.documents}?${new URLSearchParams({
                             eventId,
-                            limit: "50",
+                            limit: "100",
                         }).toString()}`,
                     ),
                 ]);
-                if (cancelled) return;
+                if (cancelled || seq !== requestSeqRef.current) return;
 
                 const tasksPayload = (await tasksRes.json()) as {
                     data?: {
                         items: TaskDto[];
+                        pagination: { page: number; total: number };
                         eventSummary?: EventTaskProgressSummary;
                     };
                     error?: { message?: string };
                 };
-                if (!cancelled) {
-                    if (!tasksRes.ok || !tasksPayload.data) {
-                        setErrorMsg(tasksPayload.error?.message ?? "Failed to load event tasks.");
-                    } else {
-                        setTasks(tasksPayload.data.items);
-                        if (tasksPayload.data.eventSummary) {
-                            onTaskStatsChangeRef.current?.(tasksPayload.data.eventSummary);
-                        }
-                    }
+                if (!tasksRes.ok || !tasksPayload.data) {
+                    setErrorMsg(tasksPayload.error?.message ?? "Failed to load event tasks.");
+                } else {
+                    setTasks(tasksPayload.data.items);
+                    setTotal(tasksPayload.data.pagination.total);
+                    setPage(tasksPayload.data.pagination.page);
+                    applyEventSummary(tasksPayload.data.eventSummary);
                 }
 
                 if (docsRes.ok) {
@@ -188,25 +283,29 @@ export function EventTasksTab({
                                 id: string;
                                 title: string;
                                 event: { id: string } | null;
+                                meeting?: { id: string } | null;
                             }>;
                         };
                     };
                     if (!cancelled && docsPayload.data) {
                         setEventDocs(
-                            docsPayload.data.items.map((d) => ({
-                                id: d.id,
-                                title: d.title,
-                                eventId: d.event?.id ?? null,
-                            })),
+                            docsPayload.data.items
+                                .filter((d) => d.event?.id === eventId && !d.meeting)
+                                .map((d) => ({
+                                    id: d.id,
+                                    title: d.title,
+                                    eventId,
+                                })),
                         );
                     }
                 }
             } catch {
-                if (!cancelled) {
+                if (!cancelled && seq === requestSeqRef.current) {
                     setErrorMsg("Network error while loading event tasks.");
                 }
             } finally {
                 if (!cancelled) {
+                    didInitRef.current = true;
                     setLoading(false);
                 }
             }
@@ -215,32 +314,17 @@ export function EventTasksTab({
         return () => {
             cancelled = true;
         };
-    }, [eventId]);
+    }, [applyEventSummary, eventId, isPreApproval]);
 
-    const filteredTasks = useMemo(() => {
-        const needle = q.trim().toLowerCase();
-        return tasks.filter((task) => {
-            if (committeeFilter === "__event_wide__" && task.committee !== null) return false;
-            if (
-                committeeFilter &&
-                committeeFilter !== "__event_wide__" &&
-                task.committee?.id !== committeeFilter
-            ) {
-                return false;
-            }
-            if (assigneeFilter && !task.assignees.some((a) => a.userId === assigneeFilter)) {
-                return false;
-            }
-            if (priorityFilter && task.priority !== priorityFilter) return false;
-            if (statusFilter && task.status !== statusFilter) return false;
-            if (needle) {
-                const inTitle = task.title.toLowerCase().includes(needle);
-                const inDesc = (task.description ?? "").toLowerCase().includes(needle);
-                if (!inTitle && !inDesc) return false;
-            }
-            return true;
-        });
-    }, [assigneeFilter, committeeFilter, priorityFilter, q, statusFilter, tasks]);
+    useEffect(() => {
+        if (!didInitRef.current || isPreApproval) return;
+        const timer = window.setTimeout(() => {
+            void fetchEventTasks({ targetPage: 1, nextQ: q });
+        }, 200);
+        return () => window.clearTimeout(timer);
+        // Only trigger debounced server search when `q` changes
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [q]);
 
     async function runStatusUpdate(
         task: TaskDto,
@@ -271,11 +355,10 @@ export function EventTasksTab({
             setTasks((prev) =>
                 prev.map((t) => (t.id === task.id ? payload.data!.task : t)),
             );
-            if (payload.data.eventSummary) {
-                onTaskStatsChange?.(payload.data.eventSummary);
-            }
+            applyEventSummary(payload.data.eventSummary);
             setPendingBg(null);
             toast.success(`Task moved to ${COLUMN_LABELS[nextStatus]}.`);
+            void fetchEventTasks({ targetPage: page });
         } catch {
             setErrorMsg("Network error while updating task status.");
         } finally {
@@ -302,12 +385,13 @@ export function EventTasksTab({
                 setErrorMsg(payload.error?.message ?? "Failed to delete task.");
                 return;
             }
+            const nextPage = tasks.length === 1 && page > 1 ? page - 1 : page;
             setTasks((prev) => prev.filter((t) => t.id !== task.id));
-            if (payload.data?.eventSummary) {
-                onTaskStatsChange?.(payload.data.eventSummary);
-            }
+            setTotal((prev) => Math.max(0, prev - 1));
+            applyEventSummary(payload.data?.eventSummary);
             setPendingBg(null);
             toast.success("Task removed.");
+            void fetchEventTasks({ targetPage: nextPage });
         } catch {
             setErrorMsg("Network error while deleting task.");
         } finally {
@@ -317,6 +401,7 @@ export function EventTasksTab({
 
     function requestStatusChange(task: TaskDto, nextStatus: TaskStatus) {
         if (isSuperAdmin) {
+            setErrorMsg(null);
             setPendingBg({
                 actionLabel: nextStatus === "DONE" ? "TASK_COMPLETED" : "TASK_STATUS_UPDATED",
                 targetLabel: `${task.title} -> ${COLUMN_LABELS[nextStatus]}`,
@@ -329,6 +414,7 @@ export function EventTasksTab({
 
     function requestDelete(task: TaskDto) {
         if (isSuperAdmin) {
+            setErrorMsg(null);
             setPendingBg({
                 actionLabel: "TASK_DELETED",
                 targetLabel: task.title,
@@ -346,9 +432,10 @@ export function EventTasksTab({
         const isOwnCommitteeHead = Boolean(
             task.committee && headedCommitteeIds.has(task.committee.id),
         );
-        const canManage = isSuperAdmin || (!isLocked && (isExecutive || isOwnCommitteeHead));
+        const canManage =
+            !isLocked && !isPreApproval && (isSuperAdmin || isExecutive || isOwnCommitteeHead);
         const isAssigned = task.assignees.some((a) => a.userId === actorId);
-        const canProgress = canManage || (!isLocked && isAssigned);
+        const canProgress = canManage || (!isLocked && !isPreApproval && isAssigned);
         return { canManage, canProgress };
     }
 
@@ -490,9 +577,16 @@ export function EventTasksTab({
         );
     }
 
+    const totalPages = Math.max(1, Math.ceil(total / TASKS_DEFAULT_LIMIT));
+    const completedDisplay = eventSummary?.completedTaskCount ?? 0;
+    const totalEventTasksDisplay = eventSummary?.taskCount ?? total;
+    const hasActiveFilter = Boolean(
+        q.trim() || committeeFilter || assigneeFilter || priorityFilter || statusFilter,
+    );
+
     return (
         <div className="flex flex-col gap-5">
-            {errorMsg ? (
+            {errorMsg && !pendingBg ? (
                 <div
                     role="alert"
                     aria-live="polite"
@@ -503,7 +597,7 @@ export function EventTasksTab({
                 </div>
             ) : null}
 
-            {isLocked && !isSuperAdmin ? (
+            {isLocked ? (
                 <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/50 px-3.5 py-2.5 text-xs text-muted-foreground">
                     <Lock className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
                     <span>
@@ -517,8 +611,8 @@ export function EventTasksTab({
                 <div>
                     <h2 className="text-base font-semibold">Event Tasks &amp; Deliverables</h2>
                     <p className="text-xs text-muted-foreground">
-                        {tasks.filter((t) => t.status === "DONE").length} of {tasks.length}{" "}
-                        completed across committees &amp; event-wide work.
+                        {completedDisplay} of {totalEventTasksDisplay} completed across committees
+                        &amp; event-wide work.
                     </p>
                 </div>
 
@@ -588,7 +682,11 @@ export function EventTasksTab({
                 <select
                     aria-label="Filter by committee"
                     value={committeeFilter}
-                    onChange={(e) => setCommitteeFilter(e.target.value)}
+                    onChange={(e) => {
+                        const next = e.target.value;
+                        setCommitteeFilter(next);
+                        void fetchEventTasks({ targetPage: 1, nextCommittee: next });
+                    }}
                     className="min-h-11 rounded-md border border-border bg-card px-3 text-sm sm:min-h-10"
                 >
                     <option value="">All Scopes</option>
@@ -602,7 +700,11 @@ export function EventTasksTab({
                 <select
                     aria-label="Filter by assignee"
                     value={assigneeFilter}
-                    onChange={(e) => setAssigneeFilter(e.target.value)}
+                    onChange={(e) => {
+                        const next = e.target.value;
+                        setAssigneeFilter(next);
+                        void fetchEventTasks({ targetPage: 1, nextAssignee: next });
+                    }}
                     className="min-h-11 rounded-md border border-border bg-card px-3 text-sm sm:min-h-10"
                 >
                     <option value="">All Assignees</option>
@@ -615,7 +717,11 @@ export function EventTasksTab({
                 <select
                     aria-label="Filter by priority"
                     value={priorityFilter}
-                    onChange={(e) => setPriorityFilter(e.target.value as TaskPriority | "")}
+                    onChange={(e) => {
+                        const next = e.target.value as TaskPriority | "";
+                        setPriorityFilter(next);
+                        void fetchEventTasks({ targetPage: 1, nextPriority: next });
+                    }}
                     className="min-h-11 rounded-md border border-border bg-card px-3 text-sm sm:min-h-10"
                 >
                     <option value="">All Priorities</option>
@@ -628,7 +734,11 @@ export function EventTasksTab({
                 <select
                     aria-label="Filter by status"
                     value={statusFilter}
-                    onChange={(e) => setStatusFilter(e.target.value as TaskStatus | "")}
+                    onChange={(e) => {
+                        const next = e.target.value as TaskStatus | "";
+                        setStatusFilter(next);
+                        void fetchEventTasks({ targetPage: 1, nextStatus: next });
+                    }}
                     className="min-h-11 rounded-md border border-border bg-card px-3 text-sm sm:min-h-10"
                 >
                     <option value="">All Statuses</option>
@@ -640,7 +750,7 @@ export function EventTasksTab({
                 </select>
             </div>
 
-            {filteredTasks.length === 0 ? (
+            {tasks.length === 0 ? (
                 <Card>
                     <CardContent className="flex flex-col items-center justify-center gap-2 py-12 text-center">
                         <CheckSquare
@@ -649,7 +759,7 @@ export function EventTasksTab({
                             aria-hidden="true"
                         />
                         <p className="text-sm text-muted-foreground">
-                            {tasks.length === 0
+                            {totalEventTasksDisplay === 0 && !hasActiveFilter
                                 ? "No deliverables have been created for this event yet."
                                 : "No tasks match the selected filters."}
                         </p>
@@ -658,7 +768,7 @@ export function EventTasksTab({
             ) : viewMode === "list" ? (
                 <div className="overflow-hidden rounded-lg border border-border bg-card">
                     <ul className="divide-y divide-border">
-                        {filteredTasks.map((task) => (
+                        {tasks.map((task) => (
                             <li
                                 key={task.id}
                                 className="flex flex-col gap-3 p-4 lg:flex-row lg:items-start lg:justify-between"
@@ -722,7 +832,7 @@ export function EventTasksTab({
             ) : (
                 <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
                     {TASK_STATUSES.map((colStatus) => {
-                        const colItems = filteredTasks.filter((t) => t.status === colStatus);
+                        const colItems = tasks.filter((t) => t.status === colStatus);
                         return (
                             <div
                                 key={colStatus}
@@ -784,6 +894,53 @@ export function EventTasksTab({
                 </div>
             )}
 
+            {total > 0 ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-4 py-2.5 text-xs">
+                    <span className="inline-flex items-center gap-2 font-mono text-muted-foreground">
+                        {loadingPage ? (
+                            <Loader2
+                                className="size-3.5 animate-spin"
+                                strokeWidth={1.75}
+                                aria-hidden="true"
+                            />
+                        ) : null}
+                        <span>
+                            Showing {tasks.length} of {total} &bull; Page {page} of {totalPages}
+                        </span>
+                    </span>
+                    <div className="flex items-center gap-2">
+                        <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            disabled={page <= 1 || loadingPage}
+                            onClick={() => void fetchEventTasks({ targetPage: page - 1 })}
+                        >
+                            <ChevronLeft
+                                className="size-3.5"
+                                strokeWidth={1.75}
+                                aria-hidden="true"
+                            />
+                            <span>Previous</span>
+                        </Button>
+                        <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            disabled={page >= totalPages || loadingPage}
+                            onClick={() => void fetchEventTasks({ targetPage: page + 1 })}
+                        >
+                            <span>Next</span>
+                            <ChevronRight
+                                className="size-3.5"
+                                strokeWidth={1.75}
+                                aria-hidden="true"
+                            />
+                        </Button>
+                    </div>
+                </div>
+            ) : null}
+
             <TaskFormModal
                 open={formOpen}
                 userRole={userRole}
@@ -796,7 +953,7 @@ export function EventTasksTab({
                     setFormOpen(false);
                     setEditingTask(null);
                 }}
-                onSaved={(saved, eventSummary) => {
+                onSaved={(saved, nextSummary) => {
                     setFormOpen(false);
                     setEditingTask(null);
                     setTasks((prev) => {
@@ -805,9 +962,8 @@ export function EventTasksTab({
                             ? prev.map((t) => (t.id === saved.id ? saved : t))
                             : [saved, ...prev];
                     });
-                    if (eventSummary) {
-                        onTaskStatsChange?.(eventSummary);
-                    }
+                    applyEventSummary(nextSummary);
+                    void fetchEventTasks({ targetPage: editingTask ? page : 1 });
                 }}
             />
 
@@ -816,7 +972,11 @@ export function EventTasksTab({
                 actionLabel={pendingBg?.actionLabel ?? ""}
                 targetLabel={pendingBg?.targetLabel ?? ""}
                 submitting={Boolean(busyTaskId)}
-                onCancel={() => setPendingBg(null)}
+                error={pendingBg ? errorMsg : null}
+                onCancel={() => {
+                    setErrorMsg(null);
+                    setPendingBg(null);
+                }}
                 onConfirm={(reason) => pendingBg?.run(reason)}
             />
         </div>

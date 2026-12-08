@@ -36,6 +36,7 @@ export default async function TasksPage() {
                 defaultScope={defaultScope}
                 initialItems={listResult.items}
                 initialTotal={listResult.total}
+                initialSummary={listResult.summary}
                 terms={meta.terms}
                 activeTerm={meta.activeTerm}
                 events={meta.events}

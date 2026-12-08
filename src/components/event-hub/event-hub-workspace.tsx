@@ -130,10 +130,10 @@ export function EventHubWorkspace({
         event.status === "DRAFT" || event.status === "NEEDS_REVISION";
 
     const canEdit =
-        isSuperAdmin ||
-        (!isLocked &&
-            ((isAuthorEditableStatus && (isAuthor || isExecutive)) ||
-                (!isAuthorEditableStatus && isExecutive)));
+        !isLocked &&
+        (isSuperAdmin ||
+            (isAuthorEditableStatus && (isAuthor || isExecutive)) ||
+            (!isAuthorEditableStatus && isExecutive));
 
     const canSubmitOrResubmit =
         !isLocked && isAuthorEditableStatus && (isAuthor || isExecutive || isSuperAdmin);
@@ -306,6 +306,7 @@ export function EventHubWorkspace({
     }
 
     function triggerSimpleTransition(action: EventTransitionAction, auditLabel: string) {
+        setErrorMsg(null);
         if (isSuperAdmin) {
             setBgAction({ actionLabel: auditLabel, action });
             return;
@@ -594,7 +595,7 @@ export function EventHubWorkspace({
                 </div>
             </div>
 
-            {isLocked && !isSuperAdmin ? (
+            {isLocked ? (
                 <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/50 px-3.5 py-2.5 text-xs text-muted-foreground">
                     <Lock className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
                     <span>
@@ -602,12 +603,12 @@ export function EventHubWorkspace({
                         {event.academicTerm.status === "CLOSED"
                             ? "in a closed academic term"
                             : event.status.toLowerCase()}
-                        . Operational mutations are locked except via Super Admin break-glass.
+                        . Operational mutations are permanently locked.
                     </span>
                 </div>
             ) : null}
 
-            {errorMsg ? (
+            {errorMsg && !editOpen && !bgAction ? (
                 <div
                     role="alert"
                     aria-live="polite"
@@ -870,7 +871,7 @@ export function EventHubWorkspace({
                                     </ol>
                                 )}
 
-                                {!isLocked || isSuperAdmin ? (
+                                {!isLocked ? (
                                     <form
                                         onSubmit={handleCommentSubmit}
                                         className="flex flex-col gap-3 border-t border-border pt-4"
@@ -1111,11 +1112,29 @@ export function EventHubWorkspace({
                                 size="icon"
                                 disabled={savingEdit}
                                 aria-label="Close edit dialog"
-                                onClick={() => setEditOpen(false)}
+                                onClick={() => {
+                                    setErrorMsg(null);
+                                    setEditOpen(false);
+                                }}
                             >
                                 <X className="size-4" strokeWidth={1.75} aria-hidden="true" />
                             </Button>
                         </div>
+
+                        {errorMsg ? (
+                            <div
+                                role="alert"
+                                aria-live="polite"
+                                className="mt-4 flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm font-medium text-destructive"
+                            >
+                                <AlertCircle
+                                    className="mt-0.5 size-4 shrink-0"
+                                    strokeWidth={1.75}
+                                    aria-hidden="true"
+                                />
+                                <span>{errorMsg}</span>
+                            </div>
+                        ) : null}
 
                         <form onSubmit={handleEditSave} className="mt-4 flex flex-col gap-4">
                             <div className="flex flex-col gap-1.5">
@@ -1249,7 +1268,10 @@ export function EventHubWorkspace({
                                     type="button"
                                     variant="ghost"
                                     disabled={savingEdit}
-                                    onClick={() => setEditOpen(false)}
+                                    onClick={() => {
+                                        setErrorMsg(null);
+                                        setEditOpen(false);
+                                    }}
                                 >
                                     Cancel
                                 </Button>
@@ -1273,7 +1295,11 @@ export function EventHubWorkspace({
                 actionLabel={bgAction?.actionLabel ?? ""}
                 targetLabel={event.title}
                 submitting={savingTransition}
-                onCancel={() => setBgAction(null)}
+                error={bgAction ? errorMsg : null}
+                onCancel={() => {
+                    setErrorMsg(null);
+                    setBgAction(null);
+                }}
                 onConfirm={(reason) => {
                     if (!bgAction) return;
                     return executeTransition(bgAction.action, { breakGlassReason: reason });

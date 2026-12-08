@@ -25,6 +25,7 @@ import {
     loadTaskDetailById,
     queryTasksList,
     validateActiveTermAssignees,
+    validateTaskLinkedDocument,
 } from "./_lib/queries";
 import {
     createTaskSchema,
@@ -89,6 +90,7 @@ export async function GET(request: Request) {
                     limit: query.limit,
                     total: listResult.total,
                 },
+                summary: listResult.summary,
                 ...(eventSummary ? { eventSummary } : {}),
             },
             200,
@@ -150,140 +152,194 @@ export async function POST(request: Request) {
         const now = new Date();
         const ip = getClientIp(request);
 
-        const outcome = await runAuthorizedTransaction(
-            db,
-            {
-                actorUserId: session?.user.id,
-                permission: "event:workspace:view",
-                academicTermId,
-                academicTermLockMode: "share",
-                eventId: input.eventId ?? undefined,
-                eventLockMode: "share",
-                extraLocks: { users: input.assigneeIds.map((id) => ({ id, mode: "share" as const })) },
-            },
-            async (tx, { actor: lockedActor, term, event }) => {
-                if (input.eventId && !event) {
-                    await assertActorCanAttemptMutation(tx, lockedActor, permission);
-                    return { kind: "event_not_found" as const };
-                }
+        let preloadedDocEventId: string | undefined;
+        if (input.linkedDocumentId && !input.eventId) {
+            const [preDoc] = await db
+                .select({ eventId: documents.eventId })
+                .from(documents)
+                .where(eq(documents.id, input.linkedDocumentId))
+                .limit(1);
+            if (preDoc?.eventId) {
+                preloadedDocEventId = preDoc.eventId;
+            }
+        }
 
-                let committee: { id: string } | undefined;
-                if (input.committeeId && event) {
-                    [committee] = await tx
-                        .select({ id: eventCommittees.id })
-                        .from(eventCommittees)
-                        .where(
-                            and(
-                                eq(eventCommittees.id, input.committeeId),
-                                eq(eventCommittees.eventId, event.id),
-                            ),
-                        )
-                        .for("share")
-                        .limit(1);
-                }
+        type CreateOutcome =
+            | { kind: "event_not_found" }
+            | { kind: "committee_not_found" }
+            | { kind: "event_not_approved" }
+            | { kind: "invalid_assignee"; message: string }
+            | { kind: "invalid_document"; message: string }
+            | { kind: "retry_doc_event_lock"; docEventId: string }
+            | { kind: "created"; id: string };
 
-                const activeAuth = await authorize(
-                    {
-                        actor: lockedActor,
-                        breakGlass: input.breakGlass,
-                        reason: input.reason,
-                    },
-                    permission,
-                    {
-                        academicTermId,
-                        termStatus: term?.status ?? null,
-                        eventId: event?.id,
-                        eventStatus: event ? event.status : null,
-                        committeeId: input.committeeId ?? undefined,
-                    },
-                    createDrizzleAuthorizeDeps(tx),
-                );
-                const { actor, isBreakGlass, reason } = activeAuth;
-
-                if (input.committeeId && !committee) {
-                    return { kind: "committee_not_found" as const };
-                }
-
-                if (event && !TASK_ELIGIBLE_EVENT_STATUSES.has(event.status) && !isBreakGlass) {
-                    return { kind: "event_not_approved" as const };
-                }
-
-                const assigneeCheck = await validateActiveTermAssignees(
-                    tx,
-                    input.assigneeIds,
+        let outcome: CreateOutcome = {
+            kind: "invalid_document",
+            message: "Linked document was not found.",
+        };
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+            const currentDocEventLockId = preloadedDocEventId;
+            outcome = await runAuthorizedTransaction(
+                db,
+                {
+                    actorUserId: session?.user.id,
+                    permission: "event:workspace:view",
                     academicTermId,
-                );
-                if (!assigneeCheck.ok) {
-                    return { kind: "invalid_assignee" as const, message: assigneeCheck.message };
-                }
-
-                if (input.linkedDocumentId) {
-                    const [doc] = await tx
-                        .select({ id: documents.id })
-                        .from(documents)
-                        .where(eq(documents.id, input.linkedDocumentId))
-                        .limit(1);
-                    if (!doc) {
-                        return { kind: "invalid_document" as const };
-                    }
-                }
-
-                const [inserted] = await tx
-                    .insert(tasks)
-                    .values({
-                        academicTermId,
-                        eventId: input.eventId ?? null,
-                        committeeId: input.committeeId ?? null,
-                        title: input.title,
-                        description: input.description ?? null,
-                        status: "TO_DO",
-                        priority: input.priority,
-                        dueAt,
-                        linkedDocumentId: input.linkedDocumentId ?? null,
-                        createdBy: actor.id,
-                        completedBy: null,
-                        completedAt: null,
-                        createdAt: now,
-                        updatedAt: now,
-                    })
-                    .returning({ id: tasks.id });
-
-                if (assigneeCheck.uniqueIds.length > 0) {
-                    await tx.insert(taskAssignees).values(
-                        assigneeCheck.uniqueIds.map((userId) => ({
-                            taskId: inserted.id,
-                            userId,
-                            assignedBy: actor.id,
-                            assignedAt: now,
-                        })),
-                    );
-                }
-
-                await writeAuditLog(tx, {
-                    actorId: actor.id,
-                    action: "TASK_CREATED",
-                    entityType: "task",
-                    entityId: inserted.id,
-                    beforeState: null,
-                    afterState: {
-                        academicTermId,
-                        eventId: input.eventId ?? null,
-                        committeeId: input.committeeId ?? null,
-                        title: input.title,
-                        status: "TO_DO",
-                        priority: input.priority,
-                        dueAt: dueAt?.toISOString() ?? null,
-                        linkedDocumentId: input.linkedDocumentId ?? null,
-                        assigneeIds: assigneeCheck.uniqueIds,
+                    academicTermLockMode: "share",
+                    eventId: input.eventId ?? undefined,
+                    eventLockMode: "share",
+                    extraLocks: {
+                        ...(currentDocEventLockId
+                            ? { events: [{ id: currentDocEventLockId, mode: "share" as const }] }
+                            : {}),
+                        users: input.assigneeIds.map((id) => ({ id, mode: "share" as const })),
                     },
-                    reason: isBreakGlass ? reason : input.reason?.trim() || null,
-                    ipAddress: ip,
-                    breakGlass: isBreakGlass,
-                });
+                },
+                async (tx, { actor: lockedActor, term, event, scope }): Promise<CreateOutcome> => {
+                    if (input.eventId && !event) {
+                        await assertActorCanAttemptMutation(tx, lockedActor, permission);
+                        return { kind: "event_not_found" };
+                    }
 
-                return { kind: "created" as const, id: inserted.id };
-            },
-        );
+                    let committee: { id: string } | undefined;
+                    if (input.committeeId && event) {
+                        [committee] = await tx
+                            .select({ id: eventCommittees.id })
+                            .from(eventCommittees)
+                            .where(
+                                and(
+                                    eq(eventCommittees.id, input.committeeId),
+                                    eq(eventCommittees.eventId, event.id),
+                                ),
+                            )
+                            .for("share")
+                            .limit(1);
+                    }
+
+                    const activeAuth = await authorize(
+                        {
+                            actor: lockedActor,
+                            breakGlass: input.breakGlass,
+                            reason: input.reason,
+                        },
+                        permission,
+                        {
+                            academicTermId,
+                            termStatus: term?.status ?? null,
+                            eventId: event?.id,
+                            eventStatus: event ? event.status : null,
+                            committeeId: input.committeeId ?? undefined,
+                        },
+                        createDrizzleAuthorizeDeps(tx),
+                    );
+                    const { actor, isBreakGlass, reason } = activeAuth;
+
+                    if (input.committeeId && !committee) {
+                        return { kind: "committee_not_found" };
+                    }
+
+                    if (event && !TASK_ELIGIBLE_EVENT_STATUSES.has(event.status)) {
+                        return { kind: "event_not_approved" };
+                    }
+
+                    const assigneeCheck = await validateActiveTermAssignees(
+                        tx,
+                        input.assigneeIds,
+                        academicTermId,
+                    );
+                    if (!assigneeCheck.ok) {
+                        return { kind: "invalid_assignee", message: assigneeCheck.message };
+                    }
+
+                    if (input.linkedDocumentId) {
+                        const docCheck = await validateTaskLinkedDocument(tx, {
+                            linkedDocumentId: input.linkedDocumentId,
+                            academicTermId,
+                            eventId: input.eventId ?? null,
+                            lockedEventsById: scope.eventsById,
+                            preloadedDocEventId: currentDocEventLockId,
+                        });
+                        if (!docCheck.ok) {
+                            if (docCheck.kind === "retry_doc_event_lock") {
+                                return {
+                                    kind: "retry_doc_event_lock",
+                                    docEventId: docCheck.docEventId,
+                                };
+                            }
+                            return { kind: "invalid_document", message: docCheck.message };
+                        }
+                    }
+
+                    const [inserted] = await tx
+                        .insert(tasks)
+                        .values({
+                            academicTermId,
+                            eventId: input.eventId ?? null,
+                            committeeId: input.committeeId ?? null,
+                            title: input.title,
+                            description: input.description ?? null,
+                            status: "TO_DO",
+                            priority: input.priority,
+                            dueAt,
+                            linkedDocumentId: input.linkedDocumentId ?? null,
+                            createdBy: actor.id,
+                            completedBy: null,
+                            completedAt: null,
+                            createdAt: now,
+                            updatedAt: now,
+                        })
+                        .returning({ id: tasks.id });
+
+                    if (assigneeCheck.uniqueIds.length > 0) {
+                        await tx.insert(taskAssignees).values(
+                            assigneeCheck.uniqueIds.map((userId) => ({
+                                taskId: inserted.id,
+                                userId,
+                                assignedBy: actor.id,
+                                assignedAt: now,
+                            })),
+                        );
+                    }
+
+                    await writeAuditLog(tx, {
+                        actorId: actor.id,
+                        action: "TASK_CREATED",
+                        entityType: "task",
+                        entityId: inserted.id,
+                        beforeState: null,
+                        afterState: {
+                            academicTermId,
+                            eventId: input.eventId ?? null,
+                            committeeId: input.committeeId ?? null,
+                            title: input.title,
+                            status: "TO_DO",
+                            priority: input.priority,
+                            dueAt: dueAt?.toISOString() ?? null,
+                            linkedDocumentId: input.linkedDocumentId ?? null,
+                            assigneeIds: assigneeCheck.uniqueIds,
+                        },
+                        reason: isBreakGlass ? reason : input.reason?.trim() || null,
+                        ipAddress: ip,
+                        breakGlass: isBreakGlass,
+                    });
+
+                    return { kind: "created", id: inserted.id };
+                },
+            );
+            if (outcome.kind === "retry_doc_event_lock") {
+                preloadedDocEventId = outcome.docEventId;
+                continue;
+            }
+            break;
+        }
+
+        if (outcome.kind === "retry_doc_event_lock") {
+            return apiError(
+                409,
+                "TASK_STATE_CHANGED",
+                "Linked document changed while the task was being created. Retry.",
+            );
+        }
 
         if (outcome.kind === "event_not_found") {
             return apiError(404, "EVENT_NOT_FOUND", "Target event was not found.");
@@ -306,7 +362,7 @@ export async function POST(request: Request) {
             return apiError(400, "INVALID_TASK_ASSIGNEE", outcome.message);
         }
         if (outcome.kind === "invalid_document") {
-            return apiError(400, "INVALID_LINKED_DOCUMENT", "Linked document was not found.");
+            return apiError(400, "INVALID_LINKED_DOCUMENT", outcome.message);
         }
         const createdId = outcome.id;
 

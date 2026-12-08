@@ -59,15 +59,27 @@ async function loadActorsByIds(
     return new Map(rows.map((row) => [row.id, row]));
 }
 
+export async function hasEventSlugConflict(
+    db: DbExecutor,
+    slug: string,
+): Promise<boolean> {
+    const normalized = slug.trim().toLowerCase();
+    const [existing] = await db
+        .select({ id: events.id })
+        .from(events)
+        .where(ilike(events.slug, escapeLikePattern(normalized)))
+        .limit(1);
+    return Boolean(existing);
+}
+
 export async function generateUniqueEventSlug(
     db: DbExecutor,
     preferredTitleOrSlug: string,
     explicitSlug?: string,
 ): Promise<string> {
-    const base = explicitSlug ? explicitSlug : slugifyEventTitle(preferredTitleOrSlug);
-    if (explicitSlug) {
-        return base;
-    }
+    const base = explicitSlug
+        ? explicitSlug.trim().toLowerCase()
+        : slugifyEventTitle(preferredTitleOrSlug);
 
     const existing = await db
         .select({ slug: events.slug })

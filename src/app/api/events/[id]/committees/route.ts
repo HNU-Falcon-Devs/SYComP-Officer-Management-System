@@ -100,7 +100,7 @@ export async function POST(
                 }
                 const { actor, isBreakGlass, reason } = auth;
 
-                if (!COMMITTEE_ELIGIBLE_EVENT_STATUSES.has(current.status) && !isBreakGlass) {
+                if (!COMMITTEE_ELIGIBLE_EVENT_STATUSES.has(current.status)) {
                     return { kind: "not_approved" as const };
                 }
 

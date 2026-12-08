@@ -1,17 +1,25 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDb, type DbConnection, type DbTransaction } from "@/db";
 import { seedDatabase } from "@/db/seed";
 import {
     academicTerms,
+    announcements,
     attendanceCheckpoints,
+    attendanceRecords,
     auditLogs,
+    documents,
+    eventCommitteeMembers,
     eventCommittees,
+    eventProposalReviews,
     events,
     officerAppointments,
+    taskAssignees,
+    tasks,
     userSessions,
     users,
+    verificationTokens,
 } from "@/db/schema";
 import { hashPassword, normalizeDefaultPassword } from "@/lib/auth/password";
 import { createSession, SESSION_COOKIE_NAME } from "@/lib/auth/session";
@@ -64,6 +72,8 @@ describe.skipIf(!directUrl)("M3B Events, Lifecycle, Event Hub & Committees route
     let conn: DbConnection;
     let activeTermId: string;
     const createdUserIds: string[] = [];
+    const createdTermIds: string[] = [];
+    const createdEventIds: string[] = [];
 
     beforeAll(async () => {
         await seedDatabase(directUrl!);
@@ -82,11 +92,264 @@ describe.skipIf(!directUrl)("M3B Events, Lifecycle, Event Hub & Committees route
 
     afterAll(async () => {
         if (!conn) return;
-        // Historical tables (events, academic_terms, officer_appointments, users) prohibit hard deletes
-        if (createdUserIds.length > 0) {
-            await conn.db
-                .delete(userSessions)
-                .where(inArray(userSessions.userId, createdUserIds));
+        const ownedUserIds = Array.from(new Set(createdUserIds));
+        const ownedTermIds = Array.from(new Set(createdTermIds));
+
+        if (ownedUserIds.length > 0 || ownedTermIds.length > 0 || createdEventIds.length > 0) {
+            await conn.db.transaction(async (tx) => {
+                const eventPredicates = [
+                    ...(createdEventIds.length > 0 ? [inArray(events.id, createdEventIds)] : []),
+                    ...(ownedUserIds.length > 0 ? [inArray(events.createdBy, ownedUserIds)] : []),
+                    ...(ownedTermIds.length > 0
+                        ? [inArray(events.academicTermId, ownedTermIds)]
+                        : []),
+                ];
+                const ownedEvents =
+                    eventPredicates.length > 0
+                        ? await tx
+                              .select({ id: events.id })
+                              .from(events)
+                              .where(or(...eventPredicates))
+                        : [];
+                const ownedEventIds = ownedEvents.map((r) => r.id);
+
+                const committeePredicates = [
+                    ...(ownedEventIds.length > 0
+                        ? [inArray(eventCommittees.eventId, ownedEventIds)]
+                        : []),
+                    ...(ownedUserIds.length > 0
+                        ? [
+                              inArray(eventCommittees.createdBy, ownedUserIds),
+                              inArray(eventCommittees.headUserId, ownedUserIds),
+                          ]
+                        : []),
+                ];
+                const ownedCommittees =
+                    committeePredicates.length > 0
+                        ? await tx
+                              .select({ id: eventCommittees.id })
+                              .from(eventCommittees)
+                              .where(or(...committeePredicates))
+                        : [];
+                const ownedCommitteeIds = ownedCommittees.map((r) => r.id);
+
+                const taskPredicates = [
+                    ...(ownedEventIds.length > 0 ? [inArray(tasks.eventId, ownedEventIds)] : []),
+                    ...(ownedTermIds.length > 0
+                        ? [inArray(tasks.academicTermId, ownedTermIds)]
+                        : []),
+                    ...(ownedUserIds.length > 0 ? [inArray(tasks.createdBy, ownedUserIds)] : []),
+                ];
+                const ownedTasks =
+                    taskPredicates.length > 0
+                        ? await tx
+                              .select({ id: tasks.id })
+                              .from(tasks)
+                              .where(or(...taskPredicates))
+                        : [];
+                const ownedTaskIds = ownedTasks.map((r) => r.id);
+
+                const checkpointPredicates = [
+                    ...(ownedEventIds.length > 0
+                        ? [inArray(attendanceCheckpoints.eventId, ownedEventIds)]
+                        : []),
+                    ...(ownedUserIds.length > 0
+                        ? [inArray(attendanceCheckpoints.createdBy, ownedUserIds)]
+                        : []),
+                ];
+                const ownedCheckpoints =
+                    checkpointPredicates.length > 0
+                        ? await tx
+                              .select({ id: attendanceCheckpoints.id })
+                              .from(attendanceCheckpoints)
+                              .where(or(...checkpointPredicates))
+                        : [];
+                const ownedCheckpointIds = ownedCheckpoints.map((r) => r.id);
+
+                const allOwnedEntityIds = Array.from(
+                    new Set([
+                        ...ownedUserIds,
+                        ...ownedTermIds,
+                        ...ownedEventIds,
+                        ...ownedCommitteeIds,
+                        ...ownedTaskIds,
+                        ...ownedCheckpointIds,
+                    ]),
+                );
+
+                await tx.execute(
+                    sql.raw(`
+                        ALTER TABLE "audit_logs" DISABLE TRIGGER "audit_logs_immutable_trg";
+                        ALTER TABLE "attendance_records" DISABLE TRIGGER "attendance_records_no_hard_delete_trg";
+                        ALTER TABLE "events" DISABLE TRIGGER "events_no_hard_delete_trg";
+                        ALTER TABLE "officer_appointments" DISABLE TRIGGER "officer_appointments_no_hard_delete_trg";
+                        ALTER TABLE "academic_terms" DISABLE TRIGGER "academic_terms_no_hard_delete_trg";
+                        ALTER TABLE "users" DISABLE TRIGGER "users_no_hard_delete_trg";
+                    `),
+                );
+
+                const auditPredicates = [
+                    ...(ownedUserIds.length > 0
+                        ? [inArray(auditLogs.actorId, ownedUserIds)]
+                        : []),
+                    ...(allOwnedEntityIds.length > 0
+                        ? [inArray(auditLogs.entityId, allOwnedEntityIds)]
+                        : []),
+                ];
+                if (auditPredicates.length > 0) {
+                    await tx.delete(auditLogs).where(or(...auditPredicates));
+                }
+
+                const assigneePredicates = [
+                    ...(ownedTaskIds.length > 0
+                        ? [inArray(taskAssignees.taskId, ownedTaskIds)]
+                        : []),
+                    ...(ownedUserIds.length > 0
+                        ? [
+                              inArray(taskAssignees.userId, ownedUserIds),
+                              inArray(taskAssignees.assignedBy, ownedUserIds),
+                          ]
+                        : []),
+                ];
+                if (assigneePredicates.length > 0) {
+                    await tx.delete(taskAssignees).where(or(...assigneePredicates));
+                }
+                if (ownedTaskIds.length > 0) {
+                    await tx.delete(tasks).where(inArray(tasks.id, ownedTaskIds));
+                }
+
+                const docPredicates = [
+                    ...(ownedEventIds.length > 0
+                        ? [inArray(documents.eventId, ownedEventIds)]
+                        : []),
+                    ...(ownedTermIds.length > 0
+                        ? [inArray(documents.academicTermId, ownedTermIds)]
+                        : []),
+                    ...(ownedUserIds.length > 0
+                        ? [inArray(documents.uploadedBy, ownedUserIds)]
+                        : []),
+                ];
+                if (docPredicates.length > 0) {
+                    await tx.delete(documents).where(or(...docPredicates));
+                }
+
+                const attRecordPredicates = [
+                    ...(ownedCheckpointIds.length > 0
+                        ? [inArray(attendanceRecords.checkpointId, ownedCheckpointIds)]
+                        : []),
+                    ...(ownedUserIds.length > 0
+                        ? [
+                              inArray(attendanceRecords.userId, ownedUserIds),
+                              inArray(attendanceRecords.recordedBy, ownedUserIds),
+                          ]
+                        : []),
+                ];
+                if (attRecordPredicates.length > 0) {
+                    await tx.delete(attendanceRecords).where(or(...attRecordPredicates));
+                }
+                if (ownedCheckpointIds.length > 0) {
+                    await tx
+                        .delete(attendanceCheckpoints)
+                        .where(inArray(attendanceCheckpoints.id, ownedCheckpointIds));
+                }
+
+                const memberPredicates = [
+                    ...(ownedCommitteeIds.length > 0
+                        ? [inArray(eventCommitteeMembers.committeeId, ownedCommitteeIds)]
+                        : []),
+                    ...(ownedUserIds.length > 0
+                        ? [
+                              inArray(eventCommitteeMembers.userId, ownedUserIds),
+                              inArray(eventCommitteeMembers.addedBy, ownedUserIds),
+                          ]
+                        : []),
+                ];
+                if (memberPredicates.length > 0) {
+                    await tx.delete(eventCommitteeMembers).where(or(...memberPredicates));
+                }
+                if (ownedCommitteeIds.length > 0) {
+                    await tx
+                        .delete(eventCommittees)
+                        .where(inArray(eventCommittees.id, ownedCommitteeIds));
+                }
+
+                const reviewPredicates = [
+                    ...(ownedEventIds.length > 0
+                        ? [inArray(eventProposalReviews.eventId, ownedEventIds)]
+                        : []),
+                    ...(ownedUserIds.length > 0
+                        ? [inArray(eventProposalReviews.reviewerId, ownedUserIds)]
+                        : []),
+                ];
+                if (reviewPredicates.length > 0) {
+                    await tx.delete(eventProposalReviews).where(or(...reviewPredicates));
+                }
+
+                const announcementPredicates = [
+                    ...(ownedEventIds.length > 0
+                        ? [inArray(announcements.eventId, ownedEventIds)]
+                        : []),
+                    ...(ownedTermIds.length > 0
+                        ? [inArray(announcements.academicTermId, ownedTermIds)]
+                        : []),
+                    ...(ownedUserIds.length > 0
+                        ? [inArray(announcements.authoredBy, ownedUserIds)]
+                        : []),
+                ];
+                if (announcementPredicates.length > 0) {
+                    await tx.delete(announcements).where(or(...announcementPredicates));
+                }
+
+                if (ownedEventIds.length > 0) {
+                    await tx.delete(events).where(inArray(events.id, ownedEventIds));
+                }
+
+                const appointmentPredicates = [
+                    ...(ownedUserIds.length > 0
+                        ? [
+                              inArray(officerAppointments.userId, ownedUserIds),
+                              inArray(officerAppointments.appointedBy, ownedUserIds),
+                          ]
+                        : []),
+                    ...(ownedTermIds.length > 0
+                        ? [inArray(officerAppointments.academicTermId, ownedTermIds)]
+                        : []),
+                ];
+                if (appointmentPredicates.length > 0) {
+                    await tx.delete(officerAppointments).where(or(...appointmentPredicates));
+                }
+
+                if (ownedTermIds.length > 0) {
+                    await tx
+                        .delete(academicTerms)
+                        .where(inArray(academicTerms.id, ownedTermIds));
+                }
+
+                if (ownedUserIds.length > 0) {
+                    await tx
+                        .delete(verificationTokens)
+                        .where(inArray(verificationTokens.userId, ownedUserIds));
+                    await tx
+                        .delete(userSessions)
+                        .where(inArray(userSessions.userId, ownedUserIds));
+                    await tx
+                        .update(users)
+                        .set({ disabledBy: null })
+                        .where(inArray(users.disabledBy, ownedUserIds));
+                    await tx.delete(users).where(inArray(users.id, ownedUserIds));
+                }
+
+                await tx.execute(
+                    sql.raw(`
+                        ALTER TABLE "audit_logs" ENABLE TRIGGER "audit_logs_immutable_trg";
+                        ALTER TABLE "attendance_records" ENABLE TRIGGER "attendance_records_no_hard_delete_trg";
+                        ALTER TABLE "events" ENABLE TRIGGER "events_no_hard_delete_trg";
+                        ALTER TABLE "officer_appointments" ENABLE TRIGGER "officer_appointments_no_hard_delete_trg";
+                        ALTER TABLE "academic_terms" ENABLE TRIGGER "academic_terms_no_hard_delete_trg";
+                        ALTER TABLE "users" ENABLE TRIGGER "users_no_hard_delete_trg";
+                    `),
+                );
+            });
         }
         await conn.client.end();
     });
@@ -778,6 +1041,7 @@ describe.skipIf(!directUrl)("M3B Events, Lifecycle, Event Hub & Committees route
                 createdBy: superAdmin.user.id,
             })
             .returning();
+        createdTermIds.push(closedTerm.id);
 
         const wildcardQuery = `100%_Literal_${randomUUID().slice(0, 6)}`;
         const [closedEvent] = await conn.db
@@ -1102,5 +1366,204 @@ describe.skipIf(!directUrl)("M3B Events, Lifecycle, Event Hub & Committees route
         } finally {
             await locker.client.end({ timeout: 5 });
         }
+    });
+
+    it("enforces pre-approval committee/roster gates under break-glass and prevents cross-term slug shadowing", async () => {
+        const executive = await createTestUser("EXECUTIVE", { withAppointment: true });
+        const superAdmin = await createTestUser("SUPER_ADMIN");
+        const headOfficer = await createTestUser("OFFICER", { withAppointment: true });
+        const rosterOfficer = await createTestUser("OFFICER", { withAppointment: true });
+
+        for (const preApprovalStatus of ["DRAFT", "PENDING_REVIEW", "NEEDS_REVISION"] as const) {
+            const [preEvent] = await conn.db
+                .insert(events)
+                .values({
+                    academicTermId: activeTermId,
+                    title: `PreApproval ${preApprovalStatus} ${randomUUID().slice(0, 6)}`,
+                    slug: `preapproval-${preApprovalStatus.toLowerCase()}-${randomUUID().slice(0, 8)}`,
+                    descriptionHtml: "<p>Pre-approval lifecycle check</p>",
+                    startAt: new Date("2026-12-15T08:00:00+08:00"),
+                    endAt: new Date("2026-12-15T12:00:00+08:00"),
+                    status: preApprovalStatus,
+                    createdBy: executive.user.id,
+                })
+                .returning();
+            createdEventIds.push(preEvent.id);
+
+            const [seededCommittee] = await conn.db
+                .insert(eventCommittees)
+                .values({
+                    eventId: preEvent.id,
+                    name: `Seeded-${randomUUID().slice(0, 6)}`,
+                    headUserId: headOfficer.user.id,
+                    createdBy: executive.user.id,
+                })
+                .returning();
+            await conn.db.insert(eventCommitteeMembers).values({
+                committeeId: seededCommittee.id,
+                userId: rosterOfficer.user.id,
+                addedBy: executive.user.id,
+            });
+
+            cookieJar.value = superAdmin.token;
+            const bgCreateCom = await committeesPost(
+                makeJsonRequest(`/api/events/${preEvent.id}/committees`, "POST", {
+                    name: "Break-Glass Pre-Approval Committee",
+                    headUserId: headOfficer.user.id,
+                    breakGlass: true,
+                    reason: "Checking pre-approval lifecycle gate under break-glass.",
+                }),
+                { params: Promise.resolve({ id: preEvent.id }) },
+            );
+            expect(bgCreateCom.status).toBe(409);
+            expect(await bgCreateCom.json()).toMatchObject({
+                error: { code: "EVENT_NOT_APPROVED" },
+            });
+
+            const bgPatchCom = await committeePatch(
+                makeJsonRequest(
+                    `/api/events/${preEvent.id}/committees/${seededCommittee.id}`,
+                    "PATCH",
+                    {
+                        name: "Renamed Before Approval",
+                        breakGlass: true,
+                        reason: "Checking pre-approval committee patch gate under break-glass.",
+                    },
+                ),
+                {
+                    params: Promise.resolve({
+                        id: preEvent.id,
+                        committeeId: seededCommittee.id,
+                    }),
+                },
+            );
+            expect(bgPatchCom.status).toBe(409);
+            expect(await bgPatchCom.json()).toMatchObject({
+                error: { code: "EVENT_NOT_APPROVED" },
+            });
+
+            const bgAddMember = await committeeMemberPost(
+                makeJsonRequest(
+                    `/api/events/${preEvent.id}/committees/${seededCommittee.id}/members`,
+                    "POST",
+                    {
+                        userId: executive.user.id,
+                        breakGlass: true,
+                        reason: "Checking pre-approval roster post gate under break-glass.",
+                    },
+                ),
+                {
+                    params: Promise.resolve({
+                        id: preEvent.id,
+                        committeeId: seededCommittee.id,
+                    }),
+                },
+            );
+            expect(bgAddMember.status).toBe(409);
+            expect(await bgAddMember.json()).toMatchObject({
+                error: { code: "EVENT_NOT_APPROVED" },
+            });
+
+            const bgRemoveMember = await committeeMemberDelete(
+                makeJsonRequest(
+                    `/api/events/${preEvent.id}/committees/${seededCommittee.id}/members`,
+                    "DELETE",
+                    {
+                        userId: rosterOfficer.user.id,
+                        breakGlass: true,
+                        reason: "Checking pre-approval roster delete gate under break-glass.",
+                    },
+                ),
+                {
+                    params: Promise.resolve({
+                        id: preEvent.id,
+                        committeeId: seededCommittee.id,
+                    }),
+                },
+            );
+            expect(bgRemoveMember.status).toBe(409);
+            expect(await bgRemoveMember.json()).toMatchObject({
+                error: { code: "EVENT_NOT_APPROVED" },
+            });
+        }
+
+        // Cross-term explicit slug collision is rejected while auto-generated title slug deduplicates
+        const histCode = `EV-HIST-${randomUUID().slice(0, 6)}`;
+        const [histTerm] = await conn.db
+            .insert(academicTerms)
+            .values({
+                code: histCode,
+                name: `Historical ${histCode}`,
+                startDate: "2024-08-01",
+                endDate: "2024-12-15",
+                status: "CLOSED",
+                closedAt: new Date(),
+                createdBy: superAdmin.user.id,
+            })
+            .returning();
+        createdTermIds.push(histTerm.id);
+
+        const baseSlug = `general-assembly-${randomUUID().slice(0, 6).toLowerCase()}`;
+        const [historicalEvent] = await conn.db
+            .insert(events)
+            .values({
+                academicTermId: histTerm.id,
+                title: `General Assembly ${baseSlug.split("-").at(-1)}`,
+                slug: baseSlug,
+                descriptionHtml: "<p>Historical assembly archive</p>",
+                venue: "HNU Gym",
+                publicSummary: "Historical general assembly.",
+                startAt: new Date("2024-09-10T08:00:00+08:00"),
+                endAt: new Date("2024-09-10T12:00:00+08:00"),
+                status: "COMPLETED",
+                createdBy: executive.user.id,
+                approvedBy: executive.user.id,
+                approvedAt: new Date("2024-09-01T08:00:00+08:00"),
+                publishedBy: executive.user.id,
+                publishedAt: new Date("2024-09-02T08:00:00+08:00"),
+                completedBy: executive.user.id,
+                completedAt: new Date("2024-09-10T13:00:00+08:00"),
+            })
+            .returning();
+        createdEventIds.push(historicalEvent.id);
+
+        cookieJar.value = executive.token;
+        const collidingExplicitRes = await eventsPost(
+            makeJsonRequest("/api/events", "POST", {
+                title: "Active Term General Assembly",
+                slug: baseSlug,
+                descriptionHtml: "<p>Attempting to reuse historical slug</p>",
+                startAt: "2026-12-18T08:00:00+08:00",
+                endAt: "2026-12-18T12:00:00+08:00",
+            }),
+        );
+        expect(collidingExplicitRes.status).toBe(409);
+        expect(await collidingExplicitRes.json()).toMatchObject({
+            error: { code: "EVENT_SLUG_CONFLICT" },
+        });
+
+        const autoDedupRes = await eventsPost(
+            makeJsonRequest("/api/events", "POST", {
+                title: baseSlug.replace(/-/g, " "),
+                descriptionHtml: "<p>Auto-deduplicated across terms</p>",
+                startAt: "2026-12-18T08:00:00+08:00",
+                endAt: "2026-12-18T12:00:00+08:00",
+            }),
+        );
+        expect(autoDedupRes.status).toBe(201);
+        const autoDedupEvent = (
+            (await autoDedupRes.json()) as { data: { event: { id: string; slug: string } } }
+        ).data.event;
+        createdEventIds.push(autoDedupEvent.id);
+        expect(autoDedupEvent.slug).toBe(`${baseSlug}-2`);
+
+        const histLookupRes = await eventByIdGet(
+            makeJsonRequest(`/api/events/${baseSlug}`, "GET"),
+            { params: Promise.resolve({ id: baseSlug }) },
+        );
+        expect(histLookupRes.status).toBe(200);
+        expect(
+            ((await histLookupRes.json()) as { data: { event: { id: string } } }).data.event.id,
+        ).toBe(historicalEvent.id);
     });
 });

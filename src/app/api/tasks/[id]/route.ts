@@ -18,11 +18,13 @@ import {
     loadEventTaskProgressSummary,
     loadTaskDetailById,
     validateActiveTermAssignees,
+    validateTaskLinkedDocument,
 } from "../_lib/queries";
 import {
     deleteTaskSchema,
     isPgForeignKeyViolation,
     isReviewerOnlyStatusTransition,
+    TASK_ELIGIBLE_EVENT_STATUSES,
     updateTaskSchema,
     type TaskStatus,
 } from "../_lib/validation";
@@ -122,13 +124,34 @@ export async function PATCH(
         const ip = getClientIp(request);
         const now = new Date();
 
+        let preloadedDocEventId: string | undefined;
+        if (
+            input.linkedDocumentId !== undefined &&
+            input.linkedDocumentId !== null &&
+            !loaded.raw.eventId
+        ) {
+            const [preDoc] = await db
+                .select({ eventId: documents.eventId })
+                .from(documents)
+                .where(eq(documents.id, input.linkedDocumentId))
+                .limit(1);
+            if (preDoc?.eventId) {
+                preloadedDocEventId = preDoc.eventId;
+            }
+        }
+
         type PatchOutcome =
             | { kind: "not_found" }
-            | { kind: "state_changed"; nextSnapshot?: typeof tasks.$inferSelect }
+            | {
+                  kind: "state_changed";
+                  nextSnapshot?: typeof tasks.$inferSelect;
+                  nextDocEventId?: string;
+              }
+            | { kind: "event_not_approved" }
             | { kind: "invalid_scope_general" }
             | { kind: "invalid_scope_target" }
             | { kind: "invalid_assignee"; message: string }
-            | { kind: "invalid_document" }
+            | { kind: "invalid_document"; message: string }
             | { kind: "unchanged"; dto: typeof loaded.dto; eventId: string | null }
             | { kind: "updated"; id: string; eventId: string | null };
 
@@ -136,6 +159,7 @@ export async function PATCH(
         let outcome: PatchOutcome = { kind: "state_changed" };
         for (let attempt = 0; attempt < 2; attempt += 1) {
             const snapshot = currentSnapshot;
+            const currentDocEventLockId = preloadedDocEventId;
             outcome = await runAuthorizedTransaction(
                 db,
                 {
@@ -146,13 +170,16 @@ export async function PATCH(
                     eventId: snapshot.eventId ?? undefined,
                     eventLockMode: "share",
                     extraLocks: {
+                        ...(currentDocEventLockId
+                            ? { events: [{ id: currentDocEventLockId, mode: "share" as const }] }
+                            : {}),
                         users: (input.assigneeIds ?? []).map((uid) => ({
                             id: uid,
                             mode: "share" as const,
                         })),
                     },
                 },
-                async (tx, { actor: lockedActor, term, event }): Promise<PatchOutcome> => {
+                async (tx, { actor: lockedActor, term, event, scope }): Promise<PatchOutcome> => {
                     const candidateCommitteeIds = Array.from(
                         new Set(
                             [snapshot.committeeId, input.committeeId ?? null].filter(
@@ -254,6 +281,10 @@ export async function PATCH(
                     );
                     const { actor, isBreakGlass, reason } = activeAuth;
 
+                    if (event && !TASK_ELIGIBLE_EVENT_STATUSES.has(event.status)) {
+                        return { kind: "event_not_approved" };
+                    }
+
                     if (committeeChanged && nextCommitteeId !== null) {
                         if (!existing.eventId) {
                             return { kind: "invalid_scope_general" };
@@ -280,13 +311,22 @@ export async function PATCH(
                     }
 
                     if (input.linkedDocumentId !== undefined && input.linkedDocumentId !== null) {
-                        const [doc] = await tx
-                            .select({ id: documents.id })
-                            .from(documents)
-                            .where(eq(documents.id, input.linkedDocumentId))
-                            .limit(1);
-                        if (!doc) {
-                            return { kind: "invalid_document" };
+                        const docCheck = await validateTaskLinkedDocument(tx, {
+                            linkedDocumentId: input.linkedDocumentId,
+                            academicTermId: existing.academicTermId,
+                            eventId: existing.eventId,
+                            lockedEventsById: scope.eventsById,
+                            preloadedDocEventId: currentDocEventLockId,
+                        });
+                        if (!docCheck.ok) {
+                            if (docCheck.kind === "retry_doc_event_lock") {
+                                return {
+                                    kind: "state_changed",
+                                    nextSnapshot: existing,
+                                    nextDocEventId: docCheck.docEventId,
+                                };
+                            }
+                            return { kind: "invalid_document", message: docCheck.message };
                         }
                     }
 
@@ -411,8 +451,16 @@ export async function PATCH(
                     return { kind: "updated", id: existing.id, eventId: existing.eventId };
                 },
             );
-            if (outcome.kind === "state_changed" && outcome.nextSnapshot) {
-                currentSnapshot = outcome.nextSnapshot;
+            if (
+                outcome.kind === "state_changed" &&
+                (outcome.nextSnapshot || outcome.nextDocEventId)
+            ) {
+                if (outcome.nextSnapshot) {
+                    currentSnapshot = outcome.nextSnapshot;
+                }
+                if (outcome.nextDocEventId) {
+                    preloadedDocEventId = outcome.nextDocEventId;
+                }
                 continue;
             }
             break;
@@ -426,6 +474,13 @@ export async function PATCH(
                 409,
                 "TASK_STATE_CHANGED",
                 "Task changed while the update was pending. Reload and retry.",
+            );
+        }
+        if (outcome.kind === "event_not_approved") {
+            return apiError(
+                409,
+                "EVENT_NOT_APPROVED",
+                "Event tasks can only be modified while the event proposal is APPROVED or PUBLISHED.",
             );
         }
         if (outcome.kind === "invalid_scope_general") {
@@ -446,7 +501,7 @@ export async function PATCH(
             return apiError(400, "INVALID_TASK_ASSIGNEE", outcome.message);
         }
         if (outcome.kind === "invalid_document") {
-            return apiError(400, "INVALID_LINKED_DOCUMENT", "Linked document was not found.");
+            return apiError(400, "INVALID_LINKED_DOCUMENT", outcome.message);
         }
 
         if (outcome.kind === "unchanged") {
@@ -515,6 +570,7 @@ export async function DELETE(
         type DeleteOutcome =
             | { kind: "not_found" }
             | { kind: "state_changed"; nextSnapshot?: typeof tasks.$inferSelect }
+            | { kind: "event_not_approved" }
             | { kind: "deleted"; id: string; eventId: string | null };
 
         let currentSnapshot = loaded.raw;
@@ -589,6 +645,10 @@ export async function DELETE(
                     );
                     const { actor, isBreakGlass, reason } = activeAuth;
 
+                    if (event && !TASK_ELIGIBLE_EVENT_STATUSES.has(event.status)) {
+                        return { kind: "event_not_approved" };
+                    }
+
                     await tx.delete(tasks).where(eq(tasks.id, current.id));
 
                     await writeAuditLog(tx, {
@@ -628,6 +688,13 @@ export async function DELETE(
                 409,
                 "TASK_STATE_CHANGED",
                 "Task changed while the deletion was pending. Reload and retry.",
+            );
+        }
+        if (outcome.kind === "event_not_approved") {
+            return apiError(
+                409,
+                "EVENT_NOT_APPROVED",
+                "Event tasks can only be modified while the event proposal is APPROVED or PUBLISHED.",
             );
         }
 

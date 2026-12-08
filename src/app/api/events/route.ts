@@ -17,6 +17,7 @@ import { runAuthorizedTransaction } from "@/lib/auth/tx-guards";
 import { sanitizeRichText } from "@/lib/security/sanitize";
 import {
     generateUniqueEventSlug,
+    hasEventSlugConflict,
     loadEventDetailByIdOrSlug,
     queryEventsList,
 } from "./_lib/queries";
@@ -109,6 +110,10 @@ export async function POST(request: Request) {
                     return { kind: "empty_description" as const };
                 }
 
+                if (input.slug && (await hasEventSlugConflict(tx, input.slug))) {
+                    return { kind: "slug_conflict" as const };
+                }
+
                 const slug = await generateUniqueEventSlug(tx, input.title, input.slug);
 
                 const [inserted] = await tx
@@ -169,6 +174,13 @@ export async function POST(request: Request) {
                 400,
                 "EMPTY_DESCRIPTION",
                 "Proposal description must contain readable text after HTML sanitization.",
+            );
+        }
+        if (outcome.kind === "slug_conflict") {
+            return apiError(
+                409,
+                "EVENT_SLUG_CONFLICT",
+                "An event with this slug already exists.",
             );
         }
         const createdId = outcome.id;

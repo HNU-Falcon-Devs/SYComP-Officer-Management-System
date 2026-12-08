@@ -42,6 +42,7 @@ import {
     type TaskDocumentOption,
     type TaskDto,
     type TasksListQuery,
+    type TasksListSummary,
     type TaskWorkspaceCommitteeOption,
     type TaskWorkspaceEventOption,
 } from "./validation";
@@ -106,12 +107,22 @@ async function hydrateTasksDto(
         docId: string | null;
         docTitle: string | null;
         docWebViewLink: string | null;
+        docAcademicTermId: string | null;
+        docEventId: string | null;
+        docMeetingId: string | null;
     }>,
 ): Promise<TaskDto[]> {
     if (rows.length === 0) return [];
 
     const taskIds = rows.map((r) => r.task.id);
-    const [assigneeRows, actorMap] = await Promise.all([
+    const externalDocEventIds = Array.from(
+        new Set(
+            rows
+                .filter((r) => r.docId && r.docEventId && r.docEventId !== r.eventId)
+                .map((r) => r.docEventId as string),
+        ),
+    );
+    const [assigneeRows, actorMap, docEventRows] = await Promise.all([
         db
             .select({
                 taskId: taskAssignees.taskId,
@@ -129,7 +140,18 @@ async function hydrateTasksDto(
             db,
             rows.flatMap((r) => [r.task.createdBy, r.task.completedBy]),
         ),
+        externalDocEventIds.length > 0
+            ? db
+                  .select({
+                      id: events.id,
+                      status: events.status,
+                      academicTermId: events.academicTermId,
+                  })
+                  .from(events)
+                  .where(inArray(events.id, externalDocEventIds))
+            : Promise.resolve([]),
     ]);
+    const docEventsById = new Map(docEventRows.map((ev) => [ev.id, ev]));
 
     const assigneesByTask = new Map<string, TaskAssigneeDto[]>();
     for (const a of assigneeRows) {
@@ -176,14 +198,23 @@ async function hydrateTasksDto(
                       headUserId: row.committeeHeadUserId,
                   }
                 : null,
-        linkedDocument:
-            row.docId && row.docTitle && row.docWebViewLink
-                ? {
-                      id: row.docId,
-                      title: row.docTitle,
-                      webViewLink: row.docWebViewLink,
-                  }
-                : null,
+        linkedDocument: (() => {
+            if (!row.docId || !row.docTitle || !row.docWebViewLink) return null;
+            if (row.docAcademicTermId !== row.termId || row.docMeetingId !== null) return null;
+            if (row.eventId !== null) {
+                if (row.docEventId !== row.eventId) return null;
+            } else if (row.docEventId !== null) {
+                const docEv = docEventsById.get(row.docEventId);
+                if (!docEv || docEv.academicTermId !== row.termId || docEv.status === "DRAFT") {
+                    return null;
+                }
+            }
+            return {
+                id: row.docId,
+                title: row.docTitle,
+                webViewLink: row.docWebViewLink,
+            };
+        })(),
         assignees: assigneesByTask.get(row.task.id) ?? [],
         createdBy: actorMap.get(row.task.createdBy) ?? null,
         completedBy: row.task.completedBy ? (actorMap.get(row.task.completedBy) ?? null) : null,
@@ -215,6 +246,9 @@ export async function loadTaskDetailById(
             docId: documents.id,
             docTitle: documents.title,
             docWebViewLink: documents.webViewLink,
+            docAcademicTermId: documents.academicTermId,
+            docEventId: documents.eventId,
+            docMeetingId: documents.meetingId,
         })
         .from(tasks)
         .innerJoin(academicTerms, eq(tasks.academicTermId, academicTerms.id))
@@ -277,7 +311,7 @@ export async function queryTasksList(
     db: DbExecutor,
     actor: { id: string; systemRole: SystemRole },
     query: TasksListQuery,
-): Promise<{ items: TaskDto[]; total: number }> {
+): Promise<{ items: TaskDto[]; total: number; summary: TasksListSummary }> {
     const conditions: SQL[] = [];
 
     // Hide tasks linked to another officer's DRAFT event (BR-EVT-01 defense-in-depth)
@@ -369,9 +403,16 @@ export async function queryTasksList(
 
     const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
     const offset = (query.page - 1) * query.limit;
+    const now = new Date();
 
-    const [{ total }] = await db
-        .select({ total: count() })
+    const [agg] = await db
+        .select({
+            total: count(),
+            openCount: sql<number>`count(*) filter (where ${ne(tasks.status, "DONE")})`,
+            overdueCount: sql<number>`count(*) filter (where ${and(ne(tasks.status, "DONE"), lt(tasks.dueAt, now))})`,
+            reviewCount: sql<number>`count(*) filter (where ${eq(tasks.status, "FOR_REVIEW")})`,
+            doneCount: sql<number>`count(*) filter (where ${eq(tasks.status, "DONE")})`,
+        })
         .from(tasks)
         .leftJoin(events, eq(tasks.eventId, events.id))
         .where(whereClause);
@@ -393,6 +434,9 @@ export async function queryTasksList(
             docId: documents.id,
             docTitle: documents.title,
             docWebViewLink: documents.webViewLink,
+            docAcademicTermId: documents.academicTermId,
+            docEventId: documents.eventId,
+            docMeetingId: documents.meetingId,
         })
         .from(tasks)
         .innerJoin(academicTerms, eq(tasks.academicTermId, academicTerms.id))
@@ -409,7 +453,16 @@ export async function queryTasksList(
         .offset(offset);
 
     const items = await hydrateTasksDto(db, rows);
-    return { items, total: Number(total) };
+    return {
+        items,
+        total: Number(agg?.total ?? 0),
+        summary: {
+            openCount: Number(agg?.openCount ?? 0),
+            overdueCount: Number(agg?.overdueCount ?? 0),
+            reviewCount: Number(agg?.reviewCount ?? 0),
+            doneCount: Number(agg?.doneCount ?? 0),
+        },
+    };
 }
 
 export async function validateActiveTermAssignees(
@@ -469,6 +522,100 @@ export async function validateActiveTermAssignees(
     }
 
     return { ok: true, uniqueIds };
+}
+
+export type ValidateTaskDocumentResult =
+    | { ok: true }
+    | { ok: false; kind: "invalid_document"; message: string }
+    | { ok: false; kind: "retry_doc_event_lock"; docEventId: string };
+
+export async function validateTaskLinkedDocument(
+    tx: DbExecutor,
+    params: {
+        linkedDocumentId: string;
+        academicTermId: string;
+        eventId: string | null;
+        lockedEventsById: ReadonlyMap<string, typeof events.$inferSelect>;
+        preloadedDocEventId?: string;
+    },
+): Promise<ValidateTaskDocumentResult> {
+    const [doc] = await tx
+        .select({
+            id: documents.id,
+            academicTermId: documents.academicTermId,
+            eventId: documents.eventId,
+            meetingId: documents.meetingId,
+        })
+        .from(documents)
+        .where(eq(documents.id, params.linkedDocumentId))
+        .for("share")
+        .limit(1);
+
+    if (!doc) {
+        return {
+            ok: false,
+            kind: "invalid_document",
+            message: "Linked document was not found.",
+        };
+    }
+
+    if (doc.academicTermId !== params.academicTermId) {
+        return {
+            ok: false,
+            kind: "invalid_document",
+            message: "Linked document must belong to the same academic term as the task.",
+        };
+    }
+
+    if (doc.meetingId !== null) {
+        return {
+            ok: false,
+            kind: "invalid_document",
+            message: "Officer meeting documents cannot be linked to operational tasks.",
+        };
+    }
+
+    if (params.eventId !== null) {
+        if (doc.eventId !== params.eventId) {
+            return {
+                ok: false,
+                kind: "invalid_document",
+                message: "Event-scoped tasks may only link documents belonging to the same event.",
+            };
+        }
+        return { ok: true };
+    }
+
+    if (doc.eventId !== null) {
+        const lockedDocEvent = params.lockedEventsById.get(doc.eventId);
+        if (!lockedDocEvent) {
+            if (params.preloadedDocEventId !== doc.eventId) {
+                return {
+                    ok: false,
+                    kind: "retry_doc_event_lock",
+                    docEventId: doc.eventId,
+                };
+            }
+            return {
+                ok: false,
+                kind: "invalid_document",
+                message: "Linked document parent event was not found.",
+            };
+        }
+        if (
+            lockedDocEvent.academicTermId !== params.academicTermId ||
+            lockedDocEvent.status === "DRAFT"
+        ) {
+            return {
+                ok: false,
+                kind: "invalid_document",
+                message:
+                    "General organizational tasks cannot link documents from DRAFT event proposals.",
+            };
+        }
+    }
+
+    return { ok: true };
 }
 
 export async function loadTasksWorkspaceMeta(
@@ -546,9 +693,17 @@ export async function loadTasksWorkspaceMeta(
                       id: documents.id,
                       title: documents.title,
                       eventId: documents.eventId,
+                      eventStatus: events.status,
                   })
                   .from(documents)
-                  .where(eq(documents.academicTermId, activeTerm.id))
+                  .leftJoin(events, eq(documents.eventId, events.id))
+                  .where(
+                      and(
+                          eq(documents.academicTermId, activeTerm.id),
+                          isNull(documents.meetingId),
+                          or(isNull(documents.eventId), ne(events.status, "DRAFT")),
+                      ),
+                  )
                   .orderBy(desc(documents.createdAt))
                   .limit(100)
             : Promise.resolve([]),

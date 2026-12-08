@@ -106,7 +106,7 @@ export async function POST(
                 const { event, committee, auth } = locked;
                 const { actor, isBreakGlass, reason } = auth;
 
-                if (!COMMITTEE_ELIGIBLE_EVENT_STATUSES.has(event.status) && !isBreakGlass) {
+                if (!COMMITTEE_ELIGIBLE_EVENT_STATUSES.has(event.status)) {
                     return apiError(
                         409,
                         "EVENT_NOT_APPROVED",
@@ -219,6 +219,15 @@ export async function DELETE(
                 }
                 const { event, committee, auth } = locked;
                 const { actor, isBreakGlass, reason } = auth;
+
+                if (!COMMITTEE_ELIGIBLE_EVENT_STATUSES.has(event.status)) {
+                    return apiError(
+                        409,
+                        "EVENT_NOT_APPROVED",
+                        "Committee rosters can only be modified while an event is APPROVED or PUBLISHED.",
+                    );
+                }
+
                 const ip = getClientIp(request);
 
                 const deleted = await tx

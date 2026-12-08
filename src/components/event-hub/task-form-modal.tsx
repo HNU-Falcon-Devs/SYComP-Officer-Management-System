@@ -78,11 +78,10 @@ function TaskFormModalBody({
         () =>
             events.filter(
                 (ev) =>
-                    isSuperAdmin ||
-                    ((ev.status === "APPROVED" || ev.status === "PUBLISHED") &&
-                        ev.academicTermStatus !== "CLOSED"),
+                    (ev.status === "APPROVED" || ev.status === "PUBLISHED") &&
+                    ev.academicTermStatus !== "CLOSED",
             ),
-        [events, isSuperAdmin],
+        [events],
     );
 
     const officerHeadCommittees = useMemo(
@@ -133,10 +132,37 @@ function TaskFormModalBody({
         return isExecutiveOrAdmin ? scoped : scoped.filter((c) => c.isActorHead);
     }, [committees, isExecutiveOrAdmin, selectedEventId]);
 
+    const eventStatusById = useMemo(
+        () => new Map(events.map((ev) => [ev.id, ev.status])),
+        [events],
+    );
+
     const selectableDocuments = useMemo(() => {
-        if (!selectedEventId) return documents;
-        return documents.filter((d) => d.eventId === selectedEventId || d.eventId === null);
-    }, [documents, selectedEventId]);
+        const filtered = selectedEventId
+            ? documents.filter((d) => d.eventId === selectedEventId)
+            : isExecutiveOrAdmin
+              ? documents.filter((d) => {
+                    if (d.eventId === null) return true;
+                    const st = d.eventStatus ?? eventStatusById.get(d.eventId);
+                    return st !== undefined && st !== "DRAFT";
+                })
+              : [];
+        if (
+            initialTask?.linkedDocument &&
+            (initialTask.event?.id ?? "") === selectedEventId &&
+            !filtered.some((d) => d.id === initialTask.linkedDocument!.id)
+        ) {
+            return [
+                {
+                    id: initialTask.linkedDocument.id,
+                    title: initialTask.linkedDocument.title,
+                    eventId: initialTask.event?.id ?? null,
+                },
+                ...filtered,
+            ];
+        }
+        return filtered;
+    }, [documents, eventStatusById, initialTask, isExecutiveOrAdmin, selectedEventId]);
 
     function toggleAssignee(userId: string) {
         setAssigneeIds((prev) =>
@@ -294,6 +320,17 @@ function TaskFormModalBody({
                                 onChange={(e) => {
                                     const nextEvent = e.target.value;
                                     setSelectedEventId(nextEvent);
+                                    setLinkedDocumentId((prev) => {
+                                        if (!prev) return "";
+                                        const doc = documents.find((d) => d.id === prev);
+                                        if (!doc) return "";
+                                        if (nextEvent) {
+                                            return doc.eventId === nextEvent ? prev : "";
+                                        }
+                                        if (doc.eventId === null) return prev;
+                                        const st = doc.eventStatus ?? eventStatusById.get(doc.eventId);
+                                        return st !== undefined && st !== "DRAFT" ? prev : "";
+                                    });
                                     if (!isExecutiveOrAdmin) {
                                         const firstHead = committees.find(
                                             (c) => c.eventId === nextEvent && c.isActorHead,

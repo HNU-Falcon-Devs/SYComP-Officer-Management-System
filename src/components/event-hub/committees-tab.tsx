@@ -59,7 +59,7 @@ export function CommitteesTab({
         eventStatus === "PENDING_REVIEW" ||
         eventStatus === "NEEDS_REVISION";
 
-    const canManageCommittees = (isExecutive && !isLocked && !isPreApproval) || isSuperAdmin;
+    const canManageCommittees = !isLocked && !isPreApproval && (isExecutive || isSuperAdmin);
 
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
     const [showCreate, setShowCreate] = useState(false);
@@ -142,6 +142,7 @@ export function CommitteesTab({
         event.preventDefault();
         if (!newName.trim() || !newHeadId) return;
         if (isSuperAdmin) {
+            setErrorMsg(null);
             setPendingBg({
                 actionLabel: "COMMITTEE_CREATED",
                 targetLabel: `${newName.trim()} (${eventTitle})`,
@@ -192,6 +193,7 @@ export function CommitteesTab({
         if (!editName.trim() || !editHeadId) return;
         const headChanged = editHeadId !== committee.head.id;
         if (isSuperAdmin) {
+            setErrorMsg(null);
             setPendingBg({
                 actionLabel: headChanged ? "COMMITTEE_HEAD_ASSIGNED" : "COMMITTEE_UPDATED",
                 targetLabel: `${committee.name} (${eventTitle})`,
@@ -249,6 +251,7 @@ export function CommitteesTab({
 
     function handleRemoveMember(committee: EventCommitteeDto, userId: string, memberName: string) {
         if (isSuperAdmin) {
+            setErrorMsg(null);
             setPendingBg({
                 actionLabel: "COMMITTEE_MEMBER_REMOVED",
                 targetLabel: `${memberName} from ${committee.name}`,
@@ -261,7 +264,7 @@ export function CommitteesTab({
 
     return (
         <div className="flex flex-col gap-6">
-            {errorMsg ? (
+            {errorMsg && !pendingBg ? (
                 <div
                     role="alert"
                     aria-live="polite"
@@ -272,7 +275,7 @@ export function CommitteesTab({
                 </div>
             ) : null}
 
-            {isLocked && !isSuperAdmin ? (
+            {isLocked ? (
                 <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/50 px-3.5 py-2.5 text-xs text-muted-foreground">
                     <Lock className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
                     <span>
@@ -411,7 +414,7 @@ export function CommitteesTab({
                             committee.head.hasActiveAppointment &&
                             committee.head.accountStatus === "ACTIVE";
                         const canManageRoster =
-                            isSuperAdmin || (!isLocked && (isExecutive || isOwnHead));
+                            !isLocked && !isPreApproval && (isSuperAdmin || isExecutive || isOwnHead);
                         const isEditing = editingId === committee.id;
                         const isRosterOpen = rosterCommitteeId === committee.id;
 
@@ -746,6 +749,7 @@ export function CommitteesTab({
                                                                 if (!target) return;
                                                                 setSelectedMemberId(target);
                                                                 if (isSuperAdmin) {
+                                                                    setErrorMsg(null);
                                                                     setPendingBg({
                                                                         actionLabel:
                                                                             "COMMITTEE_MEMBER_ADDED",
@@ -786,7 +790,11 @@ export function CommitteesTab({
                 actionLabel={pendingBg?.actionLabel ?? ""}
                 targetLabel={pendingBg?.targetLabel ?? ""}
                 submitting={savingCreate || savingEdit || savingRoster}
-                onCancel={() => setPendingBg(null)}
+                error={pendingBg ? errorMsg : null}
+                onCancel={() => {
+                    setErrorMsg(null);
+                    setPendingBg(null);
+                }}
                 onConfirm={(reason) => pendingBg?.run(reason)}
             />
         </div>

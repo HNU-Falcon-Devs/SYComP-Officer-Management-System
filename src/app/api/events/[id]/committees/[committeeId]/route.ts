@@ -99,7 +99,7 @@ export async function PATCH(
             const currentEvent = { raw: lockedEvent };
             const { actor, isBreakGlass, reason } = auth;
 
-            if (!COMMITTEE_ELIGIBLE_EVENT_STATUSES.has(currentEvent.raw.status) && !isBreakGlass) {
+            if (!COMMITTEE_ELIGIBLE_EVENT_STATUSES.has(currentEvent.raw.status)) {
                 return apiError(
                     409,
                     "EVENT_NOT_APPROVED",

@@ -35,6 +35,7 @@ import {
     type TaskDocumentOption,
     type TaskDto,
     type TaskPriority,
+    type TasksListSummary,
     type TaskStatus,
     type TaskWorkspaceCommitteeOption,
     type TaskWorkspaceEventOption,
@@ -64,6 +65,7 @@ export interface TasksWorkspaceProps {
     defaultScope: "mine" | "all";
     initialItems: TaskDto[];
     initialTotal: number;
+    initialSummary: TasksListSummary;
     terms: TermOption[];
     activeTerm: TermOption | null;
     events: TaskWorkspaceEventOption[];
@@ -85,6 +87,7 @@ export function TasksWorkspace({
     defaultScope,
     initialItems,
     initialTotal,
+    initialSummary,
     terms,
     activeTerm,
     events,
@@ -114,13 +117,13 @@ export function TasksWorkspace({
     }, [committees, events]);
 
     const canCreateAnyTask =
-        isSuperAdmin ||
-        (Boolean(activeTerm) && (isExecutive || hasCreatableHeadCommittee));
+        Boolean(activeTerm) && (isSuperAdmin || isExecutive || hasCreatableHeadCommittee);
 
     const [scope, setScope] = useState<"mine" | "all">(defaultScope);
     const [viewMode, setViewMode] = useState<"list" | "board">("list");
     const [items, setItems] = useState<TaskDto[]>(initialItems);
     const [total, setTotal] = useState(initialTotal);
+    const [summary, setSummary] = useState<TasksListSummary>(initialSummary);
     const [page, setPage] = useState(1);
 
     // Filter state
@@ -213,6 +216,7 @@ export function TasksWorkspace({
                     data?: {
                         items: TaskDto[];
                         pagination: { page: number; total: number };
+                        summary: TasksListSummary;
                     };
                     error?: { message?: string };
                 };
@@ -222,6 +226,7 @@ export function TasksWorkspace({
                 }
                 setItems(payload.data.items);
                 setTotal(payload.data.pagination.total);
+                setSummary(payload.data.summary);
                 setPage(payload.data.pagination.page);
             } catch {
                 setErrorMsg("Network error while loading tasks.");
@@ -250,14 +255,19 @@ export function TasksWorkspace({
     }
 
     function getTaskPermissions(task: TaskDto) {
+        const isPreApprovalEvent =
+            task.event?.status === "DRAFT" ||
+            task.event?.status === "PENDING_REVIEW" ||
+            task.event?.status === "NEEDS_REVISION";
         const isLocked =
             task.academicTerm.status === "CLOSED" ||
             task.event?.status === "COMPLETED" ||
-            task.event?.status === "REJECTED";
+            task.event?.status === "REJECTED" ||
+            isPreApprovalEvent;
         const isOwnCommitteeHead = Boolean(
             task.committee && headedCommitteeIds.has(task.committee.id),
         );
-        const canManage = isSuperAdmin || (!isLocked && (isExecutive || isOwnCommitteeHead));
+        const canManage = !isLocked && (isSuperAdmin || isExecutive || isOwnCommitteeHead);
         const isAssigned = task.assignees.some((a) => a.userId === actorId);
         const canProgress = canManage || (!isLocked && isAssigned);
         return { canManage, canProgress, isLocked };
@@ -292,6 +302,7 @@ export function TasksWorkspace({
             setItems((prev) => prev.map((t) => (t.id === task.id ? payload.data!.task : t)));
             setPendingBg(null);
             toast.success(`Task moved to ${STATUS_LABELS[nextStatus]}.`);
+            void fetchTasks({ targetPage: page });
         } catch {
             setErrorMsg("Network error while updating task status.");
         } finally {
@@ -315,10 +326,12 @@ export function TasksWorkspace({
                 setErrorMsg(payload.error?.message ?? "Failed to delete task.");
                 return;
             }
+            const nextPage = items.length === 1 && page > 1 ? page - 1 : page;
             setItems((prev) => prev.filter((t) => t.id !== task.id));
             setTotal((prev) => Math.max(0, prev - 1));
             setPendingBg(null);
             toast.success("Task removed.");
+            void fetchTasks({ targetPage: nextPage });
         } catch {
             setErrorMsg("Network error while deleting task.");
         } finally {
@@ -328,6 +341,7 @@ export function TasksWorkspace({
 
     function requestStatusChange(task: TaskDto, nextStatus: TaskStatus) {
         if (isSuperAdmin) {
+            setErrorMsg(null);
             setPendingBg({
                 actionLabel: nextStatus === "DONE" ? "TASK_COMPLETED" : "TASK_STATUS_UPDATED",
                 targetLabel: `${task.title} -> ${STATUS_LABELS[nextStatus]}`,
@@ -340,6 +354,7 @@ export function TasksWorkspace({
 
     function requestDelete(task: TaskDto) {
         if (isSuperAdmin) {
+            setErrorMsg(null);
             setPendingBg({
                 actionLabel: "TASK_DELETED",
                 targetLabel: task.title,
@@ -464,10 +479,10 @@ export function TasksWorkspace({
         );
     }
 
-    const kpiOpen = items.filter((t) => t.status !== "DONE").length;
-    const kpiOverdue = items.filter((t) => t.isOverdue).length;
-    const kpiReview = items.filter((t) => t.status === "FOR_REVIEW").length;
-    const kpiDone = items.filter((t) => t.status === "DONE").length;
+    const kpiOpen = summary.openCount;
+    const kpiOverdue = summary.overdueCount;
+    const kpiReview = summary.reviewCount;
+    const kpiDone = summary.doneCount;
     const totalPages = Math.max(1, Math.ceil(total / TASKS_DEFAULT_LIMIT));
 
     return (
@@ -583,7 +598,7 @@ export function TasksWorkspace({
                 </div>
             </div>
 
-            {errorMsg ? (
+            {errorMsg && !pendingBg ? (
                 <div
                     role="alert"
                     aria-live="polite"
@@ -962,7 +977,11 @@ export function TasksWorkspace({
                 actionLabel={pendingBg?.actionLabel ?? ""}
                 targetLabel={pendingBg?.targetLabel ?? ""}
                 submitting={Boolean(busyTaskId)}
-                onCancel={() => setPendingBg(null)}
+                error={pendingBg ? errorMsg : null}
+                onCancel={() => {
+                    setErrorMsg(null);
+                    setPendingBg(null);
+                }}
                 onConfirm={(reason) => pendingBg?.run(reason)}
             />
         </div>
