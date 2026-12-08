@@ -9,6 +9,7 @@ SYComP Organizational Management System (SYComP OMS) is a full-stack Next.js (Ap
 - Lint: `pnpm lint`
 - Test suite: `pnpm test`
 - Single test: `pnpm vitest run <path>`
+- Build: `pnpm build`
 - Generate migration (Dev 1 on `chore/core-*` ONLY): `pnpm db:generate`
 - Apply migration (requires `DIRECT_DATABASE_URL`): `pnpm db:migrate`
 
@@ -53,16 +54,16 @@ Before editing any file, run `git branch --show-current` to confirm your active 
 2. Output a concise file-level plan before editing non-trivial features.
 3. Follow `.agents/skills/ponytail/SKILL.md` (`full` mode) to write the smallest correct change while keeping all validation, security, error handling, and accessibility intact.
 4. Write tests covering authorization failures (`403`/`400`/`409`) and happy paths.
-5. Run `pnpm typecheck && pnpm lint`, relevant `pnpm vitest run` checks, and `git status --short` until green and strictly inside your track.
+5. Run `pnpm typecheck && pnpm lint`, relevant `pnpm vitest run` checks (plus `pnpm build` and any other applicable `CONTRIBUTING.md` checks before PRs), and `git status --short` until green and strictly inside your track.
 6. **Verified Auto-Commit (Feature Branches Only):** Once steps 1–5 pass on a non-`main` branch with zero `.env`/secret files and zero out-of-track edits, stage files strictly by explicit path (`git add <file1> <file2>` — NEVER `git add -A` or `git add .`) and create a Conventional Commit following the conventions below. Never commit broken builds, never commit to `main`, and never force-push.
 
 ## Git Commit & Pull Request Conventions
-- **Commits & PR Titles:** Use Conventional Commits `<type>(<scope>): <description>` with `feat|fix|refactor|docs|test|chore|perf|style` (plus `revert` if reverting) — lowercase, imperative, specific (no generic `updates`/`fixes`/`improvements`), <=72 chars, one logical change per commit, body only when needed.
-- **PR Description Sections:** Always use these headings:
+- **Commits & PR Titles:** Use Conventional Commits `<type>[optional scope][!]: <description>` with optional body and footers (including `BREAKING CHANGE:` or accepted equivalent). Common types include `feat`, `fix`, `refactor`, `docs`, `test`, `chore`, `perf`, `style`, `build`, `ci`, and `revert` (other valid Conventional Commit types are permitted). Keep descriptions lowercase, imperative, specific (avoid generic `updates`/`fixes`/`improvements`), <=72 chars, and one logical change per commit.
+- **PR Description Sections:** Use these headings:
   - `#### Summary` (purpose/outcome; summarize architectural or DB changes when applicable)
   - `#### Changes` (key implementation changes)
-  - `#### Validation & Testing` (exact commands run and actual results; never claim unrun tests passed)
+  - `#### Validation & Testing` (exact commands run and actual results, consistent with `CONTRIBUTING.md`'s full verification checklist including `pnpm build` and other applicable checks; never claim unrun checks passed)
   - `#### Security Considerations` (public-safe auth/security impact, or `No security-sensitive changes.`)
   - `#### Documentation` (updated docs, or `None`)
-  - `#### Related Issues` (`Closes #<n>` only when resolved)
-- **PR Guardrails:** Never create a PR targeting `main` unless explicitly authorized by a maintainer. Verify source/target branches, passing validation checks, and assigned track before opening a PR. Enforce Invariants #3 and #7 (no secrets, restricted security findings, reproduction details, or private coordination info in commits, titles, or PRs).
+  - `#### Related Issues` (`Closes #<n>` only when resolved, relevant milestone/issue if applicable, or `N/A`)
+- **PR Guardrails:** Never create a PR targeting `main` without explicit maintainer authorization; a bounded existing maintainer authorization remains sufficient within its stated scope. Verify source/target branches, passing validation checks, and assigned track before opening a PR, and enforce Invariants #3 and #7 (no secrets, restricted security findings, reproduction details, or private coordination info in commits, titles, or PRs). No convention in this section confers its own authority or waives existing review, validation, or confidentiality requirements; shared workflow conventions require explicit agreement by the responsible maintainers (technical review alone does not adopt policy).
