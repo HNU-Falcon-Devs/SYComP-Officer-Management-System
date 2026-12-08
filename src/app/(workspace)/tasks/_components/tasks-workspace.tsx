@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useMemo, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
 import {
     AlertCircle,
@@ -81,6 +81,64 @@ const STATUS_LABELS: Record<TaskStatus, string> = {
     DONE: "Done",
 };
 
+export interface TasksFetchCallbacks {
+    setLoading: (loading: boolean) => void;
+    setErrorMsg: (msg: string | null) => void;
+    setItems: (items: TaskDto[]) => void;
+    setTotal: (total: number) => void;
+    setSummary: (summary: TasksListSummary) => void;
+    setPage: (page: number) => void;
+}
+
+export async function executeSequencedTasksFetch(params: {
+    seqRef: { current: number };
+    fetchImpl?: typeof fetch;
+    urlParams: URLSearchParams;
+    invalidDateRange?: boolean;
+    callbacks: TasksFetchCallbacks;
+}): Promise<void> {
+    const { seqRef, fetchImpl = fetch, urlParams, invalidDateRange = false, callbacks } = params;
+
+    if (invalidDateRange) {
+        seqRef.current += 1;
+        callbacks.setLoading(false);
+        callbacks.setErrorMsg("'Due To' date must be on or after 'Due From' date.");
+        return;
+    }
+
+    const seq = ++seqRef.current;
+    callbacks.setLoading(true);
+    callbacks.setErrorMsg(null);
+    try {
+        const res = await fetchImpl(`${ROUTES.api.tasks}?${urlParams.toString()}`);
+        const payload = (await res.json()) as {
+            data?: {
+                items: TaskDto[];
+                pagination: { page: number; total: number };
+                summary: TasksListSummary;
+            };
+            error?: { message?: string };
+        };
+        if (seq !== seqRef.current) return;
+        if (!res.ok || !payload.data) {
+            callbacks.setErrorMsg(payload.error?.message ?? "Failed to load tasks.");
+            return;
+        }
+        callbacks.setItems(payload.data.items);
+        callbacks.setTotal(payload.data.pagination.total);
+        callbacks.setSummary(payload.data.summary);
+        callbacks.setPage(payload.data.pagination.page);
+    } catch {
+        if (seq === seqRef.current) {
+            callbacks.setErrorMsg("Network error while loading tasks.");
+        }
+    } finally {
+        if (seq === seqRef.current) {
+            callbacks.setLoading(false);
+        }
+    }
+}
+
 export function TasksWorkspace({
     actorId,
     userRole,
@@ -140,6 +198,7 @@ export function TasksWorkspace({
 
     const [loading, setLoading] = useState(false);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
+    const requestSeqRef = useRef(0);
     const [formOpen, setFormOpen] = useState(false);
     const [editingTask, setEditingTask] = useState<TaskDto | null>(null);
     const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
@@ -183,56 +242,39 @@ export function TasksWorkspace({
             const effOverdue = overrides?.nextOverdueOnly ?? overdueOnly;
             const effQ = overrides?.nextQ ?? q;
 
-            if (effDueFrom && effDueTo && effDueTo < effDueFrom) {
-                setErrorMsg("'Due To' date must be on or after 'Due From' date.");
-                return;
+            const params = new URLSearchParams({
+                scope: effScope,
+                page: String(effPage),
+                limit: String(TASKS_DEFAULT_LIMIT),
+            });
+            if (effStatus) params.set("status", effStatus);
+            if (effPriority) params.set("priority", effPriority);
+            if (effEvent === "__general__") {
+                params.set("generalOnly", "true");
+            } else if (effEvent) {
+                params.set("eventId", effEvent);
             }
+            if (effCommittee) params.set("committeeId", effCommittee);
+            if (effScope === "all" && effAssignee) params.set("assigneeId", effAssignee);
+            if (effTerm) params.set("termId", effTerm);
+            if (effDueFrom) params.set("dueFrom", effDueFrom);
+            if (effDueTo) params.set("dueTo", effDueTo);
+            if (effOverdue) params.set("overdueOnly", "true");
+            if (effQ.trim()) params.set("q", effQ.trim());
 
-            setLoading(true);
-            setErrorMsg(null);
-            try {
-                const params = new URLSearchParams({
-                    scope: effScope,
-                    page: String(effPage),
-                    limit: String(TASKS_DEFAULT_LIMIT),
-                });
-                if (effStatus) params.set("status", effStatus);
-                if (effPriority) params.set("priority", effPriority);
-                if (effEvent === "__general__") {
-                    params.set("generalOnly", "true");
-                } else if (effEvent) {
-                    params.set("eventId", effEvent);
-                }
-                if (effCommittee) params.set("committeeId", effCommittee);
-                if (effScope === "all" && effAssignee) params.set("assigneeId", effAssignee);
-                if (effTerm) params.set("termId", effTerm);
-                if (effDueFrom) params.set("dueFrom", effDueFrom);
-                if (effDueTo) params.set("dueTo", effDueTo);
-                if (effOverdue) params.set("overdueOnly", "true");
-                if (effQ.trim()) params.set("q", effQ.trim());
-
-                const res = await fetch(`${ROUTES.api.tasks}?${params.toString()}`);
-                const payload = (await res.json()) as {
-                    data?: {
-                        items: TaskDto[];
-                        pagination: { page: number; total: number };
-                        summary: TasksListSummary;
-                    };
-                    error?: { message?: string };
-                };
-                if (!res.ok || !payload.data) {
-                    setErrorMsg(payload.error?.message ?? "Failed to load tasks.");
-                    return;
-                }
-                setItems(payload.data.items);
-                setTotal(payload.data.pagination.total);
-                setSummary(payload.data.summary);
-                setPage(payload.data.pagination.page);
-            } catch {
-                setErrorMsg("Network error while loading tasks.");
-            } finally {
-                setLoading(false);
-            }
+            await executeSequencedTasksFetch({
+                seqRef: requestSeqRef,
+                urlParams: params,
+                invalidDateRange: Boolean(effDueFrom && effDueTo && effDueTo < effDueFrom),
+                callbacks: {
+                    setLoading,
+                    setErrorMsg,
+                    setItems,
+                    setTotal,
+                    setSummary,
+                    setPage,
+                },
+            });
         },
         [
             assigneeFilter,

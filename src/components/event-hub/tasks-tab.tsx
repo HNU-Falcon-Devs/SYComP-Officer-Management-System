@@ -52,6 +52,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 
 export interface EventTasksTabProps {
     eventId: string;
+    academicTermId?: string;
     eventStatus: EventStatus;
     termStatus: "DRAFT" | "ACTIVE" | "CLOSED";
     committees: EventCommitteeDto[];
@@ -70,6 +71,7 @@ const COLUMN_LABELS: Record<TaskStatus, string> = {
 
 export function EventTasksTab({
     eventId,
+    academicTermId,
     eventStatus,
     termStatus,
     committees,
@@ -253,6 +255,7 @@ export function EventTasksTab({
                     fetch(
                         `${ROUTES.api.documents}?${new URLSearchParams({
                             eventId,
+                            ...(academicTermId ? { academicTermId } : {}),
                             limit: "100",
                         }).toString()}`,
                     ),
@@ -282,6 +285,7 @@ export function EventTasksTab({
                             items: Array<{
                                 id: string;
                                 title: string;
+                                academicTerm?: { id: string } | null;
                                 event: { id: string } | null;
                                 meeting?: { id: string } | null;
                             }>;
@@ -290,7 +294,14 @@ export function EventTasksTab({
                     if (!cancelled && docsPayload.data) {
                         setEventDocs(
                             docsPayload.data.items
-                                .filter((d) => d.event?.id === eventId && !d.meeting)
+                                .filter(
+                                    (d) =>
+                                        d.event?.id === eventId &&
+                                        !d.meeting &&
+                                        (!academicTermId ||
+                                            !d.academicTerm?.id ||
+                                            d.academicTerm.id === academicTermId),
+                                )
                                 .map((d) => ({
                                     id: d.id,
                                     title: d.title,
@@ -314,7 +325,7 @@ export function EventTasksTab({
         return () => {
             cancelled = true;
         };
-    }, [applyEventSummary, eventId, isPreApproval]);
+    }, [academicTermId, applyEventSummary, eventId, isPreApproval]);
 
     useEffect(() => {
         if (!didInitRef.current || isPreApproval) return;

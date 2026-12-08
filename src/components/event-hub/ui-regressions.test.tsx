@@ -10,7 +10,11 @@ vi.mock("next/navigation", () => ({
     useSearchParams: () => new URLSearchParams(),
 }));
 
-import { TasksWorkspace } from "@/app/(workspace)/tasks/_components/tasks-workspace";
+import {
+    executeSequencedTasksFetch,
+    TasksWorkspace,
+} from "@/app/(workspace)/tasks/_components/tasks-workspace";
+import type { TaskDto, TasksListSummary } from "@/app/api/tasks/_lib/validation";
 import { CommitteesTab } from "@/components/event-hub/committees-tab";
 import { EventHubWorkspace } from "@/components/event-hub/event-hub-workspace";
 import { TaskFormModal } from "@/components/event-hub/task-form-modal";
@@ -292,5 +296,246 @@ describe("Stage 2 R2 UI regressions (locks, dialogs, selectors, KPIs)", () => {
         expect(html).toContain(">19<");
         expect(html).toContain(">27<");
         expect(html).toContain(">36<");
+    });
+
+    it("sequences overlapping TasksWorkspace fetches so stale responses/errors never overwrite newer list, pagination, KPIs, loading, or error state (R2-F03)", async () => {
+        function makeTask(id: string, title: string): TaskDto {
+            return {
+                id,
+                title,
+                description: null,
+                status: "TO_DO",
+                priority: "MEDIUM",
+                dueAt: null,
+                isOverdue: false,
+                academicTerm: {
+                    id: "t1",
+                    code: "AY26-1",
+                    name: "1st Sem",
+                    status: "ACTIVE",
+                },
+                event: null,
+                committee: null,
+                linkedDocument: null,
+                assignees: [],
+                createdBy: null,
+                completedBy: null,
+                completedAt: null,
+                createdAt: "2026-11-01T00:00:00.000Z",
+                updatedAt: "2026-11-01T00:00:00.000Z",
+            };
+        }
+
+        interface DeferredResponse {
+            resolve: (res: Response) => void;
+            reject: (err: Error) => void;
+        }
+
+        const pendingByQuery = new Map<string, DeferredResponse>();
+        const fakeFetch = vi.fn((input: RequestInfo | URL) => {
+            const url = String(input);
+            return new Promise<Response>((resolve, reject) => {
+                pendingByQuery.set(url, { resolve, reject });
+            });
+        }) as unknown as typeof fetch;
+
+        const seqRef = { current: 0 };
+        const state: {
+            loading: boolean;
+            errorMsg: string | null;
+            items: TaskDto[];
+            total: number;
+            page: number;
+            summary: TasksListSummary;
+        } = {
+            loading: false,
+            errorMsg: null,
+            items: [],
+            total: 0,
+            page: 1,
+            summary: { openCount: 0, overdueCount: 0, reviewCount: 0, doneCount: 0 },
+        };
+
+        const callbacks = {
+            setLoading: (loading: boolean) => {
+                state.loading = loading;
+            },
+            setErrorMsg: (msg: string | null) => {
+                state.errorMsg = msg;
+            },
+            setItems: (items: TaskDto[]) => {
+                state.items = items;
+            },
+            setTotal: (total: number) => {
+                state.total = total;
+            },
+            setSummary: (summary: TasksListSummary) => {
+                state.summary = summary;
+            },
+            setPage: (page: number) => {
+                state.page = page;
+            },
+        };
+
+        // 1. Start Request 1 (stale page=1) and overlapping Request 2 (newer page=2)
+        const req1 = executeSequencedTasksFetch({
+            seqRef,
+            fetchImpl: fakeFetch,
+            urlParams: new URLSearchParams("scope=all&page=1"),
+            callbacks,
+        });
+        const req2 = executeSequencedTasksFetch({
+            seqRef,
+            fetchImpl: fakeFetch,
+            urlParams: new URLSearchParams("scope=mine&page=2"),
+            callbacks,
+        });
+        expect(state.loading).toBe(true);
+        expect(state.errorMsg).toBeNull();
+
+        // Stale Request 1 resolves WHILE Request 2 is still in flight -> must NOT flip loading=false or touch data
+        pendingByQuery.get("/api/tasks?scope=all&page=1")!.resolve(
+            new Response(
+                JSON.stringify({
+                    data: {
+                        items: [makeTask("stale-1", "Stale Task")],
+                        pagination: { page: 1, total: 99 },
+                        summary: { openCount: 90, overdueCount: 15, reviewCount: 10, doneCount: 9 },
+                    },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+            ),
+        );
+        await req1;
+        expect(state.loading).toBe(true);
+        expect(state.items).toEqual([]);
+        expect(state.total).toBe(0);
+        expect(state.page).toBe(1);
+        expect(state.summary.openCount).toBe(0);
+
+        // Newer Request 2 resolves -> updates list, pagination, KPIs, and clears loading
+        const freshTask = makeTask("fresh-2", "Fresh Assigned Task");
+        const freshSummary: TasksListSummary = {
+            openCount: 4,
+            overdueCount: 1,
+            reviewCount: 2,
+            doneCount: 3,
+        };
+        pendingByQuery.get("/api/tasks?scope=mine&page=2")!.resolve(
+            new Response(
+                JSON.stringify({
+                    data: {
+                        items: [freshTask],
+                        pagination: { page: 2, total: 7 },
+                        summary: freshSummary,
+                    },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+            ),
+        );
+        await req2;
+        expect(state.loading).toBe(false);
+        expect(state.errorMsg).toBeNull();
+        expect(state.items).toEqual([freshTask]);
+        expect(state.total).toBe(7);
+        expect(state.page).toBe(2);
+        expect(state.summary).toEqual(freshSummary);
+
+        // 2. Overlapping stale HTTP 500 + stale network rejection vs newer 200 response
+        const reqErrHttp = executeSequencedTasksFetch({
+            seqRef,
+            fetchImpl: fakeFetch,
+            urlParams: new URLSearchParams("q=stale-500"),
+            callbacks,
+        });
+        const reqErrNet = executeSequencedTasksFetch({
+            seqRef,
+            fetchImpl: fakeFetch,
+            urlParams: new URLSearchParams("q=stale-net"),
+            callbacks,
+        });
+        const reqLatestOk = executeSequencedTasksFetch({
+            seqRef,
+            fetchImpl: fakeFetch,
+            urlParams: new URLSearchParams("q=latest-ok"),
+            callbacks,
+        });
+
+        // Resolve newest first
+        const latestTask = makeTask("latest-3", "Latest Verified Task");
+        const latestSummary: TasksListSummary = {
+            openCount: 1,
+            overdueCount: 0,
+            reviewCount: 0,
+            doneCount: 5,
+        };
+        pendingByQuery.get("/api/tasks?q=latest-ok")!.resolve(
+            new Response(
+                JSON.stringify({
+                    data: {
+                        items: [latestTask],
+                        pagination: { page: 1, total: 6 },
+                        summary: latestSummary,
+                    },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+            ),
+        );
+        await reqLatestOk;
+        expect(state.loading).toBe(false);
+        expect(state.items).toEqual([latestTask]);
+
+        // Now settle both stale failures AFTER newest settled -> neither may set errorMsg or touch items/KPIs
+        pendingByQuery.get("/api/tasks?q=stale-500")!.resolve(
+            new Response(JSON.stringify({ error: { message: "Stale 500 failure" } }), {
+                status: 500,
+                headers: { "content-type": "application/json" },
+            }),
+        );
+        pendingByQuery.get("/api/tasks?q=stale-net")!.reject(new Error("Stale socket reset"));
+        await Promise.all([reqErrHttp, reqErrNet]);
+
+        expect(state.loading).toBe(false);
+        expect(state.errorMsg).toBeNull();
+        expect(state.items).toEqual([latestTask]);
+        expect(state.total).toBe(6);
+        expect(state.page).toBe(1);
+        expect(state.summary).toEqual(latestSummary);
+
+        // 3. Invalid date range triggered while an earlier request is in flight invalidates the in-flight request
+        const reqBeforeInvalid = executeSequencedTasksFetch({
+            seqRef,
+            fetchImpl: fakeFetch,
+            urlParams: new URLSearchParams("q=before-invalid"),
+            callbacks,
+        });
+        expect(state.loading).toBe(true);
+
+        await executeSequencedTasksFetch({
+            seqRef,
+            fetchImpl: fakeFetch,
+            urlParams: new URLSearchParams("dueFrom=2026-12-10&dueTo=2026-12-01"),
+            invalidDateRange: true,
+            callbacks,
+        });
+        expect(state.loading).toBe(false);
+        expect(state.errorMsg).toBe("'Due To' date must be on or after 'Due From' date.");
+
+        pendingByQuery.get("/api/tasks?q=before-invalid")!.resolve(
+            new Response(
+                JSON.stringify({
+                    data: {
+                        items: [makeTask("stale-4", "Should Be Ignored")],
+                        pagination: { page: 1, total: 1 },
+                        summary: { openCount: 1, overdueCount: 0, reviewCount: 0, doneCount: 0 },
+                    },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+            ),
+        );
+        await reqBeforeInvalid;
+        expect(state.loading).toBe(false);
+        expect(state.errorMsg).toBe("'Due To' date must be on or after 'Due From' date.");
+        expect(state.items).toEqual([latestTask]);
     });
 });

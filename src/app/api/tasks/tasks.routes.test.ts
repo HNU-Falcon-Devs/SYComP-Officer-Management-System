@@ -22,7 +22,7 @@ import {
 } from "@/db/schema";
 import { hashPassword, normalizeDefaultPassword } from "@/lib/auth/password";
 import { createSession, SESSION_COOKIE_NAME } from "@/lib/auth/session";
-import { loadTasksWorkspaceMeta } from "./_lib/queries";
+import { loadTasksWorkspaceMeta, validateTaskLinkedDocument } from "./_lib/queries";
 
 const cookieJar = vi.hoisted(() => ({
     value: undefined as string | undefined,
@@ -97,261 +97,313 @@ describe.skipIf(!directUrl)("M3B Tasks & Deliverables routes (local Supabase)", 
         seededDocTypeId = docType.id;
     });
 
-    afterAll(async () => {
-        if (!conn) return;
-        const ownedUserIds = Array.from(new Set(createdUserIds));
-        const ownedTermIds = Array.from(new Set(createdTermIds));
+    async function cleanupTasksFixturesAndClose(
+        targetConn: DbConnection | undefined,
+        owned: {
+            userIds: string[];
+            termIds: string[];
+            eventIds: string[];
+            meetingIds: string[];
+            docIds: string[];
+            taskIds: string[];
+        },
+    ): Promise<void> {
+        if (!targetConn) return;
+        const errors: unknown[] = [];
+        try {
+            const ownedUserIds = Array.from(new Set(owned.userIds));
+            const ownedTermIds = Array.from(new Set(owned.termIds));
 
-        if (
-            ownedUserIds.length > 0 ||
-            ownedTermIds.length > 0 ||
-            createdEventIds.length > 0 ||
-            createdMeetingIds.length > 0 ||
-            createdDocIds.length > 0 ||
-            createdTaskIds.length > 0
-        ) {
-            await conn.db.transaction(async (tx) => {
-                const eventPredicates = [
-                    ...(createdEventIds.length > 0 ? [inArray(events.id, createdEventIds)] : []),
-                    ...(ownedUserIds.length > 0 ? [inArray(events.createdBy, ownedUserIds)] : []),
-                    ...(ownedTermIds.length > 0
-                        ? [inArray(events.academicTermId, ownedTermIds)]
-                        : []),
-                ];
-                const ownedEvents =
-                    eventPredicates.length > 0
-                        ? await tx
-                              .select({ id: events.id })
-                              .from(events)
-                              .where(or(...eventPredicates))
-                        : [];
-                const ownedEventIds = ownedEvents.map((r) => r.id);
+            if (
+                ownedUserIds.length > 0 ||
+                ownedTermIds.length > 0 ||
+                owned.eventIds.length > 0 ||
+                owned.meetingIds.length > 0 ||
+                owned.docIds.length > 0 ||
+                owned.taskIds.length > 0
+            ) {
+                await targetConn.db.transaction(async (tx) => {
+                    const eventPredicates = [
+                        ...(owned.eventIds.length > 0
+                            ? [inArray(events.id, owned.eventIds)]
+                            : []),
+                        ...(ownedUserIds.length > 0
+                            ? [inArray(events.createdBy, ownedUserIds)]
+                            : []),
+                        ...(ownedTermIds.length > 0
+                            ? [inArray(events.academicTermId, ownedTermIds)]
+                            : []),
+                    ];
+                    const ownedEvents =
+                        eventPredicates.length > 0
+                            ? await tx
+                                  .select({ id: events.id })
+                                  .from(events)
+                                  .where(or(...eventPredicates))
+                            : [];
+                    const ownedEventIds = ownedEvents.map((r) => r.id);
 
-                const meetingPredicates = [
-                    ...(createdMeetingIds.length > 0
-                        ? [inArray(meetings.id, createdMeetingIds)]
-                        : []),
-                    ...(ownedUserIds.length > 0
-                        ? [inArray(meetings.createdBy, ownedUserIds)]
-                        : []),
-                    ...(ownedTermIds.length > 0
-                        ? [inArray(meetings.academicTermId, ownedTermIds)]
-                        : []),
-                ];
-                const ownedMeetings =
-                    meetingPredicates.length > 0
-                        ? await tx
-                              .select({ id: meetings.id })
-                              .from(meetings)
-                              .where(or(...meetingPredicates))
-                        : [];
-                const ownedMeetingIds = ownedMeetings.map((r) => r.id);
+                    const meetingPredicates = [
+                        ...(owned.meetingIds.length > 0
+                            ? [inArray(meetings.id, owned.meetingIds)]
+                            : []),
+                        ...(ownedUserIds.length > 0
+                            ? [inArray(meetings.createdBy, ownedUserIds)]
+                            : []),
+                        ...(ownedTermIds.length > 0
+                            ? [inArray(meetings.academicTermId, ownedTermIds)]
+                            : []),
+                    ];
+                    const ownedMeetings =
+                        meetingPredicates.length > 0
+                            ? await tx
+                                  .select({ id: meetings.id })
+                                  .from(meetings)
+                                  .where(or(...meetingPredicates))
+                            : [];
+                    const ownedMeetingIds = ownedMeetings.map((r) => r.id);
 
-                const committeePredicates = [
-                    ...(ownedEventIds.length > 0
-                        ? [inArray(eventCommittees.eventId, ownedEventIds)]
-                        : []),
-                    ...(ownedUserIds.length > 0
-                        ? [
-                              inArray(eventCommittees.createdBy, ownedUserIds),
-                              inArray(eventCommittees.headUserId, ownedUserIds),
-                          ]
-                        : []),
-                ];
-                const ownedCommittees =
-                    committeePredicates.length > 0
-                        ? await tx
-                              .select({ id: eventCommittees.id })
-                              .from(eventCommittees)
-                              .where(or(...committeePredicates))
-                        : [];
-                const ownedCommitteeIds = ownedCommittees.map((r) => r.id);
+                    const committeePredicates = [
+                        ...(ownedEventIds.length > 0
+                            ? [inArray(eventCommittees.eventId, ownedEventIds)]
+                            : []),
+                        ...(ownedUserIds.length > 0
+                            ? [
+                                  inArray(eventCommittees.createdBy, ownedUserIds),
+                                  inArray(eventCommittees.headUserId, ownedUserIds),
+                              ]
+                            : []),
+                    ];
+                    const ownedCommittees =
+                        committeePredicates.length > 0
+                            ? await tx
+                                  .select({ id: eventCommittees.id })
+                                  .from(eventCommittees)
+                                  .where(or(...committeePredicates))
+                            : [];
+                    const ownedCommitteeIds = ownedCommittees.map((r) => r.id);
 
-                const taskPredicates = [
-                    ...(createdTaskIds.length > 0 ? [inArray(tasks.id, createdTaskIds)] : []),
-                    ...(ownedEventIds.length > 0 ? [inArray(tasks.eventId, ownedEventIds)] : []),
-                    ...(ownedTermIds.length > 0
-                        ? [inArray(tasks.academicTermId, ownedTermIds)]
-                        : []),
-                    ...(ownedUserIds.length > 0 ? [inArray(tasks.createdBy, ownedUserIds)] : []),
-                ];
-                const ownedTasks =
-                    taskPredicates.length > 0
-                        ? await tx
-                              .select({ id: tasks.id })
-                              .from(tasks)
-                              .where(or(...taskPredicates))
-                        : [];
-                const ownedTaskIds = ownedTasks.map((r) => r.id);
+                    const taskPredicates = [
+                        ...(owned.taskIds.length > 0
+                            ? [inArray(tasks.id, owned.taskIds)]
+                            : []),
+                        ...(ownedEventIds.length > 0
+                            ? [inArray(tasks.eventId, ownedEventIds)]
+                            : []),
+                        ...(ownedTermIds.length > 0
+                            ? [inArray(tasks.academicTermId, ownedTermIds)]
+                            : []),
+                        ...(ownedUserIds.length > 0
+                            ? [inArray(tasks.createdBy, ownedUserIds)]
+                            : []),
+                    ];
+                    const ownedTasks =
+                        taskPredicates.length > 0
+                            ? await tx
+                                  .select({ id: tasks.id })
+                                  .from(tasks)
+                                  .where(or(...taskPredicates))
+                            : [];
+                    const ownedTaskIds = ownedTasks.map((r) => r.id);
 
-                const docPredicates = [
-                    ...(createdDocIds.length > 0 ? [inArray(documents.id, createdDocIds)] : []),
-                    ...(ownedEventIds.length > 0
-                        ? [inArray(documents.eventId, ownedEventIds)]
-                        : []),
-                    ...(ownedMeetingIds.length > 0
-                        ? [inArray(documents.meetingId, ownedMeetingIds)]
-                        : []),
-                    ...(ownedTermIds.length > 0
-                        ? [inArray(documents.academicTermId, ownedTermIds)]
-                        : []),
-                    ...(ownedUserIds.length > 0
-                        ? [inArray(documents.uploadedBy, ownedUserIds)]
-                        : []),
-                ];
-                const ownedDocs =
-                    docPredicates.length > 0
-                        ? await tx
-                              .select({ id: documents.id })
-                              .from(documents)
-                              .where(or(...docPredicates))
-                        : [];
-                const ownedDocIds = ownedDocs.map((r) => r.id);
+                    const docPredicates = [
+                        ...(owned.docIds.length > 0
+                            ? [inArray(documents.id, owned.docIds)]
+                            : []),
+                        ...(ownedEventIds.length > 0
+                            ? [inArray(documents.eventId, ownedEventIds)]
+                            : []),
+                        ...(ownedMeetingIds.length > 0
+                            ? [inArray(documents.meetingId, ownedMeetingIds)]
+                            : []),
+                        ...(ownedTermIds.length > 0
+                            ? [inArray(documents.academicTermId, ownedTermIds)]
+                            : []),
+                        ...(ownedUserIds.length > 0
+                            ? [inArray(documents.uploadedBy, ownedUserIds)]
+                            : []),
+                    ];
+                    const ownedDocs =
+                        docPredicates.length > 0
+                            ? await tx
+                                  .select({ id: documents.id })
+                                  .from(documents)
+                                  .where(or(...docPredicates))
+                            : [];
+                    const ownedDocIds = ownedDocs.map((r) => r.id);
 
-                const allOwnedEntityIds = Array.from(
-                    new Set([
-                        ...ownedUserIds,
-                        ...ownedTermIds,
-                        ...ownedEventIds,
-                        ...ownedMeetingIds,
-                        ...ownedCommitteeIds,
-                        ...ownedTaskIds,
-                        ...ownedDocIds,
-                    ]),
-                );
+                    const allOwnedEntityIds = Array.from(
+                        new Set([
+                            ...ownedUserIds,
+                            ...ownedTermIds,
+                            ...ownedEventIds,
+                            ...ownedMeetingIds,
+                            ...ownedCommitteeIds,
+                            ...ownedTaskIds,
+                            ...ownedDocIds,
+                        ]),
+                    );
 
-                await tx.execute(
-                    sql.raw(`
-                        ALTER TABLE "audit_logs" DISABLE TRIGGER "audit_logs_immutable_trg";
-                        ALTER TABLE "meetings" DISABLE TRIGGER "meetings_no_hard_delete_trg";
-                        ALTER TABLE "events" DISABLE TRIGGER "events_no_hard_delete_trg";
-                        ALTER TABLE "officer_appointments" DISABLE TRIGGER "officer_appointments_no_hard_delete_trg";
-                        ALTER TABLE "academic_terms" DISABLE TRIGGER "academic_terms_no_hard_delete_trg";
-                        ALTER TABLE "users" DISABLE TRIGGER "users_no_hard_delete_trg";
-                    `),
-                );
+                    await tx.execute(
+                        sql.raw(`
+                            ALTER TABLE "audit_logs" DISABLE TRIGGER "audit_logs_immutable_trg";
+                            ALTER TABLE "meetings" DISABLE TRIGGER "meetings_no_hard_delete_trg";
+                            ALTER TABLE "events" DISABLE TRIGGER "events_no_hard_delete_trg";
+                            ALTER TABLE "officer_appointments" DISABLE TRIGGER "officer_appointments_no_hard_delete_trg";
+                            ALTER TABLE "academic_terms" DISABLE TRIGGER "academic_terms_no_hard_delete_trg";
+                            ALTER TABLE "users" DISABLE TRIGGER "users_no_hard_delete_trg";
+                        `),
+                    );
 
-                const auditPredicates = [
-                    ...(ownedUserIds.length > 0
-                        ? [inArray(auditLogs.actorId, ownedUserIds)]
-                        : []),
-                    ...(allOwnedEntityIds.length > 0
-                        ? [inArray(auditLogs.entityId, allOwnedEntityIds)]
-                        : []),
-                ];
-                if (auditPredicates.length > 0) {
-                    await tx.delete(auditLogs).where(or(...auditPredicates));
-                }
+                    const auditPredicates = [
+                        ...(ownedUserIds.length > 0
+                            ? [inArray(auditLogs.actorId, ownedUserIds)]
+                            : []),
+                        ...(allOwnedEntityIds.length > 0
+                            ? [inArray(auditLogs.entityId, allOwnedEntityIds)]
+                            : []),
+                    ];
+                    if (auditPredicates.length > 0) {
+                        await tx.delete(auditLogs).where(or(...auditPredicates));
+                    }
 
-                const assigneePredicates = [
-                    ...(ownedTaskIds.length > 0
-                        ? [inArray(taskAssignees.taskId, ownedTaskIds)]
-                        : []),
-                    ...(ownedUserIds.length > 0
-                        ? [
-                              inArray(taskAssignees.userId, ownedUserIds),
-                              inArray(taskAssignees.assignedBy, ownedUserIds),
-                          ]
-                        : []),
-                ];
-                if (assigneePredicates.length > 0) {
-                    await tx.delete(taskAssignees).where(or(...assigneePredicates));
-                }
-                if (ownedTaskIds.length > 0) {
-                    await tx.delete(tasks).where(inArray(tasks.id, ownedTaskIds));
-                }
+                    const assigneePredicates = [
+                        ...(ownedTaskIds.length > 0
+                            ? [inArray(taskAssignees.taskId, ownedTaskIds)]
+                            : []),
+                        ...(ownedUserIds.length > 0
+                            ? [
+                                  inArray(taskAssignees.userId, ownedUserIds),
+                                  inArray(taskAssignees.assignedBy, ownedUserIds),
+                              ]
+                            : []),
+                    ];
+                    if (assigneePredicates.length > 0) {
+                        await tx.delete(taskAssignees).where(or(...assigneePredicates));
+                    }
+                    if (ownedTaskIds.length > 0) {
+                        await tx.delete(tasks).where(inArray(tasks.id, ownedTaskIds));
+                    }
 
-                if (ownedDocIds.length > 0) {
-                    await tx.delete(documents).where(inArray(documents.id, ownedDocIds));
-                }
+                    if (ownedDocIds.length > 0) {
+                        await tx.delete(documents).where(inArray(documents.id, ownedDocIds));
+                    }
 
-                const memberPredicates = [
-                    ...(ownedCommitteeIds.length > 0
-                        ? [inArray(eventCommitteeMembers.committeeId, ownedCommitteeIds)]
-                        : []),
-                    ...(ownedUserIds.length > 0
-                        ? [
-                              inArray(eventCommitteeMembers.userId, ownedUserIds),
-                              inArray(eventCommitteeMembers.addedBy, ownedUserIds),
-                          ]
-                        : []),
-                ];
-                if (memberPredicates.length > 0) {
-                    await tx.delete(eventCommitteeMembers).where(or(...memberPredicates));
-                }
-                if (ownedCommitteeIds.length > 0) {
-                    await tx
-                        .delete(eventCommittees)
-                        .where(inArray(eventCommittees.id, ownedCommitteeIds));
-                }
+                    const memberPredicates = [
+                        ...(ownedCommitteeIds.length > 0
+                            ? [inArray(eventCommitteeMembers.committeeId, ownedCommitteeIds)]
+                            : []),
+                        ...(ownedUserIds.length > 0
+                            ? [
+                                  inArray(eventCommitteeMembers.userId, ownedUserIds),
+                                  inArray(eventCommitteeMembers.addedBy, ownedUserIds),
+                              ]
+                            : []),
+                    ];
+                    if (memberPredicates.length > 0) {
+                        await tx.delete(eventCommitteeMembers).where(or(...memberPredicates));
+                    }
+                    if (ownedCommitteeIds.length > 0) {
+                        await tx
+                            .delete(eventCommittees)
+                            .where(inArray(eventCommittees.id, ownedCommitteeIds));
+                    }
 
-                const reviewPredicates = [
-                    ...(ownedEventIds.length > 0
-                        ? [inArray(eventProposalReviews.eventId, ownedEventIds)]
-                        : []),
-                    ...(ownedUserIds.length > 0
-                        ? [inArray(eventProposalReviews.reviewerId, ownedUserIds)]
-                        : []),
-                ];
-                if (reviewPredicates.length > 0) {
-                    await tx.delete(eventProposalReviews).where(or(...reviewPredicates));
-                }
+                    const reviewPredicates = [
+                        ...(ownedEventIds.length > 0
+                            ? [inArray(eventProposalReviews.eventId, ownedEventIds)]
+                            : []),
+                        ...(ownedUserIds.length > 0
+                            ? [inArray(eventProposalReviews.reviewerId, ownedUserIds)]
+                            : []),
+                    ];
+                    if (reviewPredicates.length > 0) {
+                        await tx.delete(eventProposalReviews).where(or(...reviewPredicates));
+                    }
 
-                if (ownedMeetingIds.length > 0) {
-                    await tx.delete(meetings).where(inArray(meetings.id, ownedMeetingIds));
-                }
-                if (ownedEventIds.length > 0) {
-                    await tx.delete(events).where(inArray(events.id, ownedEventIds));
-                }
+                    if (ownedMeetingIds.length > 0) {
+                        await tx.delete(meetings).where(inArray(meetings.id, ownedMeetingIds));
+                    }
+                    if (ownedEventIds.length > 0) {
+                        await tx.delete(events).where(inArray(events.id, ownedEventIds));
+                    }
 
-                const appointmentPredicates = [
-                    ...(ownedUserIds.length > 0
-                        ? [
-                              inArray(officerAppointments.userId, ownedUserIds),
-                              inArray(officerAppointments.appointedBy, ownedUserIds),
-                          ]
-                        : []),
-                    ...(ownedTermIds.length > 0
-                        ? [inArray(officerAppointments.academicTermId, ownedTermIds)]
-                        : []),
-                ];
-                if (appointmentPredicates.length > 0) {
-                    await tx.delete(officerAppointments).where(or(...appointmentPredicates));
-                }
+                    const appointmentPredicates = [
+                        ...(ownedUserIds.length > 0
+                            ? [
+                                  inArray(officerAppointments.userId, ownedUserIds),
+                                  inArray(officerAppointments.appointedBy, ownedUserIds),
+                              ]
+                            : []),
+                        ...(ownedTermIds.length > 0
+                            ? [inArray(officerAppointments.academicTermId, ownedTermIds)]
+                            : []),
+                    ];
+                    if (appointmentPredicates.length > 0) {
+                        await tx.delete(officerAppointments).where(or(...appointmentPredicates));
+                    }
 
-                if (ownedTermIds.length > 0) {
-                    await tx
-                        .delete(academicTerms)
-                        .where(inArray(academicTerms.id, ownedTermIds));
-                }
+                    if (ownedTermIds.length > 0) {
+                        await tx
+                            .delete(academicTerms)
+                            .where(inArray(academicTerms.id, ownedTermIds));
+                    }
 
-                if (ownedUserIds.length > 0) {
-                    await tx
-                        .delete(verificationTokens)
-                        .where(inArray(verificationTokens.userId, ownedUserIds));
-                    await tx
-                        .delete(userSessions)
-                        .where(inArray(userSessions.userId, ownedUserIds));
-                    await tx
-                        .update(users)
-                        .set({ disabledBy: null })
-                        .where(inArray(users.disabledBy, ownedUserIds));
-                    await tx.delete(users).where(inArray(users.id, ownedUserIds));
-                }
+                    if (ownedUserIds.length > 0) {
+                        await tx
+                            .delete(verificationTokens)
+                            .where(inArray(verificationTokens.userId, ownedUserIds));
+                        await tx
+                            .delete(userSessions)
+                            .where(inArray(userSessions.userId, ownedUserIds));
+                        await tx
+                            .update(users)
+                            .set({ disabledBy: null })
+                            .where(inArray(users.disabledBy, ownedUserIds));
+                        await tx.delete(users).where(inArray(users.id, ownedUserIds));
+                    }
 
-                await tx.execute(
-                    sql.raw(`
-                        ALTER TABLE "audit_logs" ENABLE TRIGGER "audit_logs_immutable_trg";
-                        ALTER TABLE "meetings" ENABLE TRIGGER "meetings_no_hard_delete_trg";
-                        ALTER TABLE "events" ENABLE TRIGGER "events_no_hard_delete_trg";
-                        ALTER TABLE "officer_appointments" ENABLE TRIGGER "officer_appointments_no_hard_delete_trg";
-                        ALTER TABLE "academic_terms" ENABLE TRIGGER "academic_terms_no_hard_delete_trg";
-                        ALTER TABLE "users" ENABLE TRIGGER "users_no_hard_delete_trg";
-                    `),
-                );
-            });
+                    await tx.execute(
+                        sql.raw(`
+                            ALTER TABLE "audit_logs" ENABLE TRIGGER "audit_logs_immutable_trg";
+                            ALTER TABLE "meetings" ENABLE TRIGGER "meetings_no_hard_delete_trg";
+                            ALTER TABLE "events" ENABLE TRIGGER "events_no_hard_delete_trg";
+                            ALTER TABLE "officer_appointments" ENABLE TRIGGER "officer_appointments_no_hard_delete_trg";
+                            ALTER TABLE "academic_terms" ENABLE TRIGGER "academic_terms_no_hard_delete_trg";
+                            ALTER TABLE "users" ENABLE TRIGGER "users_no_hard_delete_trg";
+                        `),
+                    );
+                });
+            }
+        } catch (cleanupError) {
+            errors.push(cleanupError);
+        } finally {
+            try {
+                await targetConn.client.end({ timeout: 5 });
+            } catch (endError) {
+                errors.push(endError);
+            }
         }
-        await conn.client.end();
+        if (errors.length === 1) {
+            throw errors[0];
+        }
+        if (errors.length > 1) {
+            throw new AggregateError(
+                errors,
+                "Tasks fixture cleanup and database connection shutdown failed.",
+            );
+        }
+    }
+
+    afterAll(async () => {
+        await cleanupTasksFixturesAndClose(conn, {
+            userIds: createdUserIds,
+            termIds: createdTermIds,
+            eventIds: createdEventIds,
+            meetingIds: createdMeetingIds,
+            docIds: createdDocIds,
+            taskIds: createdTaskIds,
+        });
     });
 
     async function createTestUser(
@@ -1355,6 +1407,10 @@ describe.skipIf(!directUrl)("M3B Tasks & Deliverables routes (local Supabase)", 
         }
 
         const docTag = randomUUID().slice(0, 6);
+        const closedTermApprovedEvent = await seedEvent(executive.user.id, {
+            termId: closedTerm.id,
+            status: "APPROVED",
+        });
         const eventADoc = await insertDoc({ title: `EventA-Doc-${docTag}`, eventId: eventA.id });
         const eventBDoc = await insertDoc({ title: `EventB-Doc-${docTag}`, eventId: eventB.id });
         const draftDoc = await insertDoc({ title: `Draft-Doc-${docTag}`, eventId: draftEvent.id });
@@ -1367,8 +1423,13 @@ describe.skipIf(!directUrl)("M3B Tasks & Deliverables routes (local Supabase)", 
             title: `ClosedTerm-Doc-${docTag}`,
             termId: closedTerm.id,
         });
+        const parentTermMismatchDoc = await insertDoc({
+            title: `ParentTermMismatch-Doc-${docTag}`,
+            termId: activeTermId,
+            eventId: closedTermApprovedEvent.id,
+        });
 
-        // Workspace metadata excludes meeting, DRAFT-event, and other-term documents
+        // Workspace metadata excludes meeting, DRAFT-event, other-term, and parent-term-mismatched documents
         const meta = await loadTasksWorkspaceMeta(conn.db, officerReader.user.id);
         const metaDocIds = new Set(meta.documents.map((d) => d.id));
         expect(metaDocIds.has(eventADoc.id)).toBe(true);
@@ -1377,8 +1438,9 @@ describe.skipIf(!directUrl)("M3B Tasks & Deliverables routes (local Supabase)", 
         expect(metaDocIds.has(draftDoc.id)).toBe(false);
         expect(metaDocIds.has(meetingDoc.id)).toBe(false);
         expect(metaDocIds.has(closedTermDoc.id)).toBe(false);
+        expect(metaDocIds.has(parentTermMismatchDoc.id)).toBe(false);
 
-        // Event-scoped task POST/PATCH accepts only matching eventId document
+        // Event-scoped task POST/PATCH accepts only matching eventId document in same parent term
         cookieJar.value = executive.token;
         for (const badDocId of [
             eventBDoc.id,
@@ -1386,6 +1448,7 @@ describe.skipIf(!directUrl)("M3B Tasks & Deliverables routes (local Supabase)", 
             draftDoc.id,
             meetingDoc.id,
             closedTermDoc.id,
+            parentTermMismatchDoc.id,
         ]) {
             const rejectedRes = await tasksPost(
                 makeJsonRequest("/api/tasks", "POST", {
@@ -1414,7 +1477,13 @@ describe.skipIf(!directUrl)("M3B Tasks & Deliverables routes (local Supabase)", 
         ).data.task.id;
         createdTaskIds.push(eventTaskId);
 
-        for (const badDocId of [eventBDoc.id, generalDoc.id, meetingDoc.id, closedTermDoc.id]) {
+        for (const badDocId of [
+            eventBDoc.id,
+            generalDoc.id,
+            meetingDoc.id,
+            closedTermDoc.id,
+            parentTermMismatchDoc.id,
+        ]) {
             const badPatch = await taskByIdPatch(
                 makeJsonRequest(`/api/tasks/${eventTaskId}`, "PATCH", {
                     linkedDocumentId: badDocId,
@@ -1427,8 +1496,13 @@ describe.skipIf(!directUrl)("M3B Tasks & Deliverables routes (local Supabase)", 
             });
         }
 
-        // General task POST/PATCH accepts unlinked or non-DRAFT same-term event docs; rejects DRAFT, meeting, and closed-term docs
-        for (const badDocId of [draftDoc.id, meetingDoc.id, closedTermDoc.id]) {
+        // General task POST/PATCH accepts unlinked or non-DRAFT same-term event docs; rejects DRAFT, meeting, closed-term, and parent-term-mismatched docs
+        for (const badDocId of [
+            draftDoc.id,
+            meetingDoc.id,
+            closedTermDoc.id,
+            parentTermMismatchDoc.id,
+        ]) {
             const badGeneralPost = await tasksPost(
                 makeJsonRequest("/api/tasks", "POST", {
                     title: "Out-of-scope general doc link",
@@ -1471,6 +1545,132 @@ describe.skipIf(!directUrl)("M3B Tasks & Deliverables routes (local Supabase)", 
         expect(await blockedDraftDocPatch.json()).toMatchObject({
             error: { code: "INVALID_LINKED_DOCUMENT" },
         });
+
+        const blockedParentTermMismatchPatch = await taskByIdPatch(
+            makeJsonRequest(`/api/tasks/${generalTaskId}`, "PATCH", {
+                linkedDocumentId: parentTermMismatchDoc.id,
+            }),
+            { params: Promise.resolve({ id: generalTaskId }) },
+        );
+        expect(blockedParentTermMismatchPatch.status).toBe(400);
+        expect(await blockedParentTermMismatchPatch.json()).toMatchObject({
+            error: { code: "INVALID_LINKED_DOCUMENT" },
+        });
+
+        // R2-F01 DTO hydration parity: invalid pre-existing document links (including parent-term mismatch) scrub linkedDocument to null
+        const hydrationTag = `HYD-${randomUUID().slice(0, 8)}`;
+        const invalidHydrationTasks = await conn.db
+            .insert(tasks)
+            .values([
+                {
+                    academicTermId: activeTermId,
+                    eventId: null,
+                    title: `${hydrationTag} General ParentTerm Mismatch`,
+                    status: "TO_DO",
+                    priority: "LOW",
+                    linkedDocumentId: parentTermMismatchDoc.id,
+                    createdBy: executive.user.id,
+                },
+                {
+                    academicTermId: activeTermId,
+                    eventId: closedTermApprovedEvent.id,
+                    title: `${hydrationTag} Event ParentTerm Mismatch`,
+                    status: "TO_DO",
+                    priority: "LOW",
+                    linkedDocumentId: parentTermMismatchDoc.id,
+                    createdBy: executive.user.id,
+                },
+                {
+                    academicTermId: activeTermId,
+                    eventId: null,
+                    title: `${hydrationTag} General Draft Doc`,
+                    status: "TO_DO",
+                    priority: "LOW",
+                    linkedDocumentId: draftDoc.id,
+                    createdBy: executive.user.id,
+                },
+                {
+                    academicTermId: activeTermId,
+                    eventId: null,
+                    title: `${hydrationTag} General Meeting Doc`,
+                    status: "TO_DO",
+                    priority: "LOW",
+                    linkedDocumentId: meetingDoc.id,
+                    createdBy: executive.user.id,
+                },
+                {
+                    academicTermId: activeTermId,
+                    eventId: eventA.id,
+                    title: `${hydrationTag} Cross Event Doc`,
+                    status: "TO_DO",
+                    priority: "LOW",
+                    linkedDocumentId: eventBDoc.id,
+                    createdBy: executive.user.id,
+                },
+            ])
+            .returning({ id: tasks.id });
+        for (const row of invalidHydrationTasks) {
+            createdTaskIds.push(row.id);
+        }
+
+        // Cross-term task -> event mismatch rejects PATCH at authorizeLockedScope (403 FORBIDDEN) and fails validateTaskLinkedDocument defense-in-depth
+        const crossTermEventPatchRes = await taskByIdPatch(
+            makeJsonRequest(`/api/tasks/${invalidHydrationTasks[1].id}`, "PATCH", {
+                linkedDocumentId: parentTermMismatchDoc.id,
+            }),
+            { params: Promise.resolve({ id: invalidHydrationTasks[1].id }) },
+        );
+        expect(crossTermEventPatchRes.status).toBe(403);
+        expect(await crossTermEventPatchRes.json()).toMatchObject({
+            error: { code: "FORBIDDEN" },
+        });
+        const directEventMismatchValidation = await validateTaskLinkedDocument(conn.db, {
+            linkedDocumentId: parentTermMismatchDoc.id,
+            academicTermId: activeTermId,
+            eventId: closedTermApprovedEvent.id,
+            lockedEventsById: new Map([[closedTermApprovedEvent.id, closedTermApprovedEvent]]),
+        });
+        expect(directEventMismatchValidation).toMatchObject({
+            ok: false,
+            kind: "invalid_document",
+        });
+
+        cookieJar.value = officerReader.token;
+        const hydrationListRes = await tasksGet(
+            makeJsonRequest(`/api/tasks?q=${encodeURIComponent(hydrationTag)}`, "GET"),
+        );
+        expect(hydrationListRes.status).toBe(200);
+        const hydrationListItems = (
+            (await hydrationListRes.json()) as {
+                data: { items: Array<{ id: string; linkedDocument: unknown }> };
+            }
+        ).data.items;
+        expect(hydrationListItems).toHaveLength(invalidHydrationTasks.length);
+        for (const item of hydrationListItems) {
+            expect(item.linkedDocument).toBeNull();
+            const detailCheck = await taskByIdGet(
+                makeJsonRequest(`/api/tasks/${item.id}`, "GET"),
+                { params: Promise.resolve({ id: item.id }) },
+            );
+            expect(detailCheck.status).toBe(200);
+            const detailBody = (await detailCheck.json()) as {
+                data: { task: { linkedDocument: unknown } };
+            };
+            expect(detailBody.data.task.linkedDocument).toBeNull();
+        }
+
+        // Control: valid linkedDocument remains hydrated on both eventTaskId and generalTaskId
+        for (const validId of [eventTaskId, generalTaskId]) {
+            const validDetail = await taskByIdGet(
+                makeJsonRequest(`/api/tasks/${validId}`, "GET"),
+                { params: Promise.resolve({ id: validId }) },
+            );
+            expect(validDetail.status).toBe(200);
+            const validBody = (await validDetail.json()) as {
+                data: { task: { linkedDocument: { id: string } | null } };
+            };
+            expect(validBody.data.task.linkedDocument?.id).toBe(eventADoc.id);
+        }
 
         // Pre-approval events reject task POST/PATCH/DELETE even under SUPER_ADMIN break-glass
         cookieJar.value = superAdmin.token;
@@ -1617,5 +1817,91 @@ describe.skipIf(!directUrl)("M3B Tasks & Deliverables routes (local Supabase)", 
             doneCount: 1,
         });
         expect(page2Body.data.summary).toEqual(page1Body.data.summary);
+    });
+
+    it("shuts down the database client unconditionally when tasks fixture cleanup throws without affecting unrelated records (R2-F02)", async () => {
+        const tempConn = createDb(directUrl!, { max: 1 });
+        const suffix = randomUUID().slice(0, 8);
+        const passwordHash = await hashPassword(
+            normalizeDefaultPassword("Cleanup", `TKC-${suffix}`),
+        );
+
+        let failingUserId: string | undefined;
+        let unrelatedUserId: string | undefined;
+        let blockingTaskId: string | undefined;
+
+        try {
+            const [failingUser, unrelatedUser] = await conn.db
+                .insert(users)
+                .values([
+                    {
+                        studentIdNumber: `TKC-F-${suffix}`,
+                        firstName: "Cleanup",
+                        lastName: `Fail-${suffix}`,
+                        fullName: `Cleanup Fail ${suffix}`,
+                        passwordHash,
+                        mustChangePassword: false,
+                        systemRole: "EXECUTIVE",
+                        accountStatus: "ACTIVE",
+                    },
+                    {
+                        studentIdNumber: `TKC-U-${suffix}`,
+                        firstName: "Cleanup",
+                        lastName: `Unrel-${suffix}`,
+                        fullName: `Cleanup Unrelated ${suffix}`,
+                        passwordHash,
+                        mustChangePassword: false,
+                        systemRole: "OFFICER",
+                        accountStatus: "ACTIVE",
+                    },
+                ])
+                .returning({ id: users.id });
+            failingUserId = failingUser.id;
+            unrelatedUserId = unrelatedUser.id;
+
+            // Unowned task references failingUser via completed_by (ON DELETE RESTRICT)
+            const [blockingTask] = await conn.db
+                .insert(tasks)
+                .values({
+                    academicTermId: activeTermId,
+                    title: `Unowned Blocker ${suffix}`,
+                    status: "DONE",
+                    priority: "LOW",
+                    createdBy: unrelatedUser.id,
+                    completedBy: failingUser.id,
+                    completedAt: new Date(),
+                })
+                .returning({ id: tasks.id });
+            blockingTaskId = blockingTask.id;
+
+            await expect(
+                cleanupTasksFixturesAndClose(tempConn, {
+                    userIds: [failingUser.id],
+                    termIds: [],
+                    eventIds: [],
+                    meetingIds: [],
+                    docIds: [],
+                    taskIds: [],
+                }),
+            ).rejects.toThrow();
+
+            // tempConn.client must already be closed unconditionally
+            await expect(tempConn.client`SELECT 1`).rejects.toThrow(/CONNECTION_ENDED/i);
+
+            // Unrelated rows survive untouched and historical delete trigger remains enabled after rollback
+            const [survivingUnrelated] = await conn.db
+                .select({ id: users.id })
+                .from(users)
+                .where(eq(users.id, unrelatedUser.id));
+            expect(survivingUnrelated?.id).toBe(unrelatedUser.id);
+
+            await expect(
+                conn.db.delete(users).where(eq(users.id, unrelatedUser.id)),
+            ).rejects.toThrow();
+        } finally {
+            if (failingUserId) createdUserIds.push(failingUserId);
+            if (unrelatedUserId) createdUserIds.push(unrelatedUserId);
+            if (blockingTaskId) createdTaskIds.push(blockingTaskId);
+        }
     });
 });

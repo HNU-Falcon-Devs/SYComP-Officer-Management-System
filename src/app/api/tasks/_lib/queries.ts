@@ -90,6 +90,7 @@ async function hydrateTasksDto(
         termName: string;
         termStatus: "DRAFT" | "ACTIVE" | "CLOSED";
         eventId: string | null;
+        eventAcademicTermId: string | null;
         eventSlug: string | null;
         eventTitle: string | null;
         eventStatus:
@@ -202,7 +203,13 @@ async function hydrateTasksDto(
             if (!row.docId || !row.docTitle || !row.docWebViewLink) return null;
             if (row.docAcademicTermId !== row.termId || row.docMeetingId !== null) return null;
             if (row.eventId !== null) {
-                if (row.docEventId !== row.eventId) return null;
+                if (
+                    row.docEventId !== row.eventId ||
+                    row.eventAcademicTermId !== row.termId ||
+                    row.eventStatus === "DRAFT"
+                ) {
+                    return null;
+                }
             } else if (row.docEventId !== null) {
                 const docEv = docEventsById.get(row.docEventId);
                 if (!docEv || docEv.academicTermId !== row.termId || docEv.status === "DRAFT") {
@@ -236,6 +243,7 @@ export async function loadTaskDetailById(
             termName: academicTerms.name,
             termStatus: academicTerms.status,
             eventId: events.id,
+            eventAcademicTermId: events.academicTermId,
             eventSlug: events.slug,
             eventTitle: events.title,
             eventStatus: events.status,
@@ -425,6 +433,7 @@ export async function queryTasksList(
             termName: academicTerms.name,
             termStatus: academicTerms.status,
             eventId: events.id,
+            eventAcademicTermId: events.academicTermId,
             eventSlug: events.slug,
             eventTitle: events.title,
             eventStatus: events.status,
@@ -576,11 +585,24 @@ export async function validateTaskLinkedDocument(
     }
 
     if (params.eventId !== null) {
+        const parentEvent = params.lockedEventsById.get(params.eventId);
         if (doc.eventId !== params.eventId) {
             return {
                 ok: false,
                 kind: "invalid_document",
                 message: "Event-scoped tasks may only link documents belonging to the same event.",
+            };
+        }
+        if (
+            parentEvent &&
+            (parentEvent.academicTermId !== params.academicTermId ||
+                parentEvent.status === "DRAFT")
+        ) {
+            return {
+                ok: false,
+                kind: "invalid_document",
+                message:
+                    "Linked document parent event must belong to the task academic term and be non-DRAFT.",
             };
         }
         return { ok: true };
@@ -602,10 +624,15 @@ export async function validateTaskLinkedDocument(
                 message: "Linked document parent event was not found.",
             };
         }
-        if (
-            lockedDocEvent.academicTermId !== params.academicTermId ||
-            lockedDocEvent.status === "DRAFT"
-        ) {
+        if (lockedDocEvent.academicTermId !== params.academicTermId) {
+            return {
+                ok: false,
+                kind: "invalid_document",
+                message:
+                    "Linked document parent event must belong to the same academic term as the task.",
+            };
+        }
+        if (lockedDocEvent.status === "DRAFT") {
             return {
                 ok: false,
                 kind: "invalid_document",
@@ -701,7 +728,13 @@ export async function loadTasksWorkspaceMeta(
                       and(
                           eq(documents.academicTermId, activeTerm.id),
                           isNull(documents.meetingId),
-                          or(isNull(documents.eventId), ne(events.status, "DRAFT")),
+                          or(
+                              isNull(documents.eventId),
+                              and(
+                                  eq(events.academicTermId, activeTerm.id),
+                                  ne(events.status, "DRAFT"),
+                              ),
+                          ),
                       ),
                   )
                   .orderBy(desc(documents.createdAt))

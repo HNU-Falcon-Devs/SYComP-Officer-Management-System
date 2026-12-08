@@ -1038,6 +1038,7 @@ export function EventHubWorkspace({
             {activeTab === "tasks" ? (
                 <EventTasksTab
                     eventId={event.id}
+                    academicTermId={event.academicTerm.id}
                     eventStatus={event.status}
                     termStatus={event.academicTerm.status}
                     committees={committees}

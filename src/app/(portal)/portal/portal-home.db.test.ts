@@ -36,62 +36,96 @@ describe.skipIf(!directUrl)("Portal Home ongoing events & verified attendance su
         activeTermId = activeTerm.id;
     });
 
-    afterAll(async () => {
-        if (!conn) return;
-        const ownedUserIds = Array.from(new Set(createdUserIds));
-        const ownedEventIds = Array.from(new Set(createdEventIds));
-        const ownedCheckpointIds = Array.from(new Set(createdCheckpointIds));
+    async function cleanupPortalHomeFixturesAndClose(
+        targetConn: DbConnection | undefined,
+        owned: {
+            userIds: string[];
+            eventIds: string[];
+            checkpointIds: string[];
+        },
+    ): Promise<void> {
+        if (!targetConn) return;
+        const errors: unknown[] = [];
+        try {
+            const ownedUserIds = Array.from(new Set(owned.userIds));
+            const ownedEventIds = Array.from(new Set(owned.eventIds));
+            const ownedCheckpointIds = Array.from(new Set(owned.checkpointIds));
 
-        if (
-            ownedUserIds.length > 0 ||
-            ownedEventIds.length > 0 ||
-            ownedCheckpointIds.length > 0
-        ) {
-            await conn.db.transaction(async (tx) => {
-                await tx.execute(
-                    sql.raw(`
-                        ALTER TABLE "attendance_records" DISABLE TRIGGER "attendance_records_no_hard_delete_trg";
-                        ALTER TABLE "events" DISABLE TRIGGER "events_no_hard_delete_trg";
-                        ALTER TABLE "users" DISABLE TRIGGER "users_no_hard_delete_trg";
-                    `),
-                );
+            if (
+                ownedUserIds.length > 0 ||
+                ownedEventIds.length > 0 ||
+                ownedCheckpointIds.length > 0
+            ) {
+                await targetConn.db.transaction(async (tx) => {
+                    await tx.execute(
+                        sql.raw(`
+                            ALTER TABLE "attendance_records" DISABLE TRIGGER "attendance_records_no_hard_delete_trg";
+                            ALTER TABLE "events" DISABLE TRIGGER "events_no_hard_delete_trg";
+                            ALTER TABLE "users" DISABLE TRIGGER "users_no_hard_delete_trg";
+                        `),
+                    );
 
-                const attPreds = [
-                    ...(ownedCheckpointIds.length > 0
-                        ? [inArray(attendanceRecords.checkpointId, ownedCheckpointIds)]
-                        : []),
-                    ...(ownedUserIds.length > 0
-                        ? [
-                              inArray(attendanceRecords.userId, ownedUserIds),
-                              inArray(attendanceRecords.recordedBy, ownedUserIds),
-                          ]
-                        : []),
-                ];
-                if (attPreds.length > 0) {
-                    await tx.delete(attendanceRecords).where(or(...attPreds));
-                }
-                if (ownedCheckpointIds.length > 0) {
-                    await tx
-                        .delete(attendanceCheckpoints)
-                        .where(inArray(attendanceCheckpoints.id, ownedCheckpointIds));
-                }
-                if (ownedEventIds.length > 0) {
-                    await tx.delete(events).where(inArray(events.id, ownedEventIds));
-                }
-                if (ownedUserIds.length > 0) {
-                    await tx.delete(users).where(inArray(users.id, ownedUserIds));
-                }
+                    const attPreds = [
+                        ...(ownedCheckpointIds.length > 0
+                            ? [inArray(attendanceRecords.checkpointId, ownedCheckpointIds)]
+                            : []),
+                        ...(ownedUserIds.length > 0
+                            ? [
+                                  inArray(attendanceRecords.userId, ownedUserIds),
+                                  inArray(attendanceRecords.recordedBy, ownedUserIds),
+                              ]
+                            : []),
+                    ];
+                    if (attPreds.length > 0) {
+                        await tx.delete(attendanceRecords).where(or(...attPreds));
+                    }
+                    if (ownedCheckpointIds.length > 0) {
+                        await tx
+                            .delete(attendanceCheckpoints)
+                            .where(inArray(attendanceCheckpoints.id, ownedCheckpointIds));
+                    }
+                    if (ownedEventIds.length > 0) {
+                        await tx.delete(events).where(inArray(events.id, ownedEventIds));
+                    }
+                    if (ownedUserIds.length > 0) {
+                        await tx.delete(users).where(inArray(users.id, ownedUserIds));
+                    }
 
-                await tx.execute(
-                    sql.raw(`
-                        ALTER TABLE "attendance_records" ENABLE TRIGGER "attendance_records_no_hard_delete_trg";
-                        ALTER TABLE "events" ENABLE TRIGGER "events_no_hard_delete_trg";
-                        ALTER TABLE "users" ENABLE TRIGGER "users_no_hard_delete_trg";
-                    `),
-                );
-            });
+                    await tx.execute(
+                        sql.raw(`
+                            ALTER TABLE "attendance_records" ENABLE TRIGGER "attendance_records_no_hard_delete_trg";
+                            ALTER TABLE "events" ENABLE TRIGGER "events_no_hard_delete_trg";
+                            ALTER TABLE "users" ENABLE TRIGGER "users_no_hard_delete_trg";
+                        `),
+                    );
+                });
+            }
+        } catch (cleanupError) {
+            errors.push(cleanupError);
+        } finally {
+            try {
+                await targetConn.client.end({ timeout: 5 });
+            } catch (endError) {
+                errors.push(endError);
+            }
         }
-        await conn.client.end();
+        if (errors.length === 1) {
+            throw errors[0];
+        }
+        if (errors.length > 1) {
+            throw new AggregateError(
+                errors,
+                "Portal Home fixture cleanup and database connection shutdown failed.",
+            );
+        }
+    }
+
+    afterAll(async () => {
+        await cleanupPortalHomeFixturesAndClose(conn, {
+            userIds: createdUserIds,
+            eventIds: createdEventIds,
+            checkpointIds: createdCheckpointIds,
+        });
     });
 
     it("counts only PRESENT/LATE/EXCUSED checkpoints on PUBLISHED/COMPLETED events and keeps ongoing PUBLISHED events visible", async () => {
@@ -328,5 +362,102 @@ describe.skipIf(!directUrl)("Portal Home ongoing events & verified attendance su
             "LATE",
             "PRESENT",
         ]);
+    });
+
+    it("shuts down the database client unconditionally when portal-home fixture cleanup throws without affecting unrelated records (R2-F02)", async () => {
+        const tempConn = createDb(directUrl!, { max: 1 });
+        const suffix = randomUUID().slice(0, 8);
+        const passwordHash = await hashPassword(
+            normalizeDefaultPassword("Portal", `PHC-${suffix}`),
+        );
+
+        let failingUserId: string | undefined;
+        let unrelatedUserId: string | undefined;
+        let failingEventId: string | undefined;
+        let blockingCheckpointId: string | undefined;
+
+        try {
+            const [failingUser, unrelatedUser] = await conn.db
+                .insert(users)
+                .values([
+                    {
+                        studentIdNumber: `PHC-F-${suffix}`,
+                        firstName: "Portal",
+                        lastName: `Fail-${suffix}`,
+                        fullName: `Portal Cleanup Fail ${suffix}`,
+                        passwordHash,
+                        mustChangePassword: false,
+                        systemRole: "EXECUTIVE",
+                        accountStatus: "ACTIVE",
+                    },
+                    {
+                        studentIdNumber: `PHC-U-${suffix}`,
+                        firstName: "Portal",
+                        lastName: `Unrel-${suffix}`,
+                        fullName: `Portal Cleanup Unrelated ${suffix}`,
+                        passwordHash,
+                        mustChangePassword: false,
+                        systemRole: "MEMBER",
+                        accountStatus: "ACTIVE",
+                    },
+                ])
+                .returning({ id: users.id });
+            failingUserId = failingUser.id;
+            unrelatedUserId = unrelatedUser.id;
+
+            const [failingEvent] = await conn.db
+                .insert(events)
+                .values({
+                    academicTermId: activeTermId,
+                    title: `Portal Cleanup Event ${suffix}`,
+                    slug: `portal-cleanup-${suffix.toLowerCase()}`,
+                    descriptionHtml: "<p>Portal cleanup test</p>",
+                    startAt: new Date("2099-07-01T08:00:00Z"),
+                    endAt: new Date("2099-07-01T12:00:00Z"),
+                    status: "DRAFT",
+                    createdBy: failingUser.id,
+                })
+                .returning({ id: events.id });
+            failingEventId = failingEvent.id;
+
+            // Untracked checkpoint blocks deleting failingEvent (ON DELETE RESTRICT)
+            const [blockingCheckpoint] = await conn.db
+                .insert(attendanceCheckpoints)
+                .values({
+                    eventId: failingEvent.id,
+                    label: `Blocker CP ${suffix}`,
+                    audienceScope: "ALL",
+                    sortOrder: 1,
+                    status: "SCHEDULED",
+                    createdBy: unrelatedUser.id,
+                })
+                .returning({ id: attendanceCheckpoints.id });
+            blockingCheckpointId = blockingCheckpoint.id;
+
+            await expect(
+                cleanupPortalHomeFixturesAndClose(tempConn, {
+                    userIds: [failingUser.id],
+                    eventIds: [failingEvent.id],
+                    checkpointIds: [],
+                }),
+            ).rejects.toThrow();
+
+            await expect(tempConn.client`SELECT 1`).rejects.toThrow(/CONNECTION_ENDED/i);
+
+            const [survivingUnrelated] = await conn.db
+                .select({ id: users.id })
+                .from(users)
+                .where(eq(users.id, unrelatedUser.id));
+            expect(survivingUnrelated?.id).toBe(unrelatedUser.id);
+
+            await expect(
+                conn.db.delete(users).where(eq(users.id, unrelatedUser.id)),
+            ).rejects.toThrow();
+        } finally {
+            if (failingUserId) createdUserIds.push(failingUserId);
+            if (unrelatedUserId) createdUserIds.push(unrelatedUserId);
+            if (failingEventId) createdEventIds.push(failingEventId);
+            if (blockingCheckpointId) createdCheckpointIds.push(blockingCheckpointId);
+        }
     });
 });

@@ -90,15 +90,24 @@ describe.skipIf(!directUrl)("M3B Events, Lifecycle, Event Hub & Committees route
         activeTermId = activeTerm.id;
     });
 
-    afterAll(async () => {
-        if (!conn) return;
-        const ownedUserIds = Array.from(new Set(createdUserIds));
-        const ownedTermIds = Array.from(new Set(createdTermIds));
+    async function cleanupEventsFixturesAndClose(
+        targetConn: DbConnection | undefined,
+        owned: {
+            userIds: string[];
+            termIds: string[];
+            eventIds: string[];
+        },
+    ): Promise<void> {
+        if (!targetConn) return;
+        const errors: unknown[] = [];
+        try {
+            const ownedUserIds = Array.from(new Set(owned.userIds));
+            const ownedTermIds = Array.from(new Set(owned.termIds));
 
-        if (ownedUserIds.length > 0 || ownedTermIds.length > 0 || createdEventIds.length > 0) {
-            await conn.db.transaction(async (tx) => {
+            if (ownedUserIds.length > 0 || ownedTermIds.length > 0 || owned.eventIds.length > 0) {
+                await targetConn.db.transaction(async (tx) => {
                 const eventPredicates = [
-                    ...(createdEventIds.length > 0 ? [inArray(events.id, createdEventIds)] : []),
+                    ...(owned.eventIds.length > 0 ? [inArray(events.id, owned.eventIds)] : []),
                     ...(ownedUserIds.length > 0 ? [inArray(events.createdBy, ownedUserIds)] : []),
                     ...(ownedTermIds.length > 0
                         ? [inArray(events.academicTermId, ownedTermIds)]
@@ -350,8 +359,33 @@ describe.skipIf(!directUrl)("M3B Events, Lifecycle, Event Hub & Committees route
                     `),
                 );
             });
+            }
+        } catch (cleanupError) {
+            errors.push(cleanupError);
+        } finally {
+            try {
+                await targetConn.client.end({ timeout: 5 });
+            } catch (endError) {
+                errors.push(endError);
+            }
         }
-        await conn.client.end();
+        if (errors.length === 1) {
+            throw errors[0];
+        }
+        if (errors.length > 1) {
+            throw new AggregateError(
+                errors,
+                "Events fixture cleanup and database connection shutdown failed.",
+            );
+        }
+    }
+
+    afterAll(async () => {
+        await cleanupEventsFixturesAndClose(conn, {
+            userIds: createdUserIds,
+            termIds: createdTermIds,
+            eventIds: createdEventIds,
+        });
     });
 
     async function createTestUser(
@@ -1565,5 +1599,89 @@ describe.skipIf(!directUrl)("M3B Events, Lifecycle, Event Hub & Committees route
         expect(
             ((await histLookupRes.json()) as { data: { event: { id: string } } }).data.event.id,
         ).toBe(historicalEvent.id);
+    });
+
+    it("shuts down the database client unconditionally when events fixture cleanup throws without affecting unrelated records (R2-F02)", async () => {
+        const tempConn = createDb(directUrl!, { max: 1 });
+        const suffix = randomUUID().slice(0, 8);
+        const passwordHash = await hashPassword(
+            normalizeDefaultPassword("Cleanup", `EVC-${suffix}`),
+        );
+
+        let failingUserId: string | undefined;
+        let unrelatedUserId: string | undefined;
+        let blockingEventId: string | undefined;
+
+        try {
+            const [failingUser, unrelatedUser] = await conn.db
+                .insert(users)
+                .values([
+                    {
+                        studentIdNumber: `EVC-F-${suffix}`,
+                        firstName: "Cleanup",
+                        lastName: `Fail-${suffix}`,
+                        fullName: `Events Cleanup Fail ${suffix}`,
+                        passwordHash,
+                        mustChangePassword: false,
+                        systemRole: "EXECUTIVE",
+                        accountStatus: "ACTIVE",
+                    },
+                    {
+                        studentIdNumber: `EVC-U-${suffix}`,
+                        firstName: "Cleanup",
+                        lastName: `Unrel-${suffix}`,
+                        fullName: `Events Cleanup Unrelated ${suffix}`,
+                        passwordHash,
+                        mustChangePassword: false,
+                        systemRole: "OFFICER",
+                        accountStatus: "ACTIVE",
+                    },
+                ])
+                .returning({ id: users.id });
+            failingUserId = failingUser.id;
+            unrelatedUserId = unrelatedUser.id;
+
+            // Unowned event references failingUser via approved_by (ON DELETE RESTRICT)
+            const [blockingEvent] = await conn.db
+                .insert(events)
+                .values({
+                    academicTermId: activeTermId,
+                    title: `Unowned Blocker Event ${suffix}`,
+                    slug: `unowned-blocker-${suffix.toLowerCase()}`,
+                    descriptionHtml: "<p>Blocker</p>",
+                    startAt: new Date("2026-12-20T08:00:00+08:00"),
+                    endAt: new Date("2026-12-20T12:00:00+08:00"),
+                    status: "APPROVED",
+                    createdBy: unrelatedUser.id,
+                    approvedBy: failingUser.id,
+                    approvedAt: new Date(),
+                })
+                .returning({ id: events.id });
+            blockingEventId = blockingEvent.id;
+
+            await expect(
+                cleanupEventsFixturesAndClose(tempConn, {
+                    userIds: [failingUser.id],
+                    termIds: [],
+                    eventIds: [],
+                }),
+            ).rejects.toThrow();
+
+            await expect(tempConn.client`SELECT 1`).rejects.toThrow(/CONNECTION_ENDED/i);
+
+            const [survivingUnrelated] = await conn.db
+                .select({ id: users.id })
+                .from(users)
+                .where(eq(users.id, unrelatedUser.id));
+            expect(survivingUnrelated?.id).toBe(unrelatedUser.id);
+
+            await expect(
+                conn.db.delete(users).where(eq(users.id, unrelatedUser.id)),
+            ).rejects.toThrow();
+        } finally {
+            if (failingUserId) createdUserIds.push(failingUserId);
+            if (unrelatedUserId) createdUserIds.push(unrelatedUserId);
+            if (blockingEventId) createdEventIds.push(blockingEventId);
+        }
     });
 });
