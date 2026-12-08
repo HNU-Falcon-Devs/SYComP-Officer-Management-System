@@ -54,4 +54,15 @@ Before editing any file, run `git branch --show-current` to confirm your active 
 3. Follow `.agents/skills/ponytail/SKILL.md` (`full` mode) to write the smallest correct change while keeping all validation, security, error handling, and accessibility intact.
 4. Write tests covering authorization failures (`403`/`400`/`409`) and happy paths.
 5. Run `pnpm typecheck && pnpm lint`, relevant `pnpm vitest run` checks, and `git status --short` until green and strictly inside your track.
-6. **Verified Auto-Commit (Feature Branches Only):** Once steps 1–5 pass on a non-`main` branch with zero `.env`/secret files and zero out-of-track edits, stage files strictly by explicit path (`git add <file1> <file2>` — NEVER `git add -A` or `git add .`) and create a Conventional Commit (`feat(scope): ...` / `fix(scope): ...` / `chore(scope): ...`). Never commit broken builds, never commit to `main`, and never force-push.
+6. **Verified Auto-Commit (Feature Branches Only):** Once steps 1–5 pass on a non-`main` branch with zero `.env`/secret files and zero out-of-track edits, stage files strictly by explicit path (`git add <file1> <file2>` — NEVER `git add -A` or `git add .`) and create a Conventional Commit following the conventions below. Never commit broken builds, never commit to `main`, and never force-push.
+
+## Git Commit & Pull Request Conventions
+- **Commits & PR Titles:** Use Conventional Commits `<type>(<scope>): <description>` with `feat|fix|refactor|docs|test|chore|perf|style` (plus `revert` if reverting) — lowercase, imperative, specific (no generic `updates`/`fixes`/`improvements`), <=72 chars, one logical change per commit, body only when needed.
+- **PR Description Sections:** Always use these headings:
+  - `#### Summary` (purpose/outcome; summarize architectural or DB changes when applicable)
+  - `#### Changes` (key implementation changes)
+  - `#### Validation & Testing` (exact commands run and actual results; never claim unrun tests passed)
+  - `#### Security Considerations` (public-safe auth/security impact, or `No security-sensitive changes.`)
+  - `#### Documentation` (updated docs, or `None`)
+  - `#### Related Issues` (`Closes #<n>` only when resolved)
+- **PR Guardrails:** Never create a PR targeting `main` unless explicitly authorized by a maintainer. Verify source/target branches, passing validation checks, and assigned track before opening a PR. Enforce Invariants #3 and #7 (no secrets, restricted security findings, reproduction details, or private coordination info in commits, titles, or PRs).
