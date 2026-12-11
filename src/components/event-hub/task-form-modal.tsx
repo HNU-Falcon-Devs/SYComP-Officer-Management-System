@@ -59,6 +59,17 @@ export function TaskFormModal(props: TaskFormModalProps) {
     );
 }
 
+export function resolveTaskCommitteeId(
+    selectedCommitteeId: string,
+    availableCommittees: TaskWorkspaceCommitteeOption[],
+    currentCommitteeId: string | null,
+): string {
+    return availableCommittees.some((c) => c.id === selectedCommitteeId) ||
+        selectedCommitteeId === currentCommitteeId
+        ? selectedCommitteeId
+        : "";
+}
+
 function TaskFormModalBody({
     userRole,
     initialTask = null,
@@ -148,6 +159,14 @@ function TaskFormModalBody({
         return isExecutiveOrAdmin ? scoped : scoped.filter((c) => c.isActorHead);
     }, [committees, isExecutiveOrAdmin, selectedEventId]);
 
+    const missingCurrentCommittee =
+        isEdit &&
+        initialTask?.event?.id === selectedEventId &&
+        initialTask.committee &&
+        !availableCommittees.some((c) => c.id === initialTask.committee?.id)
+            ? initialTask.committee
+            : null;
+
     const eventStatusById = useMemo(
         () => new Map(events.map((ev) => [ev.id, ev.status])),
         [events],
@@ -212,11 +231,11 @@ function TaskFormModalBody({
             return;
         }
 
-        const matchingSelectedCommittee = availableCommittees.some(
-            (c) => c.id === selectedCommitteeId,
-        )
-            ? selectedCommitteeId
-            : "";
+        const matchingSelectedCommittee = resolveTaskCommitteeId(
+            selectedCommitteeId,
+            availableCommittees,
+            missingCurrentCommittee?.id ?? null,
+        );
         const effectiveCommitteeId = selectedEventId
             ? matchingSelectedCommittee ||
               (!isExecutiveOrAdmin ? (availableCommittees[0]?.id ?? "") : "")
@@ -422,6 +441,11 @@ function TaskFormModalBody({
                                         {c.name}
                                     </option>
                                 ))}
+                                {missingCurrentCommittee ? (
+                                    <option value={missingCurrentCommittee.id}>
+                                        {missingCurrentCommittee.name} (Current assignment)
+                                    </option>
+                                ) : null}
                             </select>
                         </div>
                     ) : null}

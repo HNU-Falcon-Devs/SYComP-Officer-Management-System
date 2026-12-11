@@ -18,16 +18,76 @@ import {
 } from "@/app/(workspace)/events/_components/events-workspace";
 import {
     executeSequencedTasksFetch,
+    reconcileTaskTermFilters,
     TasksWorkspace,
 } from "@/app/(workspace)/tasks/_components/tasks-workspace";
 import type { EventListItemDto } from "@/app/api/events/_lib/validation";
-import type { TaskDto, TasksListSummary } from "@/app/api/tasks/_lib/validation";
+import type {
+    TaskDto,
+    TasksListSummary,
+    TaskWorkspaceCommitteeOption,
+    TaskWorkspaceEventOption,
+} from "@/app/api/tasks/_lib/validation";
 import { CommitteesTab } from "@/components/event-hub/committees-tab";
 import { EventHubWorkspace } from "@/components/event-hub/event-hub-workspace";
-import { TaskFormModal } from "@/components/event-hub/task-form-modal";
+import { resolveTaskCommitteeId, TaskFormModal } from "@/components/event-hub/task-form-modal";
 import { BreakGlassModal } from "@/components/ui/break-glass-modal";
 
 describe("Stage 2 R2 UI regressions (locks, dialogs, selectors, KPIs)", () => {
+    it("preserves a task's current committee when bounded metadata omits it", () => {
+        const committeeId = "22222222-2222-4222-8222-222222222222";
+        const eventId = "11111111-1111-4111-8111-111111111111";
+        const task = {
+            id: "33333333-3333-4333-8333-333333333333",
+            event: { id: eventId },
+            committee: { id: committeeId, name: "Logistics", headUserId: "head-1" },
+            title: "Prepare venue",
+            description: null,
+            priority: "MEDIUM",
+            dueAt: null,
+            linkedDocument: null,
+            assignees: [],
+        } as unknown as TaskDto;
+        const html = renderToStaticMarkup(
+            <TaskFormModal
+                open={true}
+                userRole="EXECUTIVE"
+                initialTask={task}
+                events={[]}
+                committees={[]}
+                eligibleOfficers={[]}
+                onClose={() => undefined}
+                onSaved={() => undefined}
+            />,
+        );
+        expect(html).toContain(`value="${committeeId}" selected=""`);
+        expect(html).toContain("Logistics (Current assignment)");
+        expect(resolveTaskCommitteeId(committeeId, [], committeeId)).toBe(committeeId);
+        expect(resolveTaskCommitteeId("other", [], committeeId)).toBe("");
+    });
+
+    it("reconciles committee and event selections independently on term changes", () => {
+        const events = [
+            { id: "ev-old", academicTermId: "old" },
+            { id: "ev-new", academicTermId: "new" },
+        ] as TaskWorkspaceEventOption[];
+        const committees = [
+            { id: "com-old", eventId: "ev-old" },
+            { id: "com-new", eventId: "ev-new" },
+        ] as TaskWorkspaceCommitteeOption[];
+        for (const eventId of ["", "ev-old"]) {
+            const next = reconcileTaskTermFilters("new", eventId, "com-old", events, committees);
+            expect(next).toEqual({ eventId: "", committeeId: "" });
+            const params = new URLSearchParams({ termId: "new" });
+            if (next.eventId) params.set("eventId", next.eventId);
+            if (next.committeeId) params.set("committeeId", next.committeeId);
+            expect(params.toString()).toBe("termId=new");
+        }
+        expect(reconcileTaskTermFilters("new", "ev-new", "com-new", events, committees)).toEqual({
+            eventId: "ev-new",
+            committeeId: "com-new",
+        });
+    });
     it("renders server/validation errors inside BreakGlassModal alert banner (F05)", () => {
         const htmlWithErr = renderToStaticMarkup(
             <BreakGlassModal
@@ -827,7 +887,11 @@ describe("Stage 2 R2 UI regressions (locks, dialogs, selectors, KPIs)", () => {
             callbacks: listCallbacks,
         });
 
-        const freshListEvent = makeEventItem("fresh-ev", "Fresh Page 2 Event", "2026-12-12T01:00:00.000Z");
+        const freshListEvent = makeEventItem(
+            "fresh-ev",
+            "Fresh Page 2 Event",
+            "2026-12-12T01:00:00.000Z",
+        );
         pendingList.get("/api/events?page=2&limit=25&q=fresh")!.resolve(
             new Response(
                 JSON.stringify({
@@ -848,7 +912,9 @@ describe("Stage 2 R2 UI regressions (locks, dialogs, selectors, KPIs)", () => {
             new Response(
                 JSON.stringify({
                     data: {
-                        items: [makeEventItem("stale-ev", "Stale Event", "2026-12-01T01:00:00.000Z")],
+                        items: [
+                            makeEventItem("stale-ev", "Stale Event", "2026-12-01T01:00:00.000Z"),
+                        ],
                         pagination: { page: 1, total: 1 },
                     },
                 }),
@@ -985,5 +1051,43 @@ describe("Stage 2 R2 UI regressions (locks, dialogs, selectors, KPIs)", () => {
         });
         expect(calState.loading).toBe(false);
         expect(calState.errorMsg).toContain("exceeds single-month display capacity");
+
+        // Overlapping pages may contain records, but must never commit fewer unique IDs than reported.
+        const overlapFetch = vi.fn((input: RequestInfo | URL) => {
+            const page = Number(
+                new URL(`http://localhost${String(input)}`).searchParams.get("page"),
+            );
+            return Promise.resolve(
+                new Response(
+                    JSON.stringify({
+                        data: {
+                            items:
+                                page === 1
+                                    ? decAllEvents.slice(0, 2)
+                                    : [decAllEvents[1], decAllEvents[2]],
+                            pagination: { page, limit: 2, total: 4 },
+                        },
+                    }),
+                    { status: 200 },
+                ),
+            );
+        }) as unknown as typeof fetch;
+        const incomplete = executeSequencedEventsCalendarFetch({
+            seqRef: calSeq,
+            fetchImpl: overlapFetch,
+            year: 2026,
+            month: 11,
+            filters: { view: "active", termId: "t1", status: "", q: "" },
+            pageLimit: 2,
+            callbacks: calCallbacks,
+        });
+        expect(calState.loading).toBe(true);
+        expect(calState.items).toEqual([]);
+        expect(calState.total).toBe(0);
+        await incomplete;
+        expect(calState.errorMsg).toContain("changed while loading");
+        expect(calState.items).toEqual([]);
+        expect(calState.total).toBe(0);
+        expect(overlapFetch).toHaveBeenCalledTimes(2);
     });
 });

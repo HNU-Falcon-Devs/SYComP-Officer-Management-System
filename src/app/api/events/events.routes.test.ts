@@ -1688,31 +1688,36 @@ describe.skipIf(!directUrl)("M3B Events, Lifecycle, Event Hub & Committees route
         }
 
         // 3. Account-hold callers receive 403 ACCOUNT_HOLD and have sessions durably revoked before payload/param parsing on all 8 handlers
-        for (const runMutation of eightInvalidMutations()) {
-            const heldActor = await createTestUser("EXECUTIVE", { withAppointment: true });
-            await conn.db
-                .update(users)
-                .set({ accountStatus: "DISABLED", disabledAt: new Date() })
-                .where(eq(users.id, heldActor.user.id));
+        for (const accountStatus of ["DISABLED", "NEEDS_REVIEW"] as const) {
+                for (const runMutation of eightInvalidMutations()) {
+                    const heldActor = await createTestUser("EXECUTIVE", { withAppointment: true });
+                    await conn.db
+                        .update(users)
+                        .set({
+                            accountStatus,
+                            disabledAt: accountStatus === "DISABLED" ? new Date() : null,
+                        })
+                        .where(eq(users.id, heldActor.user.id));
 
-            cookieJar.value = heldActor.token;
-            const res = await runMutation();
-            expect(res.status).toBe(403);
-            expect(await res.json()).toMatchObject({ error: { code: "ACCOUNT_HOLD" } });
+                    cookieJar.value = heldActor.token;
+                    const res = await runMutation();
+                    expect(res.status).toBe(403);
+                    expect(await res.json()).toMatchObject({ error: { code: "ACCOUNT_HOLD" } });
 
-            const activeSessions = await conn.db
-                .select({ id: userSessions.id })
-                .from(userSessions)
-                .where(
-                    and(
-                        eq(userSessions.userId, heldActor.user.id),
-                        isNull(userSessions.revokedAt),
-                    ),
-                );
-            expect(activeSessions).toHaveLength(0);
-        }
+                    const activeSessions = await conn.db
+                        .select({ id: userSessions.id })
+                        .from(userSessions)
+                        .where(
+                            and(
+                                eq(userSessions.userId, heldActor.user.id),
+                                isNull(userSessions.revokedAt),
+                            ),
+                        );
+                    expect(activeSessions).toHaveLength(0);
+                }
+            }
 
-        // 4. An authenticated OFFICER passes the base gate and reaches route input validation; valid transition actions still enforce their Executive-only permission before event lookup.
+            // 4. An authenticated OFFICER passes the base gate and reaches route input validation; valid transition actions still enforce their Executive-only permission before event lookup.
         cookieJar.value = officer.token;
         const officerCommitteeCreate = await committeesPost(
             makeJsonRequest(`/api/events/${missingEventId}/committees`, "POST", {}),

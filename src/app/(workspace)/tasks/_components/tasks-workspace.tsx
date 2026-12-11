@@ -82,6 +82,38 @@ const STATUS_LABELS: Record<TaskStatus, string> = {
     DONE: "Done",
 };
 
+export function reconcileTaskTermFilters(
+    nextTerm: string,
+    eventFilter: string,
+    committeeFilter: string,
+    events: TaskWorkspaceEventOption[],
+    committees: TaskWorkspaceCommitteeOption[],
+): { eventId: string; committeeId: string } {
+    const eventId =
+        nextTerm &&
+        eventFilter &&
+        eventFilter !== "__general__" &&
+        !events.some((ev) => ev.id === eventFilter && ev.academicTermId === nextTerm)
+            ? ""
+            : eventFilter;
+    const committeeId =
+        nextTerm &&
+        committeeFilter &&
+        !committees.some(
+            (committee) =>
+                committee.id === committeeFilter &&
+                events.some(
+                    (ev) =>
+                        ev.id === committee.eventId &&
+                        ev.academicTermId === nextTerm &&
+                        (!eventId || eventId === ev.id),
+                ),
+        )
+            ? ""
+            : committeeFilter;
+    return { eventId, committeeId };
+}
+
 export interface TasksFetchCallbacks {
     setLoading: (loading: boolean) => void;
     setErrorMsg: (msg: string | null) => void;
@@ -774,27 +806,25 @@ export function TasksWorkspace({
                             value={termFilter}
                             onChange={(e) => {
                                 const nextTerm = e.target.value;
-                                const clearIncompatibleEvent = Boolean(
-                                    nextTerm &&
-                                        eventFilter &&
-                                        eventFilter !== "__general__" &&
-                                        !events.some(
-                                            (ev) =>
-                                                ev.id === eventFilter &&
-                                                ev.academicTermId === nextTerm,
-                                        ),
+                                const nextFilters = reconcileTaskTermFilters(
+                                    nextTerm,
+                                    eventFilter,
+                                    committeeFilter,
+                                    events,
+                                    committees,
                                 );
                                 setTermFilter(nextTerm);
-                                if (clearIncompatibleEvent) {
-                                    setEventFilter("");
-                                    setCommitteeFilter("");
+                                if (nextFilters.eventId !== eventFilter) {
+                                    setEventFilter(nextFilters.eventId);
+                                }
+                                if (nextFilters.committeeId !== committeeFilter) {
+                                    setCommitteeFilter(nextFilters.committeeId);
                                 }
                                 void fetchTasks({
                                     targetPage: 1,
                                     nextTerm,
-                                    ...(clearIncompatibleEvent
-                                        ? { nextEvent: "", nextCommittee: "" }
-                                        : {}),
+                                    nextEvent: nextFilters.eventId,
+                                    nextCommittee: nextFilters.committeeId,
                                 });
                             }}
                             className="min-h-11 rounded-md border border-border bg-card px-3 text-sm sm:min-h-10"

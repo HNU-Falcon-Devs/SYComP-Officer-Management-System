@@ -181,6 +181,8 @@ export async function executeSequencedEventsCalendarFetch(params: {
     const seq = ++seqRef.current;
     callbacks.setLoading(true);
     callbacks.setErrorMsg(null);
+    callbacks.setItems([]);
+    callbacks.setTotal(0);
 
     try {
         const { from, to } = getManilaMonthDateBounds(year, month);
@@ -252,6 +254,13 @@ export async function executeSequencedEventsCalendarFetch(params: {
             }
 
             currentPage += 1;
+        }
+
+        if (collected.length !== reportedTotal) {
+            callbacks.setErrorMsg(
+                "Calendar results changed while loading this month. Please retry.",
+            );
+            return;
         }
 
         collected.sort(
