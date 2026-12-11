@@ -1,63 +1,21 @@
 import Link from "next/link";
-import { and, desc, eq, inArray } from "drizzle-orm";
 import { ArrowRight, Calendar, ClipboardCheck, Globe, Megaphone, Pin } from "lucide-react";
 import { ROUTES } from "@/config/routes";
 import { getDb } from "@/db";
-import { academicTerms, announcements, attendanceRecords, events } from "@/db/schema";
+import { formatManilaTimestamp } from "@/lib/admin/audit-logs";
 import { requireServerAuth } from "@/lib/auth/server";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { loadPortalHomeData } from "./_lib/queries";
 
 export default async function PortalHomePage() {
     const { actor } = await requireServerAuth("event:public:view");
     const db = getDb();
 
-    const [activeTerms, upcomingEvents, recentNotices, myAttendance] = await Promise.all([
-        db
-            .select({ code: academicTerms.code, name: academicTerms.name })
-            .from(academicTerms)
-            .where(eq(academicTerms.status, "ACTIVE"))
-            .limit(1),
-        db
-            .select({
-                id: events.id,
-                title: events.title,
-                venue: events.venue,
-                startAt: events.startAt,
-                status: events.status,
-            })
-            .from(events)
-            .where(eq(events.status, "PUBLISHED"))
-            .orderBy(events.startAt)
-            .limit(3),
-        db
-            .select({
-                id: announcements.id,
-                title: announcements.title,
-                isPinned: announcements.isPinned,
-                publishedAt: announcements.publishedAt,
-            })
-            .from(announcements)
-            .where(
-                and(
-                    eq(announcements.status, "PUBLISHED"),
-                    eq(announcements.audience, "ALL_MEMBERS"),
-                ),
-            )
-            .orderBy(desc(announcements.isPinned), desc(announcements.publishedAt))
-            .limit(3),
-        db
-            .select({ id: attendanceRecords.id, status: attendanceRecords.status })
-            .from(attendanceRecords)
-            .where(
-                and(
-                    eq(attendanceRecords.userId, actor.id),
-                    inArray(attendanceRecords.status, ["PRESENT", "LATE", "EXCUSED"]),
-                ),
-            ),
-    ]);
-
-    const activeTerm = activeTerms[0] ?? null;
+    const { activeTerm, upcomingEvents, recentNotices, myAttendance } = await loadPortalHomeData(
+        db,
+        actor.id,
+    );
 
     return (
         <div className="flex flex-col gap-6">
@@ -140,7 +98,7 @@ export default async function PortalHomePage() {
                                             <p className="truncate text-sm font-medium">{item.title}</p>
                                             <p className="mt-0.5 text-xs text-muted-foreground">
                                                 <span className="font-mono">
-                                                    {item.startAt.toISOString().slice(0, 10)}
+                                                    {formatManilaTimestamp(item.startAt)}
                                                 </span>
                                                 {item.venue ? ` · ${item.venue}` : ""}
                                             </p>
