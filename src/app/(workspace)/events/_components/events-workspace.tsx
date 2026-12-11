@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useMemo, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
 import {
     AlertCircle,
@@ -20,6 +20,7 @@ import { formatManilaTimestamp } from "@/lib/admin/audit-logs";
 import {
     EVENT_STATUSES,
     EVENTS_DEFAULT_LIMIT,
+    EVENTS_MAX_LIMIT,
     type EventListItemDto,
     type EventStatus,
 } from "@/app/api/events/_lib/validation";
@@ -43,9 +44,35 @@ interface EventsWorkspaceProps {
     activeTerm: TermOption | null;
 }
 
-type FilterView = "all" | "proposals" | "active" | "archived";
+export type EventsFilterView = "all" | "proposals" | "active" | "archived";
 
-function getManilaYearMonth(date: Date): { year: number; month: number } {
+export interface EventsFilterState {
+    view: EventsFilterView;
+    termId: string;
+    status: EventStatus | "";
+    q: string;
+}
+
+export interface EventsListFetchCallbacks {
+    setLoading: (loading: boolean) => void;
+    setErrorMsg: (msg: string | null) => void;
+    setItems: (items: EventListItemDto[]) => void;
+    setTotal: (total: number) => void;
+    setPage: (page: number) => void;
+    onCommitted?: () => void;
+}
+
+export interface EventsCalendarFetchCallbacks {
+    setLoading: (loading: boolean) => void;
+    setErrorMsg: (msg: string | null) => void;
+    setItems: (items: EventListItemDto[]) => void;
+    setTotal: (total: number) => void;
+    onCommitted?: () => void;
+}
+
+const DEFAULT_MAX_CALENDAR_PAGES = 50;
+
+export function getManilaYearMonth(date: Date): { year: number; month: number } {
     const parts = new Intl.DateTimeFormat("en-CA", {
         timeZone: "Asia/Manila",
         year: "numeric",
@@ -55,7 +82,7 @@ function getManilaYearMonth(date: Date): { year: number; month: number } {
     return { year: Number(map.year), month: Number(map.month) - 1 };
 }
 
-function getManilaDayKey(iso: string): string {
+export function getManilaDayKey(iso: string): string {
     const parts = new Intl.DateTimeFormat("en-CA", {
         timeZone: "Asia/Manila",
         year: "numeric",
@@ -66,91 +93,373 @@ function getManilaDayKey(iso: string): string {
     return `${map.year}-${map.month}-${map.day}`;
 }
 
+export function getManilaMonthDateBounds(
+    year: number,
+    monthIndex: number,
+): { from: string; to: string; daysInMonth: number } {
+    const daysInMonth = new Date(Date.UTC(year, monthIndex + 1, 0)).getUTCDate();
+    const mm = String(monthIndex + 1).padStart(2, "0");
+    const dd = String(daysInMonth).padStart(2, "0");
+    return {
+        from: `${year}-${mm}-01`,
+        to: `${year}-${mm}-${dd}`,
+        daysInMonth,
+    };
+}
+
+function buildEventsFilterKey(filters: EventsFilterState): string {
+    return `${filters.view}|${filters.termId}|${filters.status}|${filters.q.trim()}`;
+}
+
+function appendEventsFilterParams(params: URLSearchParams, filters: EventsFilterState): void {
+    if (filters.view !== "all") params.set("view", filters.view);
+    if (filters.termId) params.set("termId", filters.termId);
+    if (filters.status) params.set("status", filters.status);
+    if (filters.q.trim()) params.set("q", filters.q.trim());
+}
+
+export async function executeSequencedEventsListFetch(params: {
+    seqRef: { current: number };
+    fetchImpl?: typeof fetch;
+    urlParams: URLSearchParams;
+    callbacks: EventsListFetchCallbacks;
+}): Promise<void> {
+    const { seqRef, fetchImpl = fetch, urlParams, callbacks } = params;
+    const seq = ++seqRef.current;
+    callbacks.setLoading(true);
+    callbacks.setErrorMsg(null);
+    try {
+        const res = await fetchImpl(`${ROUTES.api.events}?${urlParams.toString()}`);
+        const payload = (await res.json()) as {
+            data?: {
+                items: EventListItemDto[];
+                pagination: { page: number; total: number };
+            };
+            error?: { message?: string };
+        };
+        if (seq !== seqRef.current) return;
+        if (!res.ok || !payload.data) {
+            callbacks.setErrorMsg(payload.error?.message ?? "Failed to load events.");
+            return;
+        }
+        callbacks.setItems(payload.data.items);
+        callbacks.setTotal(payload.data.pagination.total);
+        callbacks.setPage(payload.data.pagination.page);
+        callbacks.onCommitted?.();
+    } catch {
+        if (seq === seqRef.current) {
+            callbacks.setErrorMsg("Network error while loading events.");
+        }
+    } finally {
+        if (seq === seqRef.current) {
+            callbacks.setLoading(false);
+        }
+    }
+}
+
+export async function executeSequencedEventsCalendarFetch(params: {
+    seqRef: { current: number };
+    fetchImpl?: typeof fetch;
+    year: number;
+    month: number;
+    filters: EventsFilterState;
+    pageLimit?: number;
+    maxPages?: number;
+    callbacks: EventsCalendarFetchCallbacks;
+}): Promise<void> {
+    const {
+        seqRef,
+        fetchImpl = fetch,
+        year,
+        month,
+        filters,
+        pageLimit = EVENTS_MAX_LIMIT,
+        maxPages = DEFAULT_MAX_CALENDAR_PAGES,
+        callbacks,
+    } = params;
+
+    const seq = ++seqRef.current;
+    callbacks.setLoading(true);
+    callbacks.setErrorMsg(null);
+
+    try {
+        const { from, to } = getManilaMonthDateBounds(year, month);
+        const collected: EventListItemDto[] = [];
+        const seenIds = new Set<string>();
+        let currentPage = 1;
+        let totalPages = 1;
+        let reportedTotal = 0;
+
+        while (currentPage <= totalPages) {
+            if (currentPage > maxPages) {
+                if (seq === seqRef.current) {
+                    callbacks.setErrorMsg(
+                        `Calendar month contains ${reportedTotal} matching events and exceeds single-month display capacity. Refine your filters to view all matching events.`,
+                    );
+                }
+                return;
+            }
+
+            const pageParams = new URLSearchParams({
+                page: String(currentPage),
+                limit: String(pageLimit),
+                from,
+                to,
+            });
+            appendEventsFilterParams(pageParams, filters);
+
+            const res = await fetchImpl(`${ROUTES.api.events}?${pageParams.toString()}`);
+            const payload = (await res.json()) as {
+                data?: {
+                    items: EventListItemDto[];
+                    pagination: { page: number; limit?: number; total: number };
+                };
+                error?: { message?: string };
+            };
+            if (seq !== seqRef.current) return;
+            if (!res.ok || !payload.data) {
+                callbacks.setErrorMsg(
+                    payload.error?.message ?? "Failed to load calendar events.",
+                );
+                return;
+            }
+
+            const pageItems = payload.data.items;
+            reportedTotal = payload.data.pagination.total;
+            const effectiveLimit =
+                payload.data.pagination.limit && payload.data.pagination.limit > 0
+                    ? payload.data.pagination.limit
+                    : pageLimit;
+            totalPages = Math.max(1, Math.ceil(reportedTotal / effectiveLimit));
+
+            let addedOnPage = 0;
+            for (const item of pageItems) {
+                if (!seenIds.has(item.id)) {
+                    seenIds.add(item.id);
+                    collected.push(item);
+                    addedOnPage += 1;
+                }
+            }
+
+            if (
+                (pageItems.length === 0 && currentPage < totalPages) ||
+                (currentPage > 1 && addedOnPage === 0 && collected.length < reportedTotal)
+            ) {
+                callbacks.setErrorMsg(
+                    "Calendar results changed while loading this month. Please retry.",
+                );
+                return;
+            }
+
+            currentPage += 1;
+        }
+
+        collected.sort(
+            (a, b) =>
+                Date.parse(a.startAt) - Date.parse(b.startAt) ||
+                a.title.localeCompare(b.title) ||
+                a.id.localeCompare(b.id),
+        );
+
+        callbacks.setItems(collected);
+        callbacks.setTotal(collected.length);
+        callbacks.onCommitted?.();
+    } catch {
+        if (seq === seqRef.current) {
+            callbacks.setErrorMsg("Network error while loading calendar events.");
+        }
+    } finally {
+        if (seq === seqRef.current) {
+            callbacks.setLoading(false);
+        }
+    }
+}
+
 export function EventsWorkspace({
     initialItems,
     initialTotal,
     terms,
     activeTerm,
 }: EventsWorkspaceProps) {
-    const [items, setItems] = useState<EventListItemDto[]>(initialItems);
-    const [total, setTotal] = useState(initialTotal);
-    const [page, setPage] = useState(1);
+    // Independent list view state
+    const [listItems, setListItems] = useState<EventListItemDto[]>(initialItems);
+    const [listTotal, setListTotal] = useState(initialTotal);
+    const [listPage, setListPage] = useState(1);
+    const [listLoading, setListLoading] = useState(false);
+    const [listErrorMsg, setListErrorMsg] = useState<string | null>(null);
+    const [listLoadedFiltersKey, setListLoadedFiltersKey] = useState<string | null>(() =>
+        buildEventsFilterKey({ view: "all", termId: "", status: "", q: "" }),
+    );
+    const listSeqRef = useRef(0);
 
-    const [viewMode, setViewMode] = useState<"list" | "calendar">("list");
-    const [filterView, setFilterView] = useState<FilterView>("all");
-    const [termFilter, setTermFilter] = useState("");
-    const [statusFilter, setStatusFilter] = useState<EventStatus | "">("");
-    const [q, setQ] = useState("");
-    const [loading, setLoading] = useState(false);
-    const [errorMsg, setErrorMsg] = useState<string | null>(null);
-
+    // Independent calendar view state
     const initialYm = getManilaYearMonth(new Date());
     const [calYear, setCalYear] = useState(initialYm.year);
     const [calMonth, setCalMonth] = useState(initialYm.month);
+    const [calendarItems, setCalendarItems] = useState<EventListItemDto[]>([]);
+    const [calendarTotal, setCalendarTotal] = useState(0);
+    const [calendarLoading, setCalendarLoading] = useState(false);
+    const [calendarErrorMsg, setCalendarErrorMsg] = useState<string | null>(null);
+    const [calendarLoadedKey, setCalendarLoadedKey] = useState<string | null>(null);
+    const calendarSeqRef = useRef(0);
 
-    const fetchEvents = useCallback(
-        async (opts: {
+    // Shared filter & mode state
+    const [viewMode, setViewMode] = useState<"list" | "calendar">("list");
+    const [filterView, setFilterView] = useState<EventsFilterView>("all");
+    const [termFilter, setTermFilter] = useState("");
+    const [statusFilter, setStatusFilter] = useState<EventStatus | "">("");
+    const [q, setQ] = useState("");
+    const [appliedQ, setAppliedQ] = useState("");
+
+    const fetchListEvents = useCallback(
+        async (opts?: {
             targetPage?: number;
-            nextView?: FilterView;
+            nextView?: EventsFilterView;
             nextTerm?: string;
             nextStatus?: EventStatus | "";
             nextQ?: string;
         }) => {
-            const targetPage = opts.targetPage ?? 1;
-            const nextView = opts.nextView ?? filterView;
-            const nextTerm = opts.nextTerm ?? termFilter;
-            const nextStatus = opts.nextStatus ?? statusFilter;
-            const nextQ = opts.nextQ ?? q;
+            const targetPage = opts?.targetPage ?? 1;
+            const filters: EventsFilterState = {
+                view: opts?.nextView ?? filterView,
+                termId: opts?.nextTerm ?? termFilter,
+                status: opts?.nextStatus ?? statusFilter,
+                q: opts?.nextQ ?? appliedQ,
+            };
+            const filtersKey = buildEventsFilterKey(filters);
+            const params = new URLSearchParams({
+                page: String(targetPage),
+                limit: String(EVENTS_DEFAULT_LIMIT),
+            });
+            appendEventsFilterParams(params, filters);
 
-            setLoading(true);
-            setErrorMsg(null);
-            try {
-                const params = new URLSearchParams({
-                    page: String(targetPage),
-                    limit: String(EVENTS_DEFAULT_LIMIT),
-                });
-                if (nextView !== "all") params.set("view", nextView);
-                if (nextTerm) params.set("termId", nextTerm);
-                if (nextStatus) params.set("status", nextStatus);
-                if (nextQ.trim()) params.set("q", nextQ.trim());
-
-                const res = await fetch(`${ROUTES.api.events}?${params.toString()}`);
-                const payload = (await res.json()) as {
-                    data?: {
-                        items: EventListItemDto[];
-                        pagination: { page: number; total: number };
-                    };
-                    error?: { message?: string };
-                };
-                if (!res.ok || !payload.data) {
-                    setErrorMsg(payload.error?.message ?? "Failed to load events.");
-                    return;
-                }
-                setItems(payload.data.items);
-                setTotal(payload.data.pagination.total);
-                setPage(payload.data.pagination.page);
-            } catch {
-                setErrorMsg("Network error while loading events.");
-            } finally {
-                setLoading(false);
-            }
+            await executeSequencedEventsListFetch({
+                seqRef: listSeqRef,
+                urlParams: params,
+                callbacks: {
+                    setLoading: setListLoading,
+                    setErrorMsg: setListErrorMsg,
+                    setItems: setListItems,
+                    setTotal: setListTotal,
+                    setPage: setListPage,
+                    onCommitted: () => setListLoadedFiltersKey(filtersKey),
+                },
+            });
         },
-        [filterView, q, statusFilter, termFilter],
+        [appliedQ, filterView, statusFilter, termFilter],
     );
+
+    const fetchCalendarEvents = useCallback(
+        async (opts?: {
+            year?: number;
+            month?: number;
+            nextView?: EventsFilterView;
+            nextTerm?: string;
+            nextStatus?: EventStatus | "";
+            nextQ?: string;
+        }) => {
+            const targetYear = opts?.year ?? calYear;
+            const targetMonth = opts?.month ?? calMonth;
+            const filters: EventsFilterState = {
+                view: opts?.nextView ?? filterView,
+                termId: opts?.nextTerm ?? termFilter,
+                status: opts?.nextStatus ?? statusFilter,
+                q: opts?.nextQ ?? appliedQ,
+            };
+            const targetCalKey = `${targetYear}-${targetMonth}|${buildEventsFilterKey(filters)}`;
+
+            await executeSequencedEventsCalendarFetch({
+                seqRef: calendarSeqRef,
+                year: targetYear,
+                month: targetMonth,
+                filters,
+                callbacks: {
+                    setLoading: setCalendarLoading,
+                    setErrorMsg: setCalendarErrorMsg,
+                    setItems: setCalendarItems,
+                    setTotal: setCalendarTotal,
+                    onCommitted: () => setCalendarLoadedKey(targetCalKey),
+                },
+            });
+        },
+        [appliedQ, calMonth, calYear, filterView, statusFilter, termFilter],
+    );
+
+    function applyFilterChange(opts: {
+        nextView?: EventsFilterView;
+        nextTerm?: string;
+        nextStatus?: EventStatus | "";
+        nextQ?: string;
+    }) {
+        const effView = opts.nextView ?? filterView;
+        const effTerm = opts.nextTerm ?? termFilter;
+        const effStatus = opts.nextStatus ?? statusFilter;
+        const effQ = (opts.nextQ ?? q).trim();
+        setAppliedQ(effQ);
+
+        if (viewMode === "list") {
+            calendarSeqRef.current += 1;
+            setCalendarLoading(false);
+            setCalendarErrorMsg(null);
+            setCalendarLoadedKey(null);
+            void fetchListEvents({
+                targetPage: 1,
+                nextView: effView,
+                nextTerm: effTerm,
+                nextStatus: effStatus,
+                nextQ: effQ,
+            });
+        } else {
+            listSeqRef.current += 1;
+            setListLoading(false);
+            setListErrorMsg(null);
+            setListLoadedFiltersKey(null);
+            setListPage(1);
+            void fetchCalendarEvents({
+                year: calYear,
+                month: calMonth,
+                nextView: effView,
+                nextTerm: effTerm,
+                nextStatus: effStatus,
+                nextQ: effQ,
+            });
+        }
+    }
+
+    function handleSelectViewMode(nextMode: "list" | "calendar") {
+        if (nextMode === viewMode) return;
+        setViewMode(nextMode);
+        const activeFiltersKey = buildEventsFilterKey({
+            view: filterView,
+            termId: termFilter,
+            status: statusFilter,
+            q: appliedQ,
+        });
+        if (nextMode === "calendar") {
+            const expectedCalKey = `${calYear}-${calMonth}|${activeFiltersKey}`;
+            if (calendarLoadedKey !== expectedCalKey || calendarErrorMsg !== null) {
+                void fetchCalendarEvents({ year: calYear, month: calMonth });
+            }
+        } else if (listLoadedFiltersKey !== activeFiltersKey || listErrorMsg !== null) {
+            void fetchListEvents({ targetPage: listPage });
+        }
+    }
 
     function handleSearchSubmit(e: FormEvent<HTMLFormElement>) {
         e.preventDefault();
-        void fetchEvents({ targetPage: 1 });
+        applyFilterChange({ nextQ: q });
     }
 
-    const totalPages = Math.max(1, Math.ceil(total / EVENTS_DEFAULT_LIMIT));
+    const totalPages = Math.max(1, Math.ceil(listTotal / EVENTS_DEFAULT_LIMIT));
+    const loading = viewMode === "list" ? listLoading : calendarLoading;
+    const errorMsg = viewMode === "list" ? listErrorMsg : calendarErrorMsg;
 
     const calendarCells = useMemo(() => {
         const firstDay = new Date(Date.UTC(calYear, calMonth, 1));
         const startWeekday = firstDay.getUTCDay();
         const daysInMonth = new Date(Date.UTC(calYear, calMonth + 1, 0)).getUTCDate();
         const byDay = new Map<string, EventListItemDto[]>();
-        for (const item of items) {
+        for (const item of calendarItems) {
             const key = getManilaDayKey(item.startAt);
             const list = byDay.get(key) ?? [];
             list.push(item);
@@ -166,7 +475,7 @@ export function EventsWorkspace({
             cells.push({ day, key, events: byDay.get(key) ?? [] });
         }
         return cells;
-    }, [calMonth, calYear, items]);
+    }, [calMonth, calYear, calendarItems]);
 
     const monthLabel = new Intl.DateTimeFormat("en-US", {
         month: "long",
@@ -192,8 +501,7 @@ export function EventsWorkspace({
                             onClick={() => {
                                 setFilterView(seg.id);
                                 setStatusFilter("");
-                                void fetchEvents({
-                                    targetPage: 1,
+                                applyFilterChange({
                                     nextView: seg.id,
                                     nextStatus: "",
                                 });
@@ -213,7 +521,7 @@ export function EventsWorkspace({
                     <div className="inline-flex rounded-md border border-border bg-muted p-0.5 text-xs">
                         <button
                             type="button"
-                            onClick={() => setViewMode("list")}
+                            onClick={() => handleSelectViewMode("list")}
                             className={`inline-flex min-h-11 items-center gap-1.5 rounded px-3 font-medium sm:min-h-8 ${
                                 viewMode === "list"
                                     ? "bg-card text-foreground"
@@ -225,7 +533,7 @@ export function EventsWorkspace({
                         </button>
                         <button
                             type="button"
-                            onClick={() => setViewMode("calendar")}
+                            onClick={() => handleSelectViewMode("calendar")}
                             className={`inline-flex min-h-11 items-center gap-1.5 rounded px-3 font-medium sm:min-h-8 ${
                                 viewMode === "calendar"
                                     ? "bg-card text-foreground"
@@ -283,8 +591,9 @@ export function EventsWorkspace({
                         aria-label="Filter by academic term"
                         value={termFilter}
                         onChange={(e) => {
-                            setTermFilter(e.target.value);
-                            void fetchEvents({ targetPage: 1, nextTerm: e.target.value });
+                            const nextTerm = e.target.value;
+                            setTermFilter(nextTerm);
+                            applyFilterChange({ nextTerm });
                         }}
                         className="min-h-11 rounded-md border border-border bg-card px-3 text-sm sm:min-h-10"
                     >
@@ -301,7 +610,7 @@ export function EventsWorkspace({
                         onChange={(e) => {
                             const val = e.target.value as EventStatus | "";
                             setStatusFilter(val);
-                            void fetchEvents({ targetPage: 1, nextStatus: val });
+                            applyFilterChange({ nextStatus: val });
                         }}
                         className="min-h-11 rounded-md border border-border bg-card px-3 text-sm sm:min-h-10"
                     >
@@ -326,7 +635,7 @@ export function EventsWorkspace({
                 </form>
 
                 {viewMode === "list" ? (
-                    items.length === 0 ? (
+                    listItems.length === 0 ? (
                         <div className="flex flex-col items-center justify-center gap-2 px-6 py-12 text-center">
                             <Calendar
                                 className="size-10 text-muted-foreground"
@@ -349,7 +658,7 @@ export function EventsWorkspace({
                     ) : (
                         <>
                             <ul className="divide-y divide-border">
-                                {items.map((item) => (
+                                {listItems.map((item) => (
                                     <li key={item.id} className="p-4 transition-colors hover:bg-muted/30">
                                         <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                                             <div className="min-w-0 flex-1">
@@ -415,16 +724,18 @@ export function EventsWorkspace({
 
                             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-muted/40 px-4 py-2.5 text-xs">
                                 <span className="font-mono text-muted-foreground">
-                                    Showing {items.length} of {total} &bull; Page {page} of{" "}
-                                    {totalPages}
+                                    Showing {listItems.length} of {listTotal} &bull; Page{" "}
+                                    {listPage} of {totalPages}
                                 </span>
                                 <div className="flex items-center gap-2">
                                     <Button
                                         type="button"
                                         variant="secondary"
                                         size="sm"
-                                        disabled={page <= 1 || loading}
-                                        onClick={() => void fetchEvents({ targetPage: page - 1 })}
+                                        disabled={listPage <= 1 || listLoading}
+                                        onClick={() =>
+                                            void fetchListEvents({ targetPage: listPage - 1 })
+                                        }
                                     >
                                         <ChevronLeft
                                             className="size-3.5"
@@ -437,8 +748,10 @@ export function EventsWorkspace({
                                         type="button"
                                         variant="secondary"
                                         size="sm"
-                                        disabled={page >= totalPages || loading}
-                                        onClick={() => void fetchEvents({ targetPage: page + 1 })}
+                                        disabled={listPage >= totalPages || listLoading}
+                                        onClick={() =>
+                                            void fetchListEvents({ targetPage: listPage + 1 })
+                                        }
                                     >
                                         <span>Next</span>
                                         <ChevronRight
@@ -460,12 +773,14 @@ export function EventsWorkspace({
                                     variant="secondary"
                                     size="sm"
                                     onClick={() => {
-                                        if (calMonth === 0) {
-                                            setCalMonth(11);
-                                            setCalYear((y) => y - 1);
-                                        } else {
-                                            setCalMonth((m) => m - 1);
-                                        }
+                                        const nextYear = calMonth === 0 ? calYear - 1 : calYear;
+                                        const nextMonth = calMonth === 0 ? 11 : calMonth - 1;
+                                        setCalYear(nextYear);
+                                        setCalMonth(nextMonth);
+                                        void fetchCalendarEvents({
+                                            year: nextYear,
+                                            month: nextMonth,
+                                        });
                                     }}
                                 >
                                     <ChevronLeft
@@ -475,18 +790,39 @@ export function EventsWorkspace({
                                     />
                                     <span>Prev</span>
                                 </Button>
-                                <h2 className="text-sm font-semibold">{monthLabel}</h2>
+                                <div className="flex flex-col items-center gap-0.5 text-center">
+                                    <h2 className="text-sm font-semibold">{monthLabel}</h2>
+                                    <span className="inline-flex items-center gap-1.5 font-mono text-xs text-muted-foreground">
+                                        {calendarLoading ? (
+                                            <>
+                                                <Loader2
+                                                    className="size-3 animate-spin"
+                                                    strokeWidth={1.75}
+                                                    aria-hidden="true"
+                                                />
+                                                <span>Loading month...</span>
+                                            </>
+                                        ) : (
+                                            <span>
+                                                {calendarTotal}{" "}
+                                                {calendarTotal === 1 ? "event" : "events"} (PHT)
+                                            </span>
+                                        )}
+                                    </span>
+                                </div>
                                 <Button
                                     type="button"
                                     variant="secondary"
                                     size="sm"
                                     onClick={() => {
-                                        if (calMonth === 11) {
-                                            setCalMonth(0);
-                                            setCalYear((y) => y + 1);
-                                        } else {
-                                            setCalMonth((m) => m + 1);
-                                        }
+                                        const nextYear = calMonth === 11 ? calYear + 1 : calYear;
+                                        const nextMonth = calMonth === 11 ? 0 : calMonth + 1;
+                                        setCalYear(nextYear);
+                                        setCalMonth(nextMonth);
+                                        void fetchCalendarEvents({
+                                            year: nextYear,
+                                            month: nextMonth,
+                                        });
                                     }}
                                 >
                                     <span>Next</span>

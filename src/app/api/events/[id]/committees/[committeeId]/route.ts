@@ -9,7 +9,6 @@ import {
     apiError,
     apiErrorResponse,
     apiJson,
-    assertActorCanAttemptMutation,
     assertSameOrigin,
     getClientIp,
     getServerSession,
@@ -33,6 +32,12 @@ export async function PATCH(
 
         const db = getDb();
         const session = await getServerSession(db);
+        await authorize(
+            { actor: session?.user ?? null },
+            "event:workspace:view",
+            {},
+            createDrizzleAuthorizeDeps(db),
+        );
 
         const { id, committeeId: rawCommitteeId } = await context.params;
         const committeeId = uuidSchema.parse(rawCommitteeId);
@@ -41,7 +46,6 @@ export async function PATCH(
 
         const loaded = await loadEventDetailByIdOrSlug(db, id);
         if (!loaded) {
-            await assertActorCanAttemptMutation(db, session?.user ?? null, "committee:manage");
             return apiError(404, "EVENT_NOT_FOUND", "Event not found.");
         }
 

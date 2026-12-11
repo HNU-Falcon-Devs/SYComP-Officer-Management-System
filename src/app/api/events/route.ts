@@ -8,7 +8,6 @@ import {
     apiError,
     apiErrorResponse,
     apiJson,
-    assertActorCanAttemptMutation,
     assertSameOrigin,
     getClientIp,
     getServerSession,
@@ -66,6 +65,13 @@ export async function POST(request: Request) {
 
         const db = getDb();
         const session = await getServerSession(db);
+        await authorize(
+            { actor: session?.user ?? null },
+            "event:workspace:view",
+            {},
+            createDrizzleAuthorizeDeps(db),
+        );
+
         const body = await request.json().catch(() => null);
         const input = createEventSchema.parse(body);
 
@@ -76,7 +82,6 @@ export async function POST(request: Request) {
             .limit(1);
 
         if (!activeTerm) {
-            await assertActorCanAttemptMutation(db, session?.user ?? null, "event:proposal:create");
             return apiError(
                 409,
                 "NO_ACTIVE_TERM",

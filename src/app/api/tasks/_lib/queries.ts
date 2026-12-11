@@ -206,6 +206,7 @@ async function hydrateTasksDto(
                 if (
                     row.docEventId !== row.eventId ||
                     row.eventAcademicTermId !== row.termId ||
+                    !row.eventStatus ||
                     row.eventStatus === "DRAFT"
                 ) {
                     return null;
@@ -568,7 +569,7 @@ export async function validateTaskLinkedDocument(
         };
     }
 
-    if (doc.academicTermId !== params.academicTermId) {
+    if (!params.academicTermId || doc.academicTermId !== params.academicTermId) {
         return {
             ok: false,
             kind: "invalid_document",
@@ -593,10 +594,16 @@ export async function validateTaskLinkedDocument(
                 message: "Event-scoped tasks may only link documents belonging to the same event.",
             };
         }
+        if (!parentEvent) {
+            return {
+                ok: false,
+                kind: "invalid_document",
+                message: "Linked document parent event context is unavailable.",
+            };
+        }
         if (
-            parentEvent &&
-            (parentEvent.academicTermId !== params.academicTermId ||
-                parentEvent.status === "DRAFT")
+            parentEvent.academicTermId !== params.academicTermId ||
+            parentEvent.status === "DRAFT"
         ) {
             return {
                 ok: false,
@@ -645,6 +652,8 @@ export async function validateTaskLinkedDocument(
     return { ok: true };
 }
 
+export const TASKS_WORKSPACE_META_LIMIT = 100;
+
 export async function loadTasksWorkspaceMeta(
     db: DbExecutor,
     actorId: string,
@@ -668,7 +677,7 @@ export async function loadTasksWorkspaceMeta(
 
     const activeTerm = terms.find((t) => t.status === "ACTIVE") ?? null;
 
-    const [eventRows, committeeRows, officerRows, docRows] = await Promise.all([
+    const [eventRows, officerRows, actorAppointmentRows, docRows] = await Promise.all([
         db
             .select({
                 id: events.id,
@@ -682,17 +691,12 @@ export async function loadTasksWorkspaceMeta(
             .from(events)
             .innerJoin(academicTerms, eq(events.academicTermId, academicTerms.id))
             .where(inArray(events.status, ["APPROVED", "PUBLISHED", "COMPLETED"]))
-            .orderBy(desc(events.startAt))
-            .limit(100),
-        db
-            .select({
-                id: eventCommittees.id,
-                eventId: eventCommittees.eventId,
-                name: eventCommittees.name,
-                headUserId: eventCommittees.headUserId,
-            })
-            .from(eventCommittees)
-            .orderBy(asc(eventCommittees.name)),
+            .orderBy(
+                sql`CASE WHEN ${academicTerms.status} = 'ACTIVE' AND ${events.status} IN ('APPROVED', 'PUBLISHED') AND EXISTS (SELECT 1 FROM ${eventCommittees} WHERE ${eventCommittees.eventId} = ${events.id} AND ${eventCommittees.headUserId} = ${actorId}) THEN 0 WHEN ${academicTerms.status} = 'ACTIVE' AND ${events.status} IN ('APPROVED', 'PUBLISHED') THEN 1 WHEN ${academicTerms.status} <> 'CLOSED' AND ${events.status} IN ('APPROVED', 'PUBLISHED') THEN 2 ELSE 3 END ASC`,
+                desc(events.startAt),
+                desc(events.id),
+            )
+            .limit(TASKS_WORKSPACE_META_LIMIT),
         activeTerm
             ? db
                   .select({
@@ -713,6 +717,22 @@ export async function loadTasksWorkspaceMeta(
                       ),
                   )
                   .orderBy(asc(users.fullName))
+            : Promise.resolve([]),
+        activeTerm
+            ? db
+                  .select({ id: officerAppointments.id })
+                  .from(officerAppointments)
+                  .innerJoin(users, eq(officerAppointments.userId, users.id))
+                  .where(
+                      and(
+                          eq(officerAppointments.userId, actorId),
+                          eq(officerAppointments.academicTermId, activeTerm.id),
+                          eq(officerAppointments.isCurrent, true),
+                          eq(users.accountStatus, "ACTIVE"),
+                          ne(users.systemRole, "MEMBER"),
+                      ),
+                  )
+                  .limit(1)
             : Promise.resolve([]),
         activeTerm
             ? db
@@ -738,9 +758,43 @@ export async function loadTasksWorkspaceMeta(
                       ),
                   )
                   .orderBy(desc(documents.createdAt))
-                  .limit(100)
+                  .limit(TASKS_WORKSPACE_META_LIMIT)
             : Promise.resolve([]),
     ]);
+
+    const eligibleEventIds = eventRows.map((ev) => ev.id);
+    const committeeRows =
+        eligibleEventIds.length > 0
+            ? await db
+                  .select({
+                      id: eventCommittees.id,
+                      eventId: eventCommittees.eventId,
+                      name: eventCommittees.name,
+                      headUserId: eventCommittees.headUserId,
+                      eventStatus: events.status,
+                      eventAcademicTermId: events.academicTermId,
+                  })
+                  .from(eventCommittees)
+                  .innerJoin(events, eq(eventCommittees.eventId, events.id))
+                  .innerJoin(academicTerms, eq(events.academicTermId, academicTerms.id))
+                  .where(
+                      and(
+                          inArray(eventCommittees.eventId, eligibleEventIds),
+                          inArray(events.status, ["APPROVED", "PUBLISHED", "COMPLETED"]),
+                      ),
+                  )
+                  .orderBy(
+                      sql`CASE WHEN ${academicTerms.status} = 'ACTIVE' AND ${events.status} IN ('APPROVED', 'PUBLISHED') AND ${eventCommittees.headUserId} = ${actorId} THEN 0 WHEN ${academicTerms.status} = 'ACTIVE' AND ${events.status} IN ('APPROVED', 'PUBLISHED') THEN 1 WHEN ${academicTerms.status} <> 'CLOSED' AND ${events.status} IN ('APPROVED', 'PUBLISHED') THEN 2 ELSE 3 END ASC`,
+                      asc(eventCommittees.name),
+                      asc(eventCommittees.id),
+                  )
+                  .limit(TASKS_WORKSPACE_META_LIMIT)
+            : [];
+
+    const actorHasCurrentTermAppointment = Boolean(activeTerm && actorAppointmentRows.length > 0);
+    const sortedCommittees = [...committeeRows].sort(
+        (a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
+    );
 
     const seenOfficers = new Set<string>();
     const eligibleOfficers: EligibleOfficerOption[] = [];
@@ -754,9 +808,18 @@ export async function loadTasksWorkspaceMeta(
         terms,
         activeTerm,
         events: eventRows,
-        committees: committeeRows.map((c) => ({
-            ...c,
-            isActorHead: c.headUserId === actorId,
+        committees: sortedCommittees.map((c) => ({
+            id: c.id,
+            eventId: c.eventId,
+            name: c.name,
+            headUserId: c.headUserId,
+            isActorHead: Boolean(
+                activeTerm &&
+                    actorHasCurrentTermAppointment &&
+                    c.eventAcademicTermId === activeTerm.id &&
+                    (c.eventStatus === "APPROVED" || c.eventStatus === "PUBLISHED") &&
+                    c.headUserId === actorId,
+            ),
         })),
         eligibleOfficers,
         documents: docRows,

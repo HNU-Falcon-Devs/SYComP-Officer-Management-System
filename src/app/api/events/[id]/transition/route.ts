@@ -3,7 +3,7 @@ import type { Permission } from "@/config/permissions";
 import { getDb } from "@/db";
 import { attendanceCheckpoints, eventProposalReviews, events } from "@/db/schema";
 import { writeAuditLog } from "@/lib/audit";
-import { AuthorizationError } from "@/lib/auth/authorize";
+import { authorize, AuthorizationError, createDrizzleAuthorizeDeps } from "@/lib/auth/authorize";
 import {
     apiError,
     apiErrorResponse,
@@ -78,15 +78,21 @@ export async function POST(
 
         const db = getDb();
         const session = await getServerSession(db);
+        await authorize(
+            { actor: session?.user ?? null },
+            "event:workspace:view",
+            {},
+            createDrizzleAuthorizeDeps(db),
+        );
 
         const body = await request.json().catch(() => null);
         const input = transitionEventSchema.parse(body);
         const permission = permissionForAction(input.action);
+        await assertActorCanAttemptMutation(db, session?.user ?? null, permission);
 
         const { id } = await context.params;
         const loaded = await loadEventDetailByIdOrSlug(db, id);
         if (!loaded) {
-            await assertActorCanAttemptMutation(db, session?.user ?? null, permission);
             return apiError(404, "EVENT_NOT_FOUND", "Event not found.");
         }
 

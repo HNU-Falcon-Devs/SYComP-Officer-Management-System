@@ -75,6 +75,12 @@ export async function POST(
 
         const db = getDb();
         const session = await getServerSession(db);
+        await authorize(
+            { actor: session?.user ?? null },
+            "event:workspace:view",
+            {},
+            createDrizzleAuthorizeDeps(db),
+        );
 
         const { id, committeeId: rawCommitteeId } = await context.params;
         const committeeId = uuidSchema.parse(rawCommitteeId);
@@ -83,7 +89,6 @@ export async function POST(
 
         const loaded = await loadEventDetailByIdOrSlug(db, id);
         if (!loaded) {
-            await assertActorCanAttemptMutation(db, session?.user ?? null, "committee:members:manage");
             return apiError(404, "COMMITTEE_NOT_FOUND", "Event or committee not found.");
         }
 
@@ -190,6 +195,12 @@ export async function DELETE(
 
         const db = getDb();
         const session = await getServerSession(db);
+        await authorize(
+            { actor: session?.user ?? null },
+            "event:workspace:view",
+            {},
+            createDrizzleAuthorizeDeps(db),
+        );
 
         const { id, committeeId: rawCommitteeId } = await context.params;
         const committeeId = uuidSchema.parse(rawCommitteeId);
@@ -198,7 +209,6 @@ export async function DELETE(
 
         const loaded = await loadEventDetailByIdOrSlug(db, id);
         if (!loaded) {
-            await assertActorCanAttemptMutation(db, session?.user ?? null, "committee:members:manage");
             return apiError(404, "COMMITTEE_NOT_FOUND", "Event or committee not found.");
         }
 

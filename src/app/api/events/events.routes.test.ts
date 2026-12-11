@@ -1601,6 +1601,308 @@ describe.skipIf(!directUrl)("M3B Events, Lifecycle, Event Hub & Committees route
         ).toBe(historicalEvent.id);
     });
 
+    it("enforces consistent early authorization across all eight event mutation handlers while preserving account-hold revocation and tx guards (R3-F01)", async () => {
+        const member = await createTestUser("MEMBER");
+        const officer = await createTestUser("OFFICER", { withAppointment: true });
+        const missingEventId = randomUUID();
+        const malformedCommitteeId = "not-a-valid-uuid";
+
+        const eightInvalidMutations = () => [
+            () => eventsPost(makeJsonRequest("/api/events", "POST", {})),
+            () =>
+                eventByIdPatch(makeJsonRequest(`/api/events/${missingEventId}`, "PATCH", {}), {
+                    params: Promise.resolve({ id: missingEventId }),
+                }),
+            () =>
+                eventTransitionPost(
+                    makeJsonRequest(`/api/events/${missingEventId}/transition`, "POST", {}),
+                    { params: Promise.resolve({ id: missingEventId }) },
+                ),
+            () =>
+                reviewsPost(makeJsonRequest(`/api/events/${missingEventId}/reviews`, "POST", {}), {
+                    params: Promise.resolve({ id: missingEventId }),
+                }),
+            () =>
+                committeesPost(
+                    makeJsonRequest(`/api/events/${missingEventId}/committees`, "POST", {}),
+                    { params: Promise.resolve({ id: missingEventId }) },
+                ),
+            () =>
+                committeePatch(
+                    makeJsonRequest(
+                        `/api/events/${missingEventId}/committees/${malformedCommitteeId}`,
+                        "PATCH",
+                        {},
+                    ),
+                    {
+                        params: Promise.resolve({
+                            id: missingEventId,
+                            committeeId: malformedCommitteeId,
+                        }),
+                    },
+                ),
+            () =>
+                committeeMemberPost(
+                    makeJsonRequest(
+                        `/api/events/${missingEventId}/committees/${malformedCommitteeId}/members`,
+                        "POST",
+                        {},
+                    ),
+                    {
+                        params: Promise.resolve({
+                            id: missingEventId,
+                            committeeId: malformedCommitteeId,
+                        }),
+                    },
+                ),
+            () =>
+                committeeMemberDelete(
+                    makeJsonRequest(
+                        `/api/events/${missingEventId}/committees/${malformedCommitteeId}/members`,
+                        "DELETE",
+                        {},
+                    ),
+                    {
+                        params: Promise.resolve({
+                            id: missingEventId,
+                            committeeId: malformedCommitteeId,
+                        }),
+                    },
+                ),
+        ];
+
+        // 1. Unauthenticated callers receive 401 before payload or route-param validation on all 8 handlers
+        cookieJar.value = undefined;
+        for (const runMutation of eightInvalidMutations()) {
+            const res = await runMutation();
+            expect(res.status).toBe(401);
+            expect(await res.json()).toMatchObject({ error: { code: "UNAUTHENTICATED" } });
+        }
+
+        // 2. MEMBER callers receive 403 FORBIDDEN before payload or route-param validation on all 8 handlers
+        cookieJar.value = member.token;
+        for (const runMutation of eightInvalidMutations()) {
+            const res = await runMutation();
+            expect(res.status).toBe(403);
+            expect(await res.json()).toMatchObject({ error: { code: "FORBIDDEN" } });
+        }
+
+        // 3. Account-hold callers receive 403 ACCOUNT_HOLD and have sessions durably revoked before payload/param parsing on all 8 handlers
+        for (const runMutation of eightInvalidMutations()) {
+            const heldActor = await createTestUser("EXECUTIVE", { withAppointment: true });
+            await conn.db
+                .update(users)
+                .set({ accountStatus: "DISABLED", disabledAt: new Date() })
+                .where(eq(users.id, heldActor.user.id));
+
+            cookieJar.value = heldActor.token;
+            const res = await runMutation();
+            expect(res.status).toBe(403);
+            expect(await res.json()).toMatchObject({ error: { code: "ACCOUNT_HOLD" } });
+
+            const activeSessions = await conn.db
+                .select({ id: userSessions.id })
+                .from(userSessions)
+                .where(
+                    and(
+                        eq(userSessions.userId, heldActor.user.id),
+                        isNull(userSessions.revokedAt),
+                    ),
+                );
+            expect(activeSessions).toHaveLength(0);
+        }
+
+        // 4. An authenticated OFFICER passes the base gate and reaches route input validation; valid transition actions still enforce their Executive-only permission before event lookup.
+        cookieJar.value = officer.token;
+        const officerCommitteeCreate = await committeesPost(
+            makeJsonRequest(`/api/events/${missingEventId}/committees`, "POST", {}),
+            { params: Promise.resolve({ id: missingEventId }) },
+        );
+        expect(officerCommitteeCreate.status).toBe(400);
+
+        const officerCommitteePatch = await committeePatch(
+            makeJsonRequest(
+                `/api/events/${missingEventId}/committees/${malformedCommitteeId}`,
+                "PATCH",
+                {},
+            ),
+            {
+                params: Promise.resolve({
+                    id: missingEventId,
+                    committeeId: malformedCommitteeId,
+                }),
+            },
+        );
+        expect(officerCommitteePatch.status).toBe(400);
+
+        for (const execAction of [
+            "APPROVE",
+            "REQUEST_REVISION",
+            "REJECT",
+            "PUBLISH",
+            "UNPUBLISH",
+            "COMPLETE",
+        ] as const) {
+            const officerTransition = await eventTransitionPost(
+                makeJsonRequest(`/api/events/${missingEventId}/transition`, "POST", {
+                    action: execAction,
+                }),
+                { params: Promise.resolve({ id: missingEventId }) },
+            );
+            expect(officerTransition.status).toBe(403);
+            expect(await officerTransition.json()).toMatchObject({ error: { code: "FORBIDDEN" } });
+        }
+    });
+
+    it("prevents ambiguous UUID-shaped event slugs while preserving UUID/slug routing and deterministic Manila-month pagination (R3-F04, R3-F07)", async () => {
+        const executive = await createTestUser("EXECUTIVE", { withAppointment: true });
+        cookieJar.value = executive.token;
+
+        // Create a real event so we have an actual existing event UUID in PostgreSQL
+        const targetRes = await eventsPost(
+            makeJsonRequest("/api/events", "POST", {
+                title: `Routing Anchor ${randomUUID().slice(0, 8)}`,
+                descriptionHtml: "<p>Anchor event</p>",
+                startAt: "2026-12-10T09:00:00+08:00",
+                endAt: "2026-12-10T11:00:00+08:00",
+            }),
+        );
+        expect(targetRes.status).toBe(201);
+        const anchorEvent = (
+            (await targetRes.json()) as { data: { event: { id: string; slug: string } } }
+        ).data.event;
+        createdEventIds.push(anchorEvent.id);
+
+        // Explicit UUID-shaped slug is rejected with 400 VALIDATION_ERROR
+        const explicitUuidSlugRes = await eventsPost(
+            makeJsonRequest("/api/events", "POST", {
+                title: "Explicit UUID Slug Proposal",
+                slug: anchorEvent.id,
+                descriptionHtml: "<p>Blocked explicit UUID slug</p>",
+                startAt: "2026-12-11T09:00:00+08:00",
+                endAt: "2026-12-11T11:00:00+08:00",
+            }),
+        );
+        expect(explicitUuidSlugRes.status).toBe(400);
+        expect(await explicitUuidSlugRes.json()).toMatchObject({
+            error: { code: "VALIDATION_ERROR" },
+        });
+
+        // UUID-shaped title auto-generates a safe non-UUID slug and deduplicates on collision without shadowing UUID routing
+        const uuidTitleRes1 = await eventsPost(
+            makeJsonRequest("/api/events", "POST", {
+                title: anchorEvent.id,
+                descriptionHtml: "<p>Generated from UUID title</p>",
+                startAt: "2026-12-11T09:00:00+08:00",
+                endAt: "2026-12-11T11:00:00+08:00",
+            }),
+        );
+        expect(uuidTitleRes1.status).toBe(201);
+        const uuidTitledEvent1 = (
+            (await uuidTitleRes1.json()) as { data: { event: { id: string; slug: string } } }
+        ).data.event;
+        createdEventIds.push(uuidTitledEvent1.id);
+        expect(uuidTitledEvent1.slug).toBe(`event-${anchorEvent.id.toLowerCase()}`);
+
+        const uuidTitleRes2 = await eventsPost(
+            makeJsonRequest("/api/events", "POST", {
+                title: anchorEvent.id.toUpperCase(),
+                descriptionHtml: "<p>Second UUID-titled proposal</p>",
+                startAt: "2026-12-11T13:00:00+08:00",
+                endAt: "2026-12-11T15:00:00+08:00",
+            }),
+        );
+        expect(uuidTitleRes2.status).toBe(201);
+        const uuidTitledEvent2 = (
+            (await uuidTitleRes2.json()) as { data: { event: { id: string; slug: string } } }
+        ).data.event;
+        createdEventIds.push(uuidTitledEvent2.id);
+        expect(uuidTitledEvent2.slug).toBe(`event-${anchorEvent.id.toLowerCase()}-2`);
+
+        // Routing by anchorEvent.id still resolves anchorEvent, while routing by generated slug resolves uuidTitledEvent1
+        const byAnchorIdRes = await eventByIdGet(
+            makeJsonRequest(`/api/events/${anchorEvent.id}`, "GET"),
+            { params: Promise.resolve({ id: anchorEvent.id }) },
+        );
+        expect(byAnchorIdRes.status).toBe(200);
+        expect(
+            ((await byAnchorIdRes.json()) as { data: { event: { id: string } } }).data.event.id,
+        ).toBe(anchorEvent.id);
+
+        const byGeneratedSlugRes = await eventByIdGet(
+            makeJsonRequest(`/api/events/${uuidTitledEvent1.slug}`, "GET"),
+            { params: Promise.resolve({ id: uuidTitledEvent1.slug }) },
+        );
+        expect(byGeneratedSlugRes.status).toBe(200);
+        expect(
+            ((await byGeneratedSlugRes.json()) as { data: { event: { id: string } } }).data.event.id,
+        ).toBe(uuidTitledEvent1.id);
+
+        // R3-F07: Deterministic multi-page Manila month retrieval (>100 events sharing identical startAt/createdAt)
+        const monthTag = `CALM-${randomUUID().slice(0, 8)}`;
+        const fixedStart = new Date("2027-05-15T00:15:00+08:00"); // 2027-05-14T16:15:00Z -> May 2027 in Manila
+        const fixedEnd = new Date("2027-05-15T02:00:00+08:00");
+        const fixedCreated = new Date("2026-12-01T00:00:00.000Z");
+
+        const bulkInserted = await conn.db
+            .insert(events)
+            .values(
+                Array.from({ length: 105 }, (_, i) => ({
+                    academicTermId: activeTermId,
+                    title: `${monthTag} Event ${String(i + 1).padStart(3, "0")}`,
+                    slug: `${monthTag.toLowerCase()}-ev-${i + 1}`,
+                    descriptionHtml: "<p>Calendar completeness check</p>",
+                    venue: "HNU Gym",
+                    publicSummary: "Summary",
+                    startAt: fixedStart,
+                    endAt: fixedEnd,
+                    status: "PUBLISHED" as const,
+                    createdBy: executive.user.id,
+                    approvedBy: executive.user.id,
+                    approvedAt: fixedCreated,
+                    publishedBy: executive.user.id,
+                    publishedAt: fixedCreated,
+                    createdAt: fixedCreated,
+                    updatedAt: fixedCreated,
+                })),
+            )
+            .returning({ id: events.id });
+        for (const r of bulkInserted) {
+            createdEventIds.push(r.id);
+        }
+
+        const page1Res = await eventsGet(
+            makeJsonRequest(
+                `/api/events?from=2027-05-01&to=2027-05-31&q=${encodeURIComponent(monthTag)}&page=1&limit=100`,
+                "GET",
+            ),
+        );
+        const page2Res = await eventsGet(
+            makeJsonRequest(
+                `/api/events?from=2027-05-01&to=2027-05-31&q=${encodeURIComponent(monthTag)}&page=2&limit=100`,
+                "GET",
+            ),
+        );
+        expect(page1Res.status).toBe(200);
+        expect(page2Res.status).toBe(200);
+
+        const page1Body = (await page1Res.json()) as {
+            data: { items: Array<{ id: string }>; pagination: { total: number } };
+        };
+        const page2Body = (await page2Res.json()) as {
+            data: { items: Array<{ id: string }>; pagination: { total: number } };
+        };
+        expect(page1Body.data.pagination.total).toBe(105);
+        expect(page1Body.data.items).toHaveLength(100);
+        expect(page2Body.data.items).toHaveLength(5);
+
+        const combinedIds = new Set([
+            ...page1Body.data.items.map((e) => e.id),
+            ...page2Body.data.items.map((e) => e.id),
+        ]);
+        expect(combinedIds.size).toBe(105);
+    });
+
     it("shuts down the database client unconditionally when events fixture cleanup throws without affecting unrelated records (R2-F02)", async () => {
         const tempConn = createDb(directUrl!, { max: 1 });
         const suffix = randomUUID().slice(0, 8);

@@ -84,22 +84,38 @@ function TaskFormModalBody({
         [events],
     );
 
-    const officerHeadCommittees = useMemo(
-        () => committees.filter((c) => c.isActorHead),
-        [committees],
+    const eligibleEventIds = useMemo(
+        () => new Set(eligibleEvents.map((ev) => ev.id)),
+        [eligibleEvents],
     );
 
-    const defaultEventId =
-        lockedEventId ??
-        initialTask?.event?.id ??
-        (!isExecutiveOrAdmin ? (officerHeadCommittees[0]?.eventId ?? "") : "");
+    const creatableHeadCommittees = useMemo(
+        () =>
+            lockedEventId
+                ? committees.filter((c) => c.isActorHead && c.eventId === lockedEventId)
+                : committees.filter((c) => c.isActorHead && eligibleEventIds.has(c.eventId)),
+        [committees, eligibleEventIds, lockedEventId],
+    );
+
+    const selectableEvents = useMemo(
+        () =>
+            isExecutiveOrAdmin
+                ? eligibleEvents
+                : eligibleEvents.filter((ev) =>
+                      creatableHeadCommittees.some((c) => c.eventId === ev.id),
+                  ),
+        [creatableHeadCommittees, eligibleEvents, isExecutiveOrAdmin],
+    );
+
+    const defaultEventId = isEdit
+        ? (initialTask?.event?.id ?? lockedEventId ?? "")
+        : (lockedEventId ?? (!isExecutiveOrAdmin ? (selectableEvents[0]?.id ?? "") : ""));
 
     const [selectedEventId, setSelectedEventId] = useState(defaultEventId);
     const [selectedCommitteeId, setSelectedCommitteeId] = useState(() => {
-        if (initialTask?.committee?.id) return initialTask.committee.id;
+        if (isEdit) return initialTask?.committee?.id ?? "";
         if (!isExecutiveOrAdmin) {
-            const match = officerHeadCommittees.find((c) => c.eventId === defaultEventId);
-            return match?.id ?? officerHeadCommittees[0]?.id ?? "";
+            return creatableHeadCommittees.find((c) => c.eventId === defaultEventId)?.id ?? "";
         }
         return "";
     });
@@ -139,7 +155,17 @@ function TaskFormModalBody({
 
     const selectableDocuments = useMemo(() => {
         const filtered = selectedEventId
-            ? documents.filter((d) => d.eventId === selectedEventId)
+            ? documents.filter((d) => {
+                  if (d.eventId !== selectedEventId) return false;
+                  const st =
+                      d.eventStatus !== undefined && d.eventStatus !== null
+                          ? d.eventStatus
+                          : eventStatusById.get(selectedEventId);
+                  if (!lockedEventId && (st === undefined || st === "DRAFT")) {
+                      return false;
+                  }
+                  return st !== "DRAFT";
+              })
             : isExecutiveOrAdmin
               ? documents.filter((d) => {
                     if (d.eventId === null) return true;
@@ -162,7 +188,14 @@ function TaskFormModalBody({
             ];
         }
         return filtered;
-    }, [documents, eventStatusById, initialTask, isExecutiveOrAdmin, selectedEventId]);
+    }, [
+        documents,
+        eventStatusById,
+        initialTask,
+        isExecutiveOrAdmin,
+        lockedEventId,
+        selectedEventId,
+    ]);
 
     function toggleAssignee(userId: string) {
         setAssigneeIds((prev) =>
@@ -179,12 +212,17 @@ function TaskFormModalBody({
             return;
         }
 
+        const matchingSelectedCommittee = availableCommittees.some(
+            (c) => c.id === selectedCommitteeId,
+        )
+            ? selectedCommitteeId
+            : "";
         const effectiveCommitteeId = selectedEventId
-            ? selectedCommitteeId ||
+            ? matchingSelectedCommittee ||
               (!isExecutiveOrAdmin ? (availableCommittees[0]?.id ?? "") : "")
             : "";
 
-        if (!isExecutiveOrAdmin && !effectiveCommitteeId) {
+        if (!isExecutiveOrAdmin && (!selectedEventId || !effectiveCommitteeId)) {
             setErrorMsg("Committee Heads can only create tasks inside their assigned committee.");
             return;
         }
@@ -325,15 +363,20 @@ function TaskFormModalBody({
                                         const doc = documents.find((d) => d.id === prev);
                                         if (!doc) return "";
                                         if (nextEvent) {
-                                            return doc.eventId === nextEvent ? prev : "";
+                                            const st = doc.eventStatus ?? eventStatusById.get(nextEvent);
+                                            return doc.eventId === nextEvent &&
+                                                st !== undefined &&
+                                                st !== "DRAFT"
+                                                ? prev
+                                                : "";
                                         }
                                         if (doc.eventId === null) return prev;
                                         const st = doc.eventStatus ?? eventStatusById.get(doc.eventId);
                                         return st !== undefined && st !== "DRAFT" ? prev : "";
                                     });
                                     if (!isExecutiveOrAdmin) {
-                                        const firstHead = committees.find(
-                                            (c) => c.eventId === nextEvent && c.isActorHead,
+                                        const firstHead = creatableHeadCommittees.find(
+                                            (c) => c.eventId === nextEvent,
                                         );
                                         setSelectedCommitteeId(firstHead?.id ?? "");
                                     } else {
@@ -347,17 +390,11 @@ function TaskFormModalBody({
                                         General Organizational Task (No Event)
                                     </option>
                                 ) : null}
-                                {eligibleEvents
-                                    .filter(
-                                        (ev) =>
-                                            isExecutiveOrAdmin ||
-                                            officerHeadCommittees.some((c) => c.eventId === ev.id),
-                                    )
-                                    .map((ev) => (
-                                        <option key={ev.id} value={ev.id}>
-                                            {ev.title} ({ev.academicTermCode})
-                                        </option>
-                                    ))}
+                                {selectableEvents.map((ev) => (
+                                    <option key={ev.id} value={ev.id}>
+                                        {ev.title} ({ev.academicTermCode})
+                                    </option>
+                                ))}
                             </select>
                         </div>
                     ) : null}

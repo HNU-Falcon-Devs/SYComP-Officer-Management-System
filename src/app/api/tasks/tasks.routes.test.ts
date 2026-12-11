@@ -22,7 +22,11 @@ import {
 } from "@/db/schema";
 import { hashPassword, normalizeDefaultPassword } from "@/lib/auth/password";
 import { createSession, SESSION_COOKIE_NAME } from "@/lib/auth/session";
-import { loadTasksWorkspaceMeta, validateTaskLinkedDocument } from "./_lib/queries";
+import {
+    loadTasksWorkspaceMeta,
+    TASKS_WORKSPACE_META_LIMIT,
+    validateTaskLinkedDocument,
+} from "./_lib/queries";
 
 const cookieJar = vi.hoisted(() => ({
     value: undefined as string | undefined,
@@ -1817,6 +1821,224 @@ describe.skipIf(!directUrl)("M3B Tasks & Deliverables routes (local Supabase)", 
             doneCount: 1,
         });
         expect(page2Body.data.summary).toEqual(page1Body.data.summary);
+    });
+
+    it("restricts committee startup metadata to eligible events with verified current-term appointment eligibility, bounded retrieval, and fail-closed doc validation (R3-F02, R3-F03, R3-F05)", async () => {
+        const superAdmin = await createTestUser("SUPER_ADMIN");
+        const executive = await createTestUser("EXECUTIVE", { withAppointment: true });
+        const appointedHead = await createTestUser("OFFICER", { withAppointment: true });
+        const unappointedHead = await createTestUser("OFFICER", { withAppointment: false });
+        const endedAppointmentHead = await createTestUser("OFFICER", { withAppointment: false });
+
+        // Ended current-term appointment (is_current = false) must NOT grant Committee Head eligibility
+        await conn.db.insert(officerAppointments).values({
+            userId: endedAppointmentHead.user.id,
+            academicTermId: activeTermId,
+            positionTitle: "Stepped-Down Head",
+            grantedSystemRole: "OFFICER",
+            isCurrent: false,
+            endedAt: new Date(),
+            appointedBy: superAdmin.user.id,
+        });
+
+        const closedCode = `TK-R3-CL-${randomUUID().slice(0, 6)}`;
+        const [closedTerm] = await conn.db
+            .insert(academicTerms)
+            .values({
+                code: closedCode,
+                name: `Closed ${closedCode}`,
+                startDate: "2023-08-01",
+                endDate: "2023-12-15",
+                status: "CLOSED",
+                closedAt: new Date(),
+                createdBy: superAdmin.user.id,
+            })
+            .returning();
+        createdTermIds.push(closedTerm.id);
+
+        // Historical appointment only in closedTerm for unappointedHead
+        await conn.db.insert(officerAppointments).values({
+            userId: unappointedHead.user.id,
+            academicTermId: closedTerm.id,
+            positionTitle: "Historical Officer",
+            grantedSystemRole: "OFFICER",
+            isCurrent: false,
+            endedAt: new Date(),
+            appointedBy: superAdmin.user.id,
+        });
+
+        const draftEv = await seedEvent(executive.user.id, { status: "DRAFT" });
+        const pendingEv = await seedEvent(executive.user.id, { status: "PENDING_REVIEW" });
+        const revisionEv = await seedEvent(executive.user.id, { status: "NEEDS_REVISION" });
+        const activeApprovedEv = await seedEvent(executive.user.id, { status: "APPROVED" });
+        const activeCompletedEv = await seedEvent(executive.user.id, { status: "COMPLETED" });
+        const closedApprovedEv = await seedEvent(executive.user.id, {
+            termId: closedTerm.id,
+            status: "APPROVED",
+        });
+
+        const [rejectedEv] = await conn.db
+            .insert(events)
+            .values({
+                academicTermId: activeTermId,
+                title: `Rejected R3 ${randomUUID().slice(0, 6)}`,
+                slug: `rejected-r3-${randomUUID().slice(0, 8)}`,
+                descriptionHtml: "<p>Rejected</p>",
+                startAt: new Date("2026-11-25T08:00:00+08:00"),
+                endAt: new Date("2026-11-25T12:00:00+08:00"),
+                status: "REJECTED",
+                createdBy: executive.user.id,
+            })
+            .returning();
+        createdEventIds.push(rejectedEv.id);
+
+        const tag = randomUUID().slice(0, 6);
+        const insertedCommittees = await conn.db
+            .insert(eventCommittees)
+            .values([
+                {
+                    eventId: draftEv.id,
+                    name: `DraftCom-${tag}`,
+                    headUserId: appointedHead.user.id,
+                    createdBy: executive.user.id,
+                },
+                {
+                    eventId: pendingEv.id,
+                    name: `PendingCom-${tag}`,
+                    headUserId: appointedHead.user.id,
+                    createdBy: executive.user.id,
+                },
+                {
+                    eventId: revisionEv.id,
+                    name: `RevisionCom-${tag}`,
+                    headUserId: appointedHead.user.id,
+                    createdBy: executive.user.id,
+                },
+                {
+                    eventId: rejectedEv.id,
+                    name: `RejectedCom-${tag}`,
+                    headUserId: appointedHead.user.id,
+                    createdBy: executive.user.id,
+                },
+                {
+                    eventId: activeCompletedEv.id,
+                    name: `00CompletedCom-${tag}`,
+                    headUserId: appointedHead.user.id,
+                    createdBy: executive.user.id,
+                },
+                {
+                    eventId: closedApprovedEv.id,
+                    name: `00ClosedTermCom-${tag}`,
+                    headUserId: appointedHead.user.id,
+                    createdBy: executive.user.id,
+                },
+                {
+                    eventId: activeApprovedEv.id,
+                    name: `ZZActiveAppointedCom-${tag}`,
+                    headUserId: appointedHead.user.id,
+                    createdBy: executive.user.id,
+                },
+                {
+                    eventId: activeApprovedEv.id,
+                    name: `ZZActiveUnappointedCom-${tag}`,
+                    headUserId: unappointedHead.user.id,
+                    createdBy: executive.user.id,
+                },
+                {
+                    eventId: activeApprovedEv.id,
+                    name: `ZZActiveEndedCom-${tag}`,
+                    headUserId: endedAppointmentHead.user.id,
+                    createdBy: executive.user.id,
+                },
+                // Seed > TASKS_WORKSPACE_META_LIMIT historical committees to prove bounded retrieval without crowding out active creatable committees
+                ...Array.from({ length: TASKS_WORKSPACE_META_LIMIT + 10 }, (_, idx) => ({
+                    eventId: activeCompletedEv.id,
+                    name: `00HistBulk-${tag}-${String(idx + 1).padStart(3, "0")}`,
+                    headUserId: executive.user.id,
+                    createdBy: executive.user.id,
+                })),
+            ])
+            .returning();
+
+        const [
+            draftCom,
+            pendingCom,
+            revisionCom,
+            rejectedCom,
+            completedCom,
+            closedTermCom,
+            activeAppointedCom,
+            activeUnappointedCom,
+            activeEndedCom,
+        ] = insertedCommittees;
+
+        // 1. Appointed head: bounded to <= 100, excludes DRAFT/PENDING/REVISION/REJECTED, retains active creatable committee with isActorHead=true, and marks historical/closed committees isActorHead=false
+        const appointedMeta = await loadTasksWorkspaceMeta(conn.db, appointedHead.user.id);
+        expect(appointedMeta.committees.length).toBeLessThanOrEqual(TASKS_WORKSPACE_META_LIMIT);
+        const byIdForAppointed = new Map(appointedMeta.committees.map((c) => [c.id, c]));
+
+        expect(byIdForAppointed.has(draftCom.id)).toBe(false);
+        expect(byIdForAppointed.has(pendingCom.id)).toBe(false);
+        expect(byIdForAppointed.has(revisionCom.id)).toBe(false);
+        expect(byIdForAppointed.has(rejectedCom.id)).toBe(false);
+
+        expect(byIdForAppointed.get(activeAppointedCom.id)?.isActorHead).toBe(true);
+        if (byIdForAppointed.has(completedCom.id)) {
+            expect(byIdForAppointed.get(completedCom.id)?.isActorHead).toBe(false);
+        }
+        if (byIdForAppointed.has(closedTermCom.id)) {
+            expect(byIdForAppointed.get(closedTermCom.id)?.isActorHead).toBe(false);
+        }
+
+        // 2. Unappointed head and ended-appointment head never receive isActorHead=true
+        const unappointedMeta = await loadTasksWorkspaceMeta(conn.db, unappointedHead.user.id);
+        const unappointedEntry = unappointedMeta.committees.find(
+            (c) => c.id === activeUnappointedCom.id,
+        );
+        expect(unappointedEntry?.isActorHead).toBe(false);
+
+        const endedMeta = await loadTasksWorkspaceMeta(conn.db, endedAppointmentHead.user.id);
+        const endedEntry = endedMeta.committees.find((c) => c.id === activeEndedCom.id);
+        expect(endedEntry?.isActorHead).toBe(false);
+
+        // 3. R3-F05: validateTaskLinkedDocument fails closed when parent event context is unavailable in lockedEventsById
+        const [validEventDoc] = await conn.db
+            .insert(documents)
+            .values({
+                academicTermId: activeTermId,
+                documentTypeId: seededDocTypeId,
+                eventId: activeApprovedEv.id,
+                meetingId: null,
+                title: `FailClosed-Doc-${tag}`,
+                status: "APPROVED",
+                storageMode: "EXTERNAL_LINK",
+                webViewLink: `https://drive.google.com/file/d/${randomUUID().slice(0, 12)}/view`,
+                uploadedBy: executive.user.id,
+                approvedBy: executive.user.id,
+                approvedAt: new Date(),
+            })
+            .returning();
+        createdDocIds.push(validEventDoc.id);
+
+        const missingParentCtxResult = await validateTaskLinkedDocument(conn.db, {
+            linkedDocumentId: validEventDoc.id,
+            academicTermId: activeTermId,
+            eventId: activeApprovedEv.id,
+            lockedEventsById: new Map(), // Required parent event context unavailable -> must fail closed!
+        });
+        expect(missingParentCtxResult).toEqual({
+            ok: false,
+            kind: "invalid_document",
+            message: "Linked document parent event context is unavailable.",
+        });
+
+        const presentParentCtxResult = await validateTaskLinkedDocument(conn.db, {
+            linkedDocumentId: validEventDoc.id,
+            academicTermId: activeTermId,
+            eventId: activeApprovedEv.id,
+            lockedEventsById: new Map([[activeApprovedEv.id, activeApprovedEv]]),
+        });
+        expect(presentParentCtxResult).toEqual({ ok: true });
     });
 
     it("shuts down the database client unconditionally when tasks fixture cleanup throws without affecting unrelated records (R2-F02)", async () => {

@@ -11,9 +11,16 @@ vi.mock("next/navigation", () => ({
 }));
 
 import {
+    executeSequencedEventsCalendarFetch,
+    executeSequencedEventsListFetch,
+    EventsWorkspace,
+    getManilaMonthDateBounds,
+} from "@/app/(workspace)/events/_components/events-workspace";
+import {
     executeSequencedTasksFetch,
     TasksWorkspace,
 } from "@/app/(workspace)/tasks/_components/tasks-workspace";
+import type { EventListItemDto } from "@/app/api/events/_lib/validation";
 import type { TaskDto, TasksListSummary } from "@/app/api/tasks/_lib/validation";
 import { CommitteesTab } from "@/components/event-hub/committees-tab";
 import { EventHubWorkspace } from "@/components/event-hub/event-hub-workspace";
@@ -537,5 +544,446 @@ describe("Stage 2 R2 UI regressions (locks, dialogs, selectors, KPIs)", () => {
         expect(state.loading).toBe(false);
         expect(state.errorMsg).toBe("'Due To' date must be on or after 'Due From' date.");
         expect(state.items).toEqual([latestTask]);
+    });
+
+    it("initializes TaskFormModal with eligible event and committee combinations when historical records precede active ones and fails closed on missing doc context (R3-F03, R3-F05)", () => {
+        const events = [
+            {
+                id: "10101010-1010-4010-8010-101010101010",
+                slug: "completed-alpha",
+                title: "Alpha Completed Event",
+                status: "COMPLETED" as const,
+                academicTermId: "t1",
+                academicTermCode: "AY26-1",
+                academicTermStatus: "ACTIVE" as const,
+            },
+            {
+                id: "20202020-2020-4020-8020-202020202020",
+                slug: "closed-term-beta",
+                title: "Beta Closed Term Approved",
+                status: "APPROVED" as const,
+                academicTermId: "t0",
+                academicTermCode: "AY25-2",
+                academicTermStatus: "CLOSED" as const,
+            },
+            {
+                id: "30303030-3030-4030-8030-303030303030",
+                slug: "active-no-head",
+                title: "Gamma Active Other Head",
+                status: "PUBLISHED" as const,
+                academicTermId: "t1",
+                academicTermCode: "AY26-1",
+                academicTermStatus: "ACTIVE" as const,
+            },
+            {
+                id: "40404040-4040-4040-8040-404040404040",
+                slug: "active-eligible-delta",
+                title: "Delta Eligible Event",
+                status: "APPROVED" as const,
+                academicTermId: "t1",
+                academicTermCode: "AY26-1",
+                academicTermStatus: "ACTIVE" as const,
+            },
+        ];
+
+        const committees = [
+            {
+                id: "c-hist-alpha",
+                eventId: events[0].id,
+                name: "01 Historical Alpha Committee",
+                headUserId: "officer-1",
+                isActorHead: true,
+            },
+            {
+                id: "c-hist-beta",
+                eventId: events[1].id,
+                name: "02 Closed Beta Committee",
+                headUserId: "officer-1",
+                isActorHead: true,
+            },
+            {
+                id: "c-other-gamma",
+                eventId: events[2].id,
+                name: "03 Gamma Logistics",
+                headUserId: "officer-2",
+                isActorHead: false,
+            },
+            {
+                id: "c-valid-delta",
+                eventId: events[3].id,
+                name: "99 Zulu Eligible Committee",
+                headUserId: "officer-1",
+                isActorHead: true,
+            },
+        ];
+
+        const documents = [
+            {
+                id: "doc-valid-delta",
+                title: "Delta Runbook",
+                eventId: events[3].id,
+                eventStatus: "APPROVED" as const,
+            },
+            {
+                id: "doc-missing-parent",
+                title: "Orphan Unknown Parent Document",
+                eventId: "99999999-9999-4999-8999-999999999999",
+            },
+        ];
+
+        const officerModalHtml = renderToStaticMarkup(
+            <TaskFormModal
+                open={true}
+                userRole="OFFICER"
+                events={events}
+                committees={committees}
+                eligibleOfficers={[]}
+                documents={documents}
+                onClose={() => undefined}
+                onSaved={() => undefined}
+            />,
+        );
+
+        expect(officerModalHtml).toContain("Delta Eligible Event (AY26-1)");
+        expect(officerModalHtml).not.toContain("Alpha Completed Event");
+        expect(officerModalHtml).not.toContain("Beta Closed Term Approved");
+        expect(officerModalHtml).not.toContain("Gamma Active Other Head");
+        expect(officerModalHtml).toContain("99 Zulu Eligible Committee");
+        expect(officerModalHtml).not.toContain("01 Historical Alpha Committee");
+        expect(officerModalHtml).not.toContain("02 Closed Beta Committee");
+        expect(officerModalHtml).toContain("Delta Runbook");
+        expect(officerModalHtml).not.toContain("Orphan Unknown Parent Document");
+
+        // Executive global view also fails closed on document with unavailable parent event context
+        const execModalHtml = renderToStaticMarkup(
+            <TaskFormModal
+                open={true}
+                userRole="EXECUTIVE"
+                events={events}
+                committees={committees}
+                eligibleOfficers={[]}
+                documents={documents}
+                onClose={() => undefined}
+                onSaved={() => undefined}
+            />,
+        );
+        expect(execModalHtml).not.toContain("Orphan Unknown Parent Document");
+    });
+
+    it("keeps academic-term filters visible and controllable across both 'mine' and 'all' task workspace scopes (R3-F06)", () => {
+        const terms = [
+            { id: "t1", code: "AY26-1", name: "1st Sem", status: "ACTIVE" as const },
+            { id: "t0", code: "AY25-2", name: "2nd Sem", status: "CLOSED" as const },
+        ];
+        const emptySummary = { openCount: 0, overdueCount: 0, reviewCount: 0, doneCount: 0 };
+
+        const mineHtml = renderToStaticMarkup(
+            <TasksWorkspace
+                actorId="officer-1"
+                userRole="OFFICER"
+                defaultScope="mine"
+                initialItems={[]}
+                initialTotal={0}
+                initialSummary={emptySummary}
+                terms={terms}
+                activeTerm={terms[0]}
+                events={[]}
+                committees={[]}
+                eligibleOfficers={[]}
+                documents={[]}
+            />,
+        );
+        expect(mineHtml).toContain('aria-label="Filter by academic term"');
+        expect(mineHtml).toContain("AY26-1 (ACTIVE)");
+        expect(mineHtml).toContain("AY25-2 (CLOSED)");
+
+        const allHtml = renderToStaticMarkup(
+            <TasksWorkspace
+                actorId="exec-1"
+                userRole="EXECUTIVE"
+                defaultScope="all"
+                initialItems={[]}
+                initialTotal={0}
+                initialSummary={emptySummary}
+                terms={terms}
+                activeTerm={terms[0]}
+                events={[]}
+                committees={[]}
+                eligibleOfficers={[
+                    {
+                        userId: "officer-1",
+                        studentIdNumber: "2024-0001",
+                        fullName: "Assigned Officer",
+                        systemRole: "OFFICER",
+                        positionTitle: "Secretary",
+                    },
+                ]}
+                documents={[]}
+            />,
+        );
+        expect(allHtml).toContain('aria-label="Filter by academic term"');
+        expect(allHtml).toContain('aria-label="Filter by assignee"');
+        expect(allHtml).toContain("AY26-1 (ACTIVE)");
+        expect(allHtml).toContain("AY25-2 (CLOSED)");
+    });
+
+    it("protects EventsWorkspace list and calendar state against stale responses and drains full Manila months across pages without silent truncation (R3-F07)", async () => {
+        expect(getManilaMonthDateBounds(2024, 1)).toEqual({
+            from: "2024-02-01",
+            to: "2024-02-29",
+            daysInMonth: 29,
+        });
+        expect(getManilaMonthDateBounds(2026, 11)).toEqual({
+            from: "2026-12-01",
+            to: "2026-12-31",
+            daysInMonth: 31,
+        });
+
+        function makeEventItem(id: string, title: string, startAt: string): EventListItemDto {
+            return {
+                id,
+                slug: `slug-${id}`,
+                title,
+                publicSummary: "Summary",
+                venue: "HNU Hall",
+                targetAudience: null,
+                startAt,
+                endAt: startAt,
+                status: "PUBLISHED",
+                revisionCount: 0,
+                academicTerm: {
+                    id: "t1",
+                    code: "AY26-1",
+                    name: "1st Sem",
+                    status: "ACTIVE",
+                },
+                createdBy: null,
+                committeeCount: 0,
+                taskCount: 0,
+                openCheckpointCount: 0,
+                createdAt: startAt,
+                updatedAt: startAt,
+            };
+        }
+
+        const initialHtml = renderToStaticMarkup(
+            <EventsWorkspace
+                initialItems={[makeEventItem("ev-1", "Initial Summit", "2026-12-05T01:00:00.000Z")]}
+                initialTotal={1}
+                terms={[{ id: "t1", code: "AY26-1", name: "1st Sem", status: "ACTIVE" }]}
+                activeTerm={{ id: "t1", code: "AY26-1", name: "1st Sem", status: "ACTIVE" }}
+            />,
+        );
+        expect(initialHtml).toContain("Initial Summit");
+
+        // 1. Out-of-order list requests: stale response & stale error never clobber newer list state
+        interface Deferred {
+            resolve: (res: Response) => void;
+            reject: (err: Error) => void;
+        }
+        const pendingList = new Map<string, Deferred>();
+        const fakeListFetch = vi.fn((input: RequestInfo | URL) => {
+            return new Promise<Response>((resolve, reject) => {
+                pendingList.set(String(input), { resolve, reject });
+            });
+        }) as unknown as typeof fetch;
+
+        const listSeq = { current: 0 };
+        const listState = {
+            loading: false,
+            errorMsg: null as string | null,
+            items: [] as EventListItemDto[],
+            total: 0,
+            page: 1,
+        };
+        const listCallbacks = {
+            setLoading: (v: boolean) => {
+                listState.loading = v;
+            },
+            setErrorMsg: (v: string | null) => {
+                listState.errorMsg = v;
+            },
+            setItems: (v: EventListItemDto[]) => {
+                listState.items = v;
+            },
+            setTotal: (v: number) => {
+                listState.total = v;
+            },
+            setPage: (v: number) => {
+                listState.page = v;
+            },
+        };
+
+        const staleListReq = executeSequencedEventsListFetch({
+            seqRef: listSeq,
+            fetchImpl: fakeListFetch,
+            urlParams: new URLSearchParams("page=1&limit=25&q=stale"),
+            callbacks: listCallbacks,
+        });
+        const freshListReq = executeSequencedEventsListFetch({
+            seqRef: listSeq,
+            fetchImpl: fakeListFetch,
+            urlParams: new URLSearchParams("page=2&limit=25&q=fresh"),
+            callbacks: listCallbacks,
+        });
+
+        const freshListEvent = makeEventItem("fresh-ev", "Fresh Page 2 Event", "2026-12-12T01:00:00.000Z");
+        pendingList.get("/api/events?page=2&limit=25&q=fresh")!.resolve(
+            new Response(
+                JSON.stringify({
+                    data: {
+                        items: [freshListEvent],
+                        pagination: { page: 2, total: 30 },
+                    },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+            ),
+        );
+        await freshListReq;
+        expect(listState.page).toBe(2);
+        expect(listState.items).toEqual([freshListEvent]);
+        expect(listState.loading).toBe(false);
+
+        pendingList.get("/api/events?page=1&limit=25&q=stale")!.resolve(
+            new Response(
+                JSON.stringify({
+                    data: {
+                        items: [makeEventItem("stale-ev", "Stale Event", "2026-12-01T01:00:00.000Z")],
+                        pagination: { page: 1, total: 1 },
+                    },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+            ),
+        );
+        await staleListReq;
+        expect(listState.page).toBe(2);
+        expect(listState.items).toEqual([freshListEvent]);
+
+        // 2. Calendar multi-page drainage (> 100 events in December 2026 Manila time) + stale month cancellation
+        const decTotal = 135;
+        const decAllEvents: EventListItemDto[] = Array.from({ length: decTotal }, (_, idx) => {
+            const day = String((idx % 28) + 1).padStart(2, "0");
+            return makeEventItem(
+                `dec-${idx + 1}`,
+                `December Event ${idx + 1}`,
+                `2026-12-${day}T09:00:00+08:00`,
+            );
+        });
+
+        let staleNovPage1Deferred: Deferred | null = null;
+        const requestedUrls: string[] = [];
+        const fakeCalFetch = vi.fn((input: RequestInfo | URL) => {
+            const rawUrl = String(input);
+            requestedUrls.push(rawUrl);
+            const parsed = new URL(`http://localhost${rawUrl}`);
+            const from = parsed.searchParams.get("from");
+            const page = Number(parsed.searchParams.get("page") ?? "1");
+            const limit = Number(parsed.searchParams.get("limit") ?? "100");
+
+            if (from === "2026-11-01") {
+                return new Promise<Response>((resolve, reject) => {
+                    staleNovPage1Deferred = { resolve, reject };
+                });
+            }
+
+            const slice = decAllEvents.slice((page - 1) * limit, page * limit);
+            return Promise.resolve(
+                new Response(
+                    JSON.stringify({
+                        data: {
+                            items: slice,
+                            pagination: { page, limit, total: decTotal },
+                        },
+                    }),
+                    { status: 200, headers: { "content-type": "application/json" } },
+                ),
+            );
+        }) as unknown as typeof fetch;
+
+        const calSeq = { current: 0 };
+        const calState = {
+            loading: false,
+            errorMsg: null as string | null,
+            items: [] as EventListItemDto[],
+            total: 0,
+        };
+        const calCallbacks = {
+            setLoading: (v: boolean) => {
+                calState.loading = v;
+            },
+            setErrorMsg: (v: string | null) => {
+                calState.errorMsg = v;
+            },
+            setItems: (v: EventListItemDto[]) => {
+                calState.items = v;
+            },
+            setTotal: (v: number) => {
+                calState.total = v;
+            },
+        };
+
+        // Start November 2026 fetch, then immediately navigate to December 2026
+        const staleNovPromise = executeSequencedEventsCalendarFetch({
+            seqRef: calSeq,
+            fetchImpl: fakeCalFetch,
+            year: 2026,
+            month: 10,
+            filters: { view: "active", termId: "t1", status: "", q: "" },
+            pageLimit: 50,
+            callbacks: calCallbacks,
+        });
+        const decPromise = executeSequencedEventsCalendarFetch({
+            seqRef: calSeq,
+            fetchImpl: fakeCalFetch,
+            year: 2026,
+            month: 11,
+            filters: { view: "active", termId: "t1", status: "", q: "" },
+            pageLimit: 50,
+            callbacks: calCallbacks,
+        });
+
+        await decPromise;
+        expect(calState.loading).toBe(false);
+        expect(calState.errorMsg).toBeNull();
+        expect(calState.total).toBe(135);
+        expect(calState.items).toHaveLength(135);
+        // Preserves list state completely untouched
+        expect(listState.page).toBe(2);
+        expect(listState.items).toEqual([freshListEvent]);
+        // Fetched all 3 pages of 50 for 2026-12-01..2026-12-31
+        expect(
+            requestedUrls.filter((u) => u.includes("from=2026-12-01&to=2026-12-31")),
+        ).toHaveLength(3);
+
+        // Stale November response resolving afterward is ignored and never requests page 2
+        staleNovPage1Deferred!.resolve(
+            new Response(
+                JSON.stringify({
+                    data: {
+                        items: [makeEventItem("nov-1", "Stale Nov", "2026-11-05T09:00:00+08:00")],
+                        pagination: { page: 1, limit: 50, total: 90 },
+                    },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+            ),
+        );
+        await staleNovPromise;
+        expect(calState.total).toBe(135);
+        expect(calState.items).toHaveLength(135);
+        expect(requestedUrls.filter((u) => u.includes("from=2026-11-01"))).toHaveLength(1);
+
+        // 3. Exceeding maxPages surfaces an explicit error instead of silently truncating
+        await executeSequencedEventsCalendarFetch({
+            seqRef: calSeq,
+            fetchImpl: fakeCalFetch,
+            year: 2026,
+            month: 11,
+            filters: { view: "active", termId: "t1", status: "", q: "" },
+            pageLimit: 50,
+            maxPages: 2,
+            callbacks: calCallbacks,
+        });
+        expect(calState.loading).toBe(false);
+        expect(calState.errorMsg).toContain("exceeds single-month display capacity");
     });
 });

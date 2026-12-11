@@ -7,7 +7,6 @@ import {
     apiError,
     apiErrorResponse,
     apiJson,
-    assertActorCanAttemptMutation,
     assertSameOrigin,
     getClientIp,
     getServerSession,
@@ -67,6 +66,12 @@ export async function POST(
 
         const db = getDb();
         const session = await getServerSession(db);
+        await authorize(
+            { actor: session?.user ?? null },
+            "event:workspace:view",
+            {},
+            createDrizzleAuthorizeDeps(db),
+        );
 
         const body = await request.json().catch(() => null);
         const input = createCommitteeSchema.parse(body);
@@ -74,7 +79,6 @@ export async function POST(
         const { id } = await context.params;
         const loaded = await loadEventDetailByIdOrSlug(db, id);
         if (!loaded) {
-            await assertActorCanAttemptMutation(db, session?.user ?? null, "committee:manage");
             return apiError(404, "EVENT_NOT_FOUND", "Event not found.");
         }
 

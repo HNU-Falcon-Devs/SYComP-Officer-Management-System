@@ -22,6 +22,7 @@ import {
     Search,
     ShieldAlert,
     Trash2,
+    X,
 } from "lucide-react";
 import { toast } from "sonner";
 import type { SystemRole } from "@/config/permissions";
@@ -209,10 +210,24 @@ export function TasksWorkspace({
         run: (reason: string) => Promise<void>;
     } | null>(null);
 
+    const selectedTermOption = useMemo(
+        () => (termFilter ? (terms.find((t) => t.id === termFilter) ?? null) : null),
+        [termFilter, terms],
+    );
+
+    const visibleEventOptions = useMemo(() => {
+        if (!termFilter) return events;
+        return events.filter((ev) => ev.academicTermId === termFilter);
+    }, [events, termFilter]);
+
     const visibleCommitteeOptions = useMemo(() => {
-        if (!eventFilter || eventFilter === "__general__") return committees;
-        return committees.filter((c) => c.eventId === eventFilter);
-    }, [committees, eventFilter]);
+        if (eventFilter && eventFilter !== "__general__") {
+            return committees.filter((c) => c.eventId === eventFilter);
+        }
+        if (!termFilter) return committees;
+        const allowedEventIds = new Set(visibleEventOptions.map((ev) => ev.id));
+        return committees.filter((c) => allowedEventIds.has(c.eventId));
+    }, [committees, eventFilter, termFilter, visibleEventOptions]);
 
     const fetchTasks = useCallback(
         async (overrides?: {
@@ -567,7 +582,7 @@ export function TasksWorkspace({
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                     {(
                         [
                             { id: "mine", label: "My Assigned Tasks" },
@@ -590,6 +605,23 @@ export function TasksWorkspace({
                             {seg.label}
                         </button>
                     ))}
+                    {selectedTermOption ? (
+                        <span className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-border bg-muted px-3 text-xs font-medium text-foreground sm:min-h-9">
+                            <span>Term:</span>
+                            <span className="font-mono">{selectedTermOption.code}</span>
+                            <button
+                                type="button"
+                                aria-label="Clear academic term filter"
+                                onClick={() => {
+                                    setTermFilter("");
+                                    void fetchTasks({ targetPage: 1, nextTerm: "" });
+                                }}
+                                className="inline-flex size-6 items-center justify-center rounded-full text-muted-foreground hover:bg-card hover:text-foreground"
+                            >
+                                <X className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                            </button>
+                        </span>
+                    ) : null}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -708,7 +740,7 @@ export function TasksWorkspace({
                         >
                             <option value="">All Events &amp; General</option>
                             <option value="__general__">General / Event-Wide Only</option>
-                            {events.map((ev) => (
+                            {visibleEventOptions.map((ev) => (
                                 <option key={ev.id} value={ev.id}>
                                     {ev.title}
                                 </option>
@@ -716,7 +748,13 @@ export function TasksWorkspace({
                         </select>
                     </div>
 
-                    <div className="grid gap-3 md:grid-cols-6">
+                    <div
+                        className={`grid gap-3 ${
+                            scope === "all"
+                                ? "md:grid-cols-4 lg:grid-cols-7"
+                                : "md:grid-cols-3 lg:grid-cols-6"
+                        }`}
+                    >
                         <select
                             aria-label="Filter by committee"
                             value={committeeFilter}
@@ -727,6 +765,44 @@ export function TasksWorkspace({
                             {visibleCommitteeOptions.map((c) => (
                                 <option key={c.id} value={c.id}>
                                     {c.name}
+                                </option>
+                            ))}
+                        </select>
+
+                        <select
+                            aria-label="Filter by academic term"
+                            value={termFilter}
+                            onChange={(e) => {
+                                const nextTerm = e.target.value;
+                                const clearIncompatibleEvent = Boolean(
+                                    nextTerm &&
+                                        eventFilter &&
+                                        eventFilter !== "__general__" &&
+                                        !events.some(
+                                            (ev) =>
+                                                ev.id === eventFilter &&
+                                                ev.academicTermId === nextTerm,
+                                        ),
+                                );
+                                setTermFilter(nextTerm);
+                                if (clearIncompatibleEvent) {
+                                    setEventFilter("");
+                                    setCommitteeFilter("");
+                                }
+                                void fetchTasks({
+                                    targetPage: 1,
+                                    nextTerm,
+                                    ...(clearIncompatibleEvent
+                                        ? { nextEvent: "", nextCommittee: "" }
+                                        : {}),
+                                });
+                            }}
+                            className="min-h-11 rounded-md border border-border bg-card px-3 text-sm sm:min-h-10"
+                        >
+                            <option value="">All Terms</option>
+                            {terms.map((t) => (
+                                <option key={t.id} value={t.id}>
+                                    {t.code} ({t.status})
                                 </option>
                             ))}
                         </select>
@@ -745,21 +821,7 @@ export function TasksWorkspace({
                                     </option>
                                 ))}
                             </select>
-                        ) : (
-                            <select
-                                aria-label="Filter by academic term"
-                                value={termFilter}
-                                onChange={(e) => setTermFilter(e.target.value)}
-                                className="min-h-11 rounded-md border border-border bg-card px-3 text-sm sm:min-h-10"
-                            >
-                                <option value="">All Terms</option>
-                                {terms.map((t) => (
-                                    <option key={t.id} value={t.id}>
-                                        {t.code}
-                                    </option>
-                                ))}
-                            </select>
-                        )}
+                        ) : null}
 
                         <Input
                             aria-label="Due from date (PHT)"

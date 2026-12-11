@@ -19,6 +19,7 @@ import {
     manilaDayStartUtc,
     manilaNextDayStartUtc,
 } from "@/lib/admin/audit-logs";
+import { AuthorizationError } from "@/lib/auth/authorize";
 import {
     isUuidString,
     PROPOSAL_WORKSPACE_STATUSES,
@@ -77,9 +78,17 @@ export async function generateUniqueEventSlug(
     preferredTitleOrSlug: string,
     explicitSlug?: string,
 ): Promise<string> {
-    const base = explicitSlug
+    if (explicitSlug && isUuidString(explicitSlug.trim())) {
+        throw new AuthorizationError(
+            400,
+            "INVALID_EVENT_SLUG",
+            "Event slug cannot be formatted as a UUID.",
+        );
+    }
+    const rawBase = explicitSlug
         ? explicitSlug.trim().toLowerCase()
         : slugifyEventTitle(preferredTitleOrSlug);
+    const base = isUuidString(rawBase) ? `event-${rawBase}` : rawBase;
 
     const existing = await db
         .select({ slug: events.slug })
@@ -91,13 +100,16 @@ export async function generateUniqueEventSlug(
         return base;
     }
 
+    const suffixPrefix = base.slice(0, 210).replace(/-+$/g, "");
     for (let suffix = 2; suffix < 1000; suffix += 1) {
-        const candidate = `${base.slice(0, 210)}-${suffix}`;
-        if (!used.has(candidate)) {
+        const candidate = `${suffixPrefix}-${suffix}`;
+        if (!isUuidString(candidate) && !used.has(candidate)) {
             return candidate;
         }
     }
-    return `${base.slice(0, 200)}-${Date.now().toString(36)}`;
+    const fallbackPrefix = base.slice(0, 200).replace(/-+$/g, "");
+    const fallback = `${fallbackPrefix}-${Date.now().toString(36)}`;
+    return isUuidString(fallback) ? `event-${fallback}` : fallback;
 }
 
 export async function hasActiveTermOfficerAppointment(
@@ -297,7 +309,7 @@ export async function queryEventsList(
         .from(events)
         .innerJoin(academicTerms, eq(events.academicTermId, academicTerms.id))
         .where(whereClause)
-        .orderBy(desc(events.startAt), desc(events.createdAt))
+        .orderBy(desc(events.startAt), desc(events.createdAt), desc(events.id))
         .limit(query.limit)
         .offset(offset);
 

@@ -13,7 +13,7 @@ import {
 } from "./validation";
 
 describe("Events & Committees validation helpers", () => {
-    it("generates clean URL-safe slugs and strips HTML to plain text", () => {
+    it("generates clean URL-safe slugs, prevents UUID-shaped slugs, and strips HTML to plain text (R3-F04)", () => {
         expect(slugifyEventTitle("Tech Innovation Summit 2026!!")).toBe(
             "tech-innovation-summit-2026",
         );
@@ -23,6 +23,25 @@ describe("Events & Committees validation helpers", () => {
         );
         expect(isUuidString("11111111-2222-4333-8444-555555555555")).toBe(true);
         expect(isUuidString("tech-innovation-summit-2026")).toBe(false);
+
+        const uuidShapedTitle = "11111111-2222-4333-8444-555555555555";
+        const generatedFromUuid = slugifyEventTitle(uuidShapedTitle);
+        expect(isUuidString(generatedFromUuid)).toBe(false);
+        expect(generatedFromUuid).toBe(`event-${uuidShapedTitle}`);
+
+        const spacedUuidTitle = "AAAAAAAA BBBB 4CCC 8DDD EEEEEEEEEEEE";
+        const generatedFromSpacedUuid = slugifyEventTitle(spacedUuidTitle);
+        expect(isUuidString(generatedFromSpacedUuid)).toBe(false);
+        expect(generatedFromSpacedUuid).toBe("event-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+
+        const explicitUuidSlug = createEventSchema.safeParse({
+            title: "Explicit UUID Slug Blocked",
+            slug: "11111111-2222-4333-8444-555555555555",
+            descriptionHtml: "<p>Body</p>",
+            startAt: "2026-10-18T08:00:00+08:00",
+            endAt: "2026-10-18T17:00:00+08:00",
+        });
+        expect(explicitUuidSlug.success).toBe(false);
     });
 
     it("enforces createEventSchema date range, title length, and strict payload keys", () => {

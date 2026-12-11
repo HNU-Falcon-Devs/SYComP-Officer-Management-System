@@ -78,7 +78,10 @@ export function slugifyEventTitle(title: string): string {
         .replace(/^-+|-+$/g, "")
         .slice(0, 180)
         .replace(/-+$/g, "");
-    return base.length >= 2 ? base : "event-proposal";
+    if (base.length < 2) {
+        return "event-proposal";
+    }
+    return isUuidString(base) ? `event-${base}` : base;
 }
 
 export function stripHtmlToPlainText(html: string): string {
@@ -114,7 +117,8 @@ export const eventSlugSchema = z
     .toLowerCase()
     .min(2, "Slug must be at least 2 characters.")
     .max(220, "Slug must be at most 220 characters.")
-    .regex(SLUG_RE, "Slug must use lowercase letters, numbers, and single hyphens.");
+    .regex(SLUG_RE, "Slug must use lowercase letters, numbers, and single hyphens.")
+    .refine((value) => !isUuidString(value), "Event slug cannot be formatted as a UUID.");
 
 export const eventsListQuerySchema = z
     .object({

@@ -252,13 +252,15 @@ export function EventTasksTab({
                             limit: String(TASKS_DEFAULT_LIMIT),
                         }).toString()}`,
                     ),
-                    fetch(
-                        `${ROUTES.api.documents}?${new URLSearchParams({
-                            eventId,
-                            ...(academicTermId ? { academicTermId } : {}),
-                            limit: "100",
-                        }).toString()}`,
-                    ),
+                    academicTermId
+                        ? fetch(
+                              `${ROUTES.api.documents}?${new URLSearchParams({
+                                  eventId,
+                                  academicTermId,
+                                  limit: "100",
+                              }).toString()}`,
+                          )
+                        : Promise.resolve(null),
                 ]);
                 if (cancelled || seq !== requestSeqRef.current) return;
 
@@ -279,7 +281,9 @@ export function EventTasksTab({
                     applyEventSummary(tasksPayload.data.eventSummary);
                 }
 
-                if (docsRes.ok) {
+                if (!docsRes) {
+                    setEventDocs([]);
+                } else if (docsRes.ok) {
                     const docsPayload = (await docsRes.json()) as {
                         data?: {
                             items: Array<{
@@ -296,11 +300,11 @@ export function EventTasksTab({
                             docsPayload.data.items
                                 .filter(
                                     (d) =>
+                                        Boolean(academicTermId) &&
                                         d.event?.id === eventId &&
                                         !d.meeting &&
-                                        (!academicTermId ||
-                                            !d.academicTerm?.id ||
-                                            d.academicTerm.id === academicTermId),
+                                        Boolean(d.academicTerm?.id) &&
+                                        d.academicTerm?.id === academicTermId,
                                 )
                                 .map((d) => ({
                                     id: d.id,
