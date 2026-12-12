@@ -30,9 +30,7 @@ export function sanitizeProxyNext(pathname: string, search: string): string | nu
     return combined;
 }
 
-export type ProxyDecision =
-    | { action: "next" }
-    | { action: "redirect"; location: string };
+export type ProxyDecision = { action: "next" } | { action: "redirect"; location: string };
 
 export function evaluateProxyRequest(
     pathname: string,
@@ -71,5 +69,7 @@ export function proxy(request: NextRequest) {
 }
 
 export const config = {
-    matcher: ["/((?!api|_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)"],
+    matcher: [
+        "/((?!api|_next/static|_next/image|favicon\\.ico|sw\\.js|manifest\\.webmanifest|offline\\.html|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)",
+    ],
 };

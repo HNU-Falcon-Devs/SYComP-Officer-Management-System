@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { evaluateProxyRequest } from "./proxy";
+import { config, evaluateProxyRequest } from "./proxy";
 
 describe("Next.js 16 proxy route preflight", () => {
     it("redirects unauthenticated requests on protected routes to /login with sanitized next path", () => {
@@ -38,5 +38,33 @@ describe("Next.js 16 proxy route preflight", () => {
     it("allows protected routes through when session cookie is present (server authorize verifies DB)", () => {
         expect(evaluateProxyRequest("/portal/attendance", "", true)).toEqual({ action: "next" });
         expect(evaluateProxyRequest("/dashboard", "", true)).toEqual({ action: "next" });
+    });
+
+    it("excludes /sw.js, /manifest.webmanifest, /offline.html, and /favicon.ico in config.matcher", () => {
+        const matcherRegex = new RegExp(`^${config.matcher[0]}$`);
+
+        expect(matcherRegex.test("/sw.js")).toBe(false);
+        expect(matcherRegex.test("/manifest.webmanifest")).toBe(false);
+        expect(matcherRegex.test("/offline.html")).toBe(false);
+        expect(matcherRegex.test("/favicon.ico")).toBe(false);
+
+        expect(matcherRegex.test("/faviconXico")).toBe(true);
+        expect(matcherRegex.test("/portal")).toBe(true);
+        expect(matcherRegex.test("/dashboard")).toBe(true);
+        expect(matcherRegex.test("/admin")).toBe(true);
+    });
+
+    it("passes through PWA assets while still redirecting unauthenticated protected routes", () => {
+        expect(evaluateProxyRequest("/sw.js", "", false)).toEqual({ action: "next" });
+        expect(evaluateProxyRequest("/manifest.webmanifest", "", false)).toEqual({
+            action: "next",
+        });
+        expect(evaluateProxyRequest("/offline.html", "", false)).toEqual({ action: "next" });
+        expect(evaluateProxyRequest("/sw.js", "", true)).toEqual({ action: "next" });
+
+        expect(evaluateProxyRequest("/admin", "", false)).toEqual({
+            action: "redirect",
+            location: "/login?next=%2Fadmin",
+        });
     });
 });
