@@ -107,6 +107,7 @@ const NAV_GROUPS: readonly NavGroup[] = [
                 href: ROUTES.workspace.announcements,
                 icon: Megaphone,
                 roles: ALL_OPERATIONAL,
+                implementedInM2: true,
             },
         ],
     },
@@ -397,7 +398,7 @@ export function ShellB({ actor, activeTerm, children }: ShellBProps) {
             <div className="flex min-w-0 flex-1 flex-col">
                 <header className="sticky top-0 z-30 border-b border-border bg-card pt-[env(safe-area-inset-top)]">
                     <div className="flex h-14 items-center justify-between gap-3 px-4">
-                        <div className="flex items-center gap-2">
+                        <div className="flex min-w-0 items-center gap-2">
                             <Button
                                 variant="ghost"
                                 size="icon"
@@ -428,7 +429,7 @@ export function ShellB({ actor, activeTerm, children }: ShellBProps) {
                                     />
                                 )}
                             </Button>
-                            <span className="text-sm font-medium text-muted-foreground">
+                            <span className="truncate text-sm font-medium text-muted-foreground">
                                 {pathname === ROUTES.workspace.scanner
                                     ? "QR Scanner"
                                     : pathname === ROUTES.workspace.events ||
