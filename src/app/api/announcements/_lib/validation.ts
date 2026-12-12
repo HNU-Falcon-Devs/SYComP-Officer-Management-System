@@ -59,6 +59,8 @@ export interface AnnouncementDto {
     id: string;
     academicTermId: string;
     eventId: string | null;
+    eventTitle: string | null;
+    eventSlug: string | null;
     title: string;
     bodyHtml: string;
     audience: "ALL_MEMBERS" | "OFFICERS_ONLY";

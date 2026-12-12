@@ -106,7 +106,13 @@ export async function POST(request: Request) {
                     reason: auth.reason,
                     ipAddress: getClientIp(request),
                 });
-                return { ...created, termStatus: term.status, eventStatus: event?.status ?? null };
+                return {
+                    ...created,
+                    termStatus: term.status,
+                    eventStatus: event?.status ?? null,
+                    eventTitle: event?.title ?? null,
+                    eventSlug: event?.slug ?? null,
+                };
             },
         );
         return apiJson({ announcement: announcementDto(row) }, 201, {

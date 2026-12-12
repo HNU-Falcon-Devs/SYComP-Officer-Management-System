@@ -456,7 +456,10 @@ export function ShellB({ actor, activeTerm, children }: ShellBProps) {
                                                     ? "Audit Logs"
                                                     : pathname === ROUTES.admin.settings
                                                       ? "System Settings"
-                                                      : "Workspace"}
+                                                      : pathname === ROUTES.workspace.announcements ||
+                                                          pathname.startsWith(`${ROUTES.workspace.announcements}/`)
+                                                        ? "Announcements"
+                                                        : "Workspace"}
                             </span>
                         </div>
 

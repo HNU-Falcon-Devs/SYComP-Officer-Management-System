@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { formatAnnouncementDate } from "./_lib/presentation";
 import { FileEdit, Megaphone, Pin, Plus, Users } from "lucide-react";
 import { getDb } from "@/db";
 import { requireServerAuth } from "@/lib/auth/server";
@@ -32,7 +33,10 @@ export default async function AnnouncementsPage({
                     New draft
                 </Link>
             </div>
-            <form className="flex flex-wrap items-end gap-3 rounded-lg border border-border bg-card p-4">
+            <form
+                key={`${query.status}:${query.audience ?? ""}`}
+                className="flex flex-wrap items-end gap-3 rounded-lg border border-border bg-card p-4"
+            >
                 <div className="flex flex-col gap-1.5">
                     <label htmlFor="status" className="text-xs font-medium">
                         Status
@@ -107,7 +111,7 @@ export default async function AnnouncementsPage({
                                             {item.title}
                                         </h2>
                                         <p className="mt-1 font-mono text-xs text-muted-foreground">
-                                            {(item.publishedAt ?? item.createdAt).slice(0, 10)}
+                                            {formatAnnouncementDate(item.publishedAt ?? item.createdAt)}
                                         </p>
                                     </div>
                                     <div className="flex flex-wrap gap-2">

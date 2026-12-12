@@ -775,6 +775,63 @@ describe.skipIf(!directUrl)("announcement governance on disposable PostgreSQL", 
         });
     });
 
+    it("returns linked event context only on authorized announcement surfaces", async () => {
+        const event = await makeEvent();
+        const created = await create(officer, { eventId: event.id });
+        expect(created.status).toBe(201);
+        const item = (await created.json()).data.announcement;
+        expect(item).toMatchObject({ eventTitle: event.title, eventSlug: event.slug });
+        const id = item.id as string;
+        jar.token = executive.token;
+        const response = await detail(request(), { params: Promise.resolve({ id }) });
+        expect((await response.json()).data.announcement).toMatchObject({
+            eventTitle: event.title,
+            eventSlug: event.slug,
+        });
+        const html = renderToStaticMarkup(
+            await AnnouncementPage({ params: Promise.resolve({ id }) }),
+        );
+        expect(html).toContain(event.title);
+        expect(html).toContain(`/events/${event.slug}`);
+        const edited = await patch(id, "EDIT", officer, {
+            title: "Linked edit",
+            bodyHtml: "<p>Notice</p>",
+            audience: "OFFICERS_ONLY",
+        });
+        expect(edited.status).toBe(200);
+        expect((await edited.json()).data.announcement).toMatchObject({
+            eventTitle: event.title,
+            eventSlug: event.slug,
+        });
+        jar.token = other.token;
+        expect((await detail(request(), { params: Promise.resolve({ id }) })).status).toBe(404);
+        jar.token = member.token;
+        expect((await detail(request(), { params: Promise.resolve({ id }) })).status).toBe(403);
+        expect(renderToStaticMarkup(await PortalAnnouncementsPage())).not.toContain(event.slug);
+    });
+
+    it("withholds draft event metadata even when the notice itself is visible", async () => {
+        const event = await makeEvent();
+        const created = await create(other, { eventId: event.id });
+        const { id } = (await created.json()).data.announcement;
+        await conn.db.update(events).set({ status: "DRAFT" }).where(eq(events.id, event.id));
+        jar.token = other.token;
+        const response = await detail(request(), { params: Promise.resolve({ id }) });
+        expect((await response.json()).data.announcement).toMatchObject({
+            eventTitle: null,
+            eventSlug: null,
+        });
+        const list = await GET(request("GET", undefined, "/api/announcements?status=DRAFT"));
+        expect((await list.json()).data.items).toContainEqual(
+            expect.objectContaining({ id, eventTitle: null, eventSlug: null }),
+        );
+        const html = renderToStaticMarkup(
+            await AnnouncementPage({ params: Promise.resolve({ id }) }),
+        );
+        expect(html).not.toContain(event.title);
+        expect(html).not.toContain(event.slug);
+    });
+
     it("requires a published linked event only when a notice becomes public", async () => {
         const event = await makeEvent();
         const publicId = await linkedDraft(event.id);

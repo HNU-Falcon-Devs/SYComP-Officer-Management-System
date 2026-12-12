@@ -1,6 +1,8 @@
 "use client";
 
 import Link from "next/link";
+import { formatAnnouncementDate } from "../_lib/presentation";
+import { readAnnouncementResponse } from "../_lib/mutation-response";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Archive, ArrowLeft, FileEdit, Globe, Pin, Save, ShieldAlert, Users } from "lucide-react";
@@ -51,8 +53,6 @@ export function AnnouncementEditor({
         (row?.status === "DRAFT"
             ? row.authoredBy === actorId
             : row?.status === "PUBLISHED" && executive);
-    const dirty =
-        row && (title !== row.title || bodyHtml !== row.bodyHtml || audience !== row.audience);
     const disabled = busy || !online;
 
     useEffect(() => {
@@ -65,38 +65,6 @@ export function AnnouncementEditor({
             window.removeEventListener("offline", update);
         };
     }, []);
-
-    // The shared modal supplies the presentation; keep keyboard focus inside this instance.
-    useEffect(() => {
-        if (!pending) return;
-        const previous = document.activeElement as HTMLElement | null;
-        const modal = document.querySelector<HTMLElement>('[role="dialog"]');
-        const controls = () =>
-            Array.from(
-                modal?.querySelectorAll<HTMLElement>(
-                    "button:not(:disabled), textarea:not(:disabled)",
-                ) ?? [],
-            );
-        controls()[0]?.focus();
-        const trap = (event: KeyboardEvent) => {
-            if (event.key !== "Tab") return;
-            const items = controls();
-            const first = items[0];
-            const last = items[items.length - 1];
-            if (event.shiftKey && document.activeElement === first) {
-                event.preventDefault();
-                last?.focus();
-            } else if (!event.shiftKey && document.activeElement === last) {
-                event.preventDefault();
-                first?.focus();
-            }
-        };
-        document.addEventListener("keydown", trap);
-        return () => {
-            document.removeEventListener("keydown", trap);
-            previous?.focus();
-        };
-    }, [pending]);
 
     async function mutate(action: Action, reason?: string) {
         if (inFlight.current || !navigator.onLine || readOnly) return;
@@ -125,19 +93,12 @@ export function AnnouncementEditor({
                     }),
                 },
             );
-            const result = await response.json();
-            if (!response.ok) {
-                const issues = result.error?.details?.issues as { message: string }[] | undefined;
-                setError({
-                    code: result.error?.code,
-                    message:
-                        issues?.map((issue) => issue.message).join(" ") ||
-                        result.error?.message ||
-                        "Announcement could not be saved. Try again.",
-                });
+            const result = await readAnnouncementResponse(response, row?.id);
+            if (!result.ok) {
+                setError(result.error);
                 return;
             }
-            const saved = result.data.announcement as AnnouncementDto;
+            const saved = result.announcement;
             setRow(saved);
             setTitle(saved.title);
             setBodyHtml(saved.bodyHtml);
@@ -151,12 +112,9 @@ export function AnnouncementEditor({
                     : "Announcement updated.",
             );
             if (action === "CREATE") router.replace(`/announcements/${saved.id}`);
-            router.refresh();
-        } catch (cause) {
-            setError({
-                message:
-                    cause instanceof Error ? cause.message : "Check your connection and try again.",
-            });
+            else router.refresh();
+        } catch {
+            setError({ message: "Check your connection and try again." });
         } finally {
             inFlight.current = false;
             setBusy(false);
@@ -165,6 +123,7 @@ export function AnnouncementEditor({
 
     function requestAction(action: Action) {
         setError(null);
+        if (action !== "ARCHIVE") setArchiveConfirm(false);
         if (userRole === "SUPER_ADMIN") setPending(action);
         else if (action === "ARCHIVE") setArchiveConfirm(true);
         else void mutate(action);
@@ -233,9 +192,20 @@ export function AnnouncementEditor({
                         </Badge>
                     ) : null}
                 </div>
+                {row?.eventTitle && row.eventSlug ? (
+                    <p className="break-words text-sm text-muted-foreground">
+                        Associated event:{" "}
+                        <Link
+                            href={`/events/${encodeURIComponent(row.eventSlug)}`}
+                            className="font-medium text-foreground underline underline-offset-4"
+                        >
+                            {row.eventTitle}
+                        </Link>
+                    </p>
+                ) : null}
                 {row?.publishedAt ? (
                     <p className="font-mono text-xs text-muted-foreground">
-                        Published {row.publishedAt}
+                        Published {formatAnnouncementDate(row.publishedAt, true)}
                     </p>
                 ) : null}
             </header>
@@ -254,6 +224,10 @@ export function AnnouncementEditor({
                             >
                                 Reload and discard unsaved changes
                             </button>
+                        ) : error.code === "ANNOUNCEMENT_RESPONSE_UNVERIFIED" ? (
+                            editing ? (
+                                "Your current edits are retained here."
+                            ) : null
                         ) : editing ? (
                             "Your unsaved changes are kept here. Correct the content and save again."
                         ) : null}
@@ -412,17 +386,17 @@ export function AnnouncementEditor({
                         <Button
                             variant="secondary"
                             disabled={disabled}
-                            onClick={() => setEditing(true)}
+                            onClick={() => {
+                                setArchiveConfirm(false);
+                                setEditing(true);
+                            }}
                         >
                             <FileEdit className="size-4" aria-hidden="true" />
                             Edit {row.status === "DRAFT" ? "draft" : "published content"}
                         </Button>
                     ) : null}
                     {executive && row.status === "DRAFT" ? (
-                        <Button
-                            disabled={disabled || Boolean(dirty)}
-                            onClick={() => requestAction("PUBLISH")}
-                        >
+                        <Button disabled={disabled} onClick={() => requestAction("PUBLISH")}>
                             <Globe className="size-4" aria-hidden="true" />
                             Publish announcement
                         </Button>
@@ -439,6 +413,7 @@ export function AnnouncementEditor({
                             </Button>
                             <Button
                                 variant="destructive"
+                                className="dark:text-background dark:hover:bg-destructive"
                                 disabled={disabled}
                                 onClick={() => requestAction("ARCHIVE")}
                             >
@@ -449,7 +424,7 @@ export function AnnouncementEditor({
                     ) : null}
                 </div>
             ) : null}
-            {archiveConfirm ? (
+            {archiveConfirm && !editing ? (
                 <div
                     role="alert"
                     className="flex flex-col gap-3 rounded-lg border border-warning/30 bg-warning/10 p-4"
@@ -461,6 +436,7 @@ export function AnnouncementEditor({
                     <div className="flex flex-wrap gap-2">
                         <Button
                             variant="destructive"
+                            className="dark:text-background dark:hover:bg-destructive"
                             disabled={disabled}
                             onClick={() => void mutate("ARCHIVE")}
                         >

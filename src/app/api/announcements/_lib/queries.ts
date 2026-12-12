@@ -39,6 +39,8 @@ export function announcementMutationVisibility(actor: SessionActorDto, action: s
 type AnnouncementWithScope = typeof announcements.$inferSelect & {
     termStatus?: (typeof academicTerms.$inferSelect)["status"];
     eventStatus?: (typeof events.$inferSelect)["status"] | null;
+    eventTitle?: string | null;
+    eventSlug?: string | null;
 };
 
 export function announcementAuditState(
@@ -61,7 +63,8 @@ export function announcementAuditState(
 }
 
 export function announcementDto(row: AnnouncementWithScope): AnnouncementDto {
-    const { termStatus, eventStatus, ...announcement } = row;
+    const { termStatus, eventStatus, eventTitle, eventSlug, ...announcement } = row;
+    const showEvent = Boolean(row.eventId && eventStatus && eventStatus !== "DRAFT");
     const readOnlyReason =
         row.status === "ARCHIVED"
             ? "Archived announcements are permanent read-only records."
@@ -72,6 +75,8 @@ export function announcementDto(row: AnnouncementWithScope): AnnouncementDto {
                 : null;
     return {
         ...announcement,
+        eventTitle: showEvent ? (eventTitle ?? null) : null,
+        eventSlug: showEvent ? (eventSlug ?? null) : null,
         readOnlyReason,
         createdAt: row.createdAt.toISOString(),
         updatedAt: row.updatedAt.toISOString(),
@@ -95,6 +100,8 @@ export async function queryAnnouncements(
                 ...getTableColumns(announcements),
                 termStatus: academicTerms.status,
                 eventStatus: events.status,
+                eventTitle: events.title,
+                eventSlug: events.slug,
             })
             .from(announcements)
             .innerJoin(academicTerms, eq(academicTerms.id, announcements.academicTermId))
@@ -122,6 +129,8 @@ export async function loadAnnouncement(db: DbExecutor, actor: SessionActorDto, i
             ...getTableColumns(announcements),
             termStatus: academicTerms.status,
             eventStatus: events.status,
+            eventTitle: events.title,
+            eventSlug: events.slug,
         })
         .from(announcements)
         .innerJoin(academicTerms, eq(academicTerms.id, announcements.academicTermId))

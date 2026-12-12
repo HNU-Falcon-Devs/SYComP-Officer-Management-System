@@ -236,7 +236,13 @@ export async function PATCH(request: Request, context: Context) {
                     breakGlass: auth.isBreakGlass,
                     ipAddress: getClientIp(request),
                 });
-                return { ...result, termStatus: term?.status, eventStatus: event?.status ?? null };
+                return {
+                    ...result,
+                    termStatus: term?.status,
+                    eventStatus: event?.status ?? null,
+                    eventTitle: event?.title ?? null,
+                    eventSlug: event?.slug ?? null,
+                };
             },
         );
         return apiJson({ announcement: announcementDto(updated) }, 200, {
