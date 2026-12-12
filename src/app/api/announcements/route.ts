@@ -10,7 +10,7 @@ import {
     getServerSession,
 } from "@/lib/auth/server";
 import { runAuthorizedTransaction } from "@/lib/auth/tx-guards";
-import { announcementDto, queryAnnouncements } from "./_lib/queries";
+import { announcementAuditState, announcementDto, queryAnnouncements } from "./_lib/queries";
 import { announcementListSchema, createAnnouncementSchema } from "./_lib/validation";
 
 export async function GET(request: Request) {
@@ -91,17 +91,22 @@ export async function POST(request: Request) {
                     action: "ANNOUNCEMENT_DRAFT_CREATED",
                     entityType: "announcement",
                     entityId: created.id,
-                    afterState: {
-                        status: created.status,
-                        audience: created.audience,
-                        academicTermId: term.id,
-                        eventId: created.eventId,
-                    },
+                    afterState: announcementAuditState(created, [
+                        "academicTermId",
+                        "eventId",
+                        "title",
+                        "bodyHtml",
+                        "audience",
+                        "status",
+                        "authoredBy",
+                        "createdAt",
+                        "updatedAt",
+                    ]),
                     breakGlass: auth.isBreakGlass,
                     reason: auth.reason,
                     ipAddress: getClientIp(request),
                 });
-                return created;
+                return { ...created, termStatus: term.status, eventStatus: event?.status ?? null };
             },
         );
         return apiJson({ announcement: announcementDto(row) }, 201, {

@@ -45,10 +45,12 @@ export function AnnouncementEditor({
     const [pending, setPending] = useState<Action | null>(null);
     const [archiveConfirm, setArchiveConfirm] = useState(false);
     const executive = userRole === "EXECUTIVE" || userRole === "SUPER_ADMIN";
+    const readOnly = Boolean(row?.readOnlyReason);
     const canEdit =
-        row?.status === "DRAFT"
+        !readOnly &&
+        (row?.status === "DRAFT"
             ? row.authoredBy === actorId
-            : row?.status === "PUBLISHED" && executive;
+            : row?.status === "PUBLISHED" && executive);
     const dirty =
         row && (title !== row.title || bodyHtml !== row.bodyHtml || audience !== row.audience);
     const disabled = busy || !online;
@@ -97,7 +99,7 @@ export function AnnouncementEditor({
     }, [pending]);
 
     async function mutate(action: Action, reason?: string) {
-        if (inFlight.current || !navigator.onLine) return;
+        if (inFlight.current || !navigator.onLine || readOnly) return;
         inFlight.current = true;
         setBusy(true);
         setError(null);
@@ -264,7 +266,7 @@ export function AnnouncementEditor({
                     </p>
                 ) : null}
             </div>
-            {editing ? (
+            {editing && !readOnly ? (
                 <form
                     onSubmit={save}
                     className="flex flex-col gap-5 rounded-lg border border-border bg-card p-4 sm:p-5"
@@ -396,17 +398,15 @@ export function AnnouncementEditor({
                     />
                 </article>
             )}
-            {row?.status === "ARCHIVED" ? (
-                <p className="text-sm text-muted-foreground">
-                    Archived announcements are permanent read-only records.
-                </p>
+            {row?.readOnlyReason ? (
+                <p className="text-sm text-muted-foreground">{row.readOnlyReason}</p>
             ) : null}
-            {row?.status === "DRAFT" && !canEdit ? (
+            {row?.status === "DRAFT" && !canEdit && !readOnly ? (
                 <p className="text-sm text-muted-foreground">
                     Only this draft’s author may edit its content. You can review it for publishing.
                 </p>
             ) : null}
-            {row && !editing && row.status !== "ARCHIVED" ? (
+            {row && !editing && !readOnly ? (
                 <div className="flex flex-wrap gap-2">
                     {canEdit ? (
                         <Button

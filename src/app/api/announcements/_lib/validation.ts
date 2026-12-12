@@ -55,6 +55,7 @@ export type AnnouncementListQuery = z.infer<typeof announcementListSchema>;
 export type AnnouncementUpdate = z.infer<typeof updateAnnouncementSchema>;
 
 export interface AnnouncementDto {
+    readOnlyReason: string | null;
     id: string;
     academicTermId: string;
     eventId: string | null;

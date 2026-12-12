@@ -12,7 +12,12 @@ import {
     getServerSession,
 } from "@/lib/auth/server";
 import { runAuthorizedTransaction } from "@/lib/auth/tx-guards";
-import { announcementDto, announcementMutationVisibility, loadAnnouncement } from "../_lib/queries";
+import {
+    announcementAuditState,
+    announcementDto,
+    announcementMutationVisibility,
+    loadAnnouncement,
+} from "../_lib/queries";
 import { announcementIdSchema, updateAnnouncementSchema } from "../_lib/validation";
 
 type Context = { params: Promise<{ id: string }> };
@@ -153,6 +158,19 @@ export async function PATCH(request: Request, context: Context) {
                         "The associated event must be approved or published.",
                     );
                 }
+                const publishingPublicNotice =
+                    (input.action === "PUBLISH" && row.audience === "ALL_MEMBERS") ||
+                    (input.action === "EDIT" &&
+                        row.status === "PUBLISHED" &&
+                        row.audience === "OFFICERS_ONLY" &&
+                        input.audience === "ALL_MEMBERS");
+                if (publishingPublicNotice && event && event.status !== "PUBLISHED") {
+                    throw new AuthorizationError(
+                        409,
+                        "EVENT_NOT_PUBLISHED",
+                        "Publish the associated event before making this announcement visible to all members.",
+                    );
+                }
                 const now = new Date(Math.max(Date.now(), row.updatedAt.getTime() + 1));
                 const changes: Partial<typeof announcements.$inferInsert> = { updatedAt: now };
                 let action: string;
@@ -204,32 +222,21 @@ export async function PATCH(request: Request, context: Context) {
                         ),
                     )
                     .returning();
+                const changedFields = Object.keys(changes).filter(
+                    (key) => row[key as keyof typeof row] !== result[key as keyof typeof result],
+                );
                 await writeAuditLog(tx, {
                     actorId: lockedActor.id,
                     action,
                     entityType: "announcement",
                     entityId: id,
-                    beforeState: {
-                        title: row.title,
-                        bodyHtml: row.bodyHtml,
-                        audience: row.audience,
-                        status: row.status,
-                        isPinned: row.isPinned,
-                    },
-                    afterState: {
-                        title: result.title,
-                        bodyHtml: result.bodyHtml,
-                        audience: result.audience,
-                        status: result.status,
-                        isPinned: result.isPinned,
-                        publishedBy: result.publishedBy,
-                        publishedAt: result.publishedAt,
-                    },
+                    beforeState: announcementAuditState(row, changedFields),
+                    afterState: announcementAuditState(result, changedFields),
                     reason: auth.reason,
                     breakGlass: auth.isBreakGlass,
                     ipAddress: getClientIp(request),
                 });
-                return result;
+                return { ...result, termStatus: term?.status, eventStatus: event?.status ?? null };
             },
         );
         return apiJson({ announcement: announcementDto(updated) }, 200, {

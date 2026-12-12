@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { renderToStaticMarkup } from "react-dom/server";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import * as database from "@/db";
-import { academicTerms, announcements, auditLogs, events, users } from "@/db/schema";
+import { academicTerms, announcements, auditLogs, events, userSessions, users } from "@/db/schema";
 import * as audit from "@/lib/audit";
+import * as server from "@/lib/auth/server";
+import * as txGuards from "@/lib/auth/tx-guards";
+import { loadPortalHomeData } from "@/app/(portal)/portal/_lib/queries";
 import { createSession } from "@/lib/auth/session";
 import type { SystemRole } from "@/config/permissions";
 import { toSessionActorDto } from "@/lib/auth/dto";
@@ -16,6 +19,7 @@ vi.mock("next/headers", () => ({
     cookies: async () => ({ get: () => (jar.token ? { value: jar.token } : undefined) }),
 }));
 vi.mock("next/navigation", () => ({
+    useRouter: () => ({ replace: vi.fn(), refresh: vi.fn() }),
     redirect: (path: string) => {
         throw new Error(`REDIRECT:${path}`);
     },
@@ -34,6 +38,7 @@ describe.skipIf(!directUrl)("announcement governance on disposable PostgreSQL", 
     let admin: database.DbConnection;
     let conn: database.DbConnection;
     let databaseName: string;
+    let databaseUrl: string;
     let termId: string;
     let officer: Awaited<ReturnType<typeof makeUser>>;
     let other: Awaited<ReturnType<typeof makeUser>>;
@@ -112,7 +117,8 @@ describe.skipIf(!directUrl)("announcement governance on disposable PostgreSQL", 
         await admin.client.unsafe(`CREATE DATABASE "${databaseName}"`);
         const url = new URL(directUrl!);
         url.pathname = `/${databaseName}`;
-        conn = database.createDb(url.toString(), { max: 4 });
+        databaseUrl = url.toString();
+        conn = database.createDb(databaseUrl, { max: 4 });
         await migrate(conn.db, { migrationsFolder: "./drizzle" });
         vi.spyOn(database, "getDb").mockReturnValue(conn.db);
         [officer, other, executive, member, superAdmin] = await Promise.all([
@@ -196,6 +202,7 @@ describe.skipIf(!directUrl)("announcement governance on disposable PostgreSQL", 
         expect((await patch(draftId, "EDIT", officer, fields)).status).toBe(200);
         expect((await patch(draftId, "EDIT", other, fields)).status).toBe(404);
         expect((await row(draftId)).title).toBe(fields.title);
+        expect((await row(draftId)).authoredBy).toBe(officer.user.id);
     });
     it("denies Members all manager routes before body parsing", async () => {
         jar.token = member.token;
@@ -440,6 +447,7 @@ describe.skipIf(!directUrl)("announcement governance on disposable PostgreSQL", 
         { audience: "EVERYONE" },
         { academicTermId: "invalid" },
         { eventId: "invalid" },
+        { authoredBy: randomUUID() },
         { publishedBy: randomUUID() },
         { publishedAt: new Date().toISOString() },
         { status: "PUBLISHED" },
@@ -574,4 +582,584 @@ describe.skipIf(!directUrl)("announcement governance on disposable PostgreSQL", 
         jar.token = held.token;
         expect((await GET(request())).status).toBe(403);
     });
+    async function makeEvent(status: "APPROVED" | "PUBLISHED" = "APPROVED") {
+        const [event] = await conn.db
+            .insert(events)
+            .values({
+                academicTermId: termId,
+                title: "Publication fixture",
+                slug: randomUUID(),
+                descriptionHtml: "<p>Event</p>",
+                startAt: new Date(),
+                endAt: new Date(),
+                status,
+                createdBy: officer.user.id,
+                ...(status === "PUBLISHED"
+                    ? {
+                          publishedBy: executive.user.id,
+                          publishedAt: new Date(),
+                          venue: "Synthetic venue",
+                          publicSummary: "Synthetic summary",
+                      }
+                    : {}),
+            })
+            .returning();
+        return event;
+    }
+    async function linkedDraft(eventId: string, audience = "ALL_MEMBERS") {
+        const response = await create(officer, { eventId, audience });
+        expect(response.status).toBe(201);
+        return (await response.json()).data.announcement.id as string;
+    }
+
+    // Use the existing WP02 row-lock observation pattern to order competing commits.
+    async function behindGovernanceChange(
+        change: (tx: database.DbTransaction) => Promise<unknown>,
+        invoke: () => Promise<Response>,
+    ) {
+        const locker = database.createDb(databaseUrl, { max: 1 });
+        let pending: Promise<Response> | undefined;
+        let settled = false;
+        try {
+            const [{ pid }] = await locker.client<
+                { pid: number }[]
+            >`SELECT pg_backend_pid() AS pid`;
+            await locker.db.transaction(async (tx) => {
+                await tx.execute(sql`SET LOCAL statement_timeout = '10s'`);
+                await change(tx);
+                pending = invoke().finally(() => {
+                    settled = true;
+                });
+                const deadline = Date.now() + 5_000;
+                while (Date.now() < deadline && !settled) {
+                    const [result] = await conn.client<{ blocked: boolean }[]>`
+                        SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                            WHERE ${pid}::int = ANY(pg_blocking_pids(pid))) AS blocked
+                    `;
+                    if (result.blocked) return;
+                    await new Promise((resolve) => setTimeout(resolve, 10));
+                }
+                throw new Error("Expected governance row-lock serialization was not observed.");
+            });
+            return await pending!;
+        } finally {
+            await pending;
+            await locker.client.end();
+        }
+    }
+
+    it("keeps persisted audit snapshots metadata-only across draft, publication and override writes", async () => {
+        for (const who of [officer, superAdmin]) {
+            const override = who === superAdmin ? bg : {};
+            const originalTitle = `Synthetic confidential headline ${randomUUID()}`;
+            const originalBody = `Synthetic confidential body ${randomUUID()}`;
+            const editedTitle = `Synthetic revised headline ${randomUUID()}`;
+            const editedBody = `Synthetic revised body ${randomUUID()}`;
+            const created = await create(who, {
+                title: originalTitle,
+                bodyHtml: `<p>${originalBody}</p>`,
+                ...override,
+            });
+            expect(created.status).toBe(201);
+            const id = (await created.json()).data.announcement.id;
+            expect((await row(id)).authoredBy).toBe(who.user.id);
+            expect(
+                (
+                    await patch(id, "EDIT", who, {
+                        title: editedTitle,
+                        bodyHtml: `<p>${editedBody}</p>`,
+                        audience: "OFFICERS_ONLY",
+                        ...override,
+                    })
+                ).status,
+            ).toBe(200);
+            expect(
+                (await patch(id, "PUBLISH", who === officer ? executive : superAdmin, override))
+                    .status,
+            ).toBe(200);
+            const logs = await conn.db.select().from(auditLogs).where(eq(auditLogs.entityId, id));
+            expect(logs).toHaveLength(3);
+            const persisted = JSON.stringify(logs);
+            for (const content of [originalTitle, originalBody, editedTitle, editedBody])
+                expect(persisted).not.toContain(content);
+            for (const log of logs) {
+                expect(log.actorId).toBeTruthy();
+                expect(log.entityType).toBe("announcement");
+                expect(log.afterState).toMatchObject({
+                    authoredBy: who.user.id,
+                    academicTermId: termId,
+                });
+                for (const state of [log.beforeState, log.afterState]) {
+                    if (!state) continue;
+                    expect(state).not.toHaveProperty("title");
+                    expect(state).not.toHaveProperty("bodyHtml");
+                    expect(state).toHaveProperty("changedFields");
+                    expect(state).toHaveProperty("updatedAt");
+                }
+                if (who === superAdmin) expect(log.afterState).toMatchObject({ break_glass: true });
+            }
+            expect(
+                logs.find((entry) => entry.action === "ANNOUNCEMENT_DRAFT_UPDATED")?.afterState,
+            ).toMatchObject({
+                changedFields: expect.arrayContaining(["title", "bodyHtml", "audience"]),
+            });
+            expect(
+                logs.find((entry) => entry.action === "ANNOUNCEMENT_PUBLISHED")?.afterState,
+            ).toMatchObject({
+                publishedBy: who === officer ? executive.user.id : superAdmin.user.id,
+                publishedAt: expect.any(String),
+            });
+        }
+    });
+
+    it("sanitizes EDIT and retains original publication attribution after audience changes and archive", async () => {
+        const id = await freshDraft();
+        expect(
+            (
+                await patch(id, "EDIT", officer, {
+                    title: "Sanitized revision",
+                    bodyHtml:
+                        '<p onclick="bad()">Edited<script>bad()</script><a href="javascript:bad()">link</a></p>',
+                    audience: "ALL_MEMBERS",
+                })
+            ).status,
+        ).toBe(200);
+        const draft = await row(id);
+        expect(draft.bodyHtml).not.toMatch(/script|onclick|javascript:/);
+        expect(draft.authoredBy).toBe(officer.user.id);
+        expect((await patch(id, "PUBLISH")).status).toBe(200);
+        const publication = await row(id);
+        expect(publication.publishedBy).toBe(executive.user.id);
+        expect(publication.publishedAt).toBeInstanceOf(Date);
+        for (const [who, audience] of [
+            [executive, "OFFICERS_ONLY"],
+            [superAdmin, "ALL_MEMBERS"],
+        ] as const) {
+            expect(
+                (
+                    await patch(id, "EDIT", who, {
+                        title: "Audience correction",
+                        bodyHtml: "<p>Official copy</p>",
+                        audience,
+                        ...(who === superAdmin ? bg : {}),
+                    })
+                ).status,
+            ).toBe(200);
+            const changed = await row(id);
+            expect(changed.publishedBy).toBe(publication.publishedBy);
+            expect(changed.publishedAt).toEqual(publication.publishedAt);
+            const [log] = await conn.db
+                .select()
+                .from(auditLogs)
+                .where(
+                    and(
+                        eq(auditLogs.entityId, id),
+                        eq(auditLogs.actorId, who.user.id),
+                        eq(auditLogs.action, "ANNOUNCEMENT_CONTENT_UPDATED"),
+                    ),
+                );
+            expect(log.beforeState).toMatchObject({
+                audience: audience === "ALL_MEMBERS" ? "OFFICERS_ONLY" : "ALL_MEMBERS",
+            });
+            expect(log.afterState).toMatchObject({
+                audience,
+                changedFields: expect.arrayContaining(["audience"]),
+            });
+        }
+        expect((await patch(id, "ARCHIVE")).status).toBe(200);
+        expect(await row(id)).toMatchObject({
+            authoredBy: officer.user.id,
+            publishedBy: publication.publishedBy,
+            publishedAt: publication.publishedAt,
+            status: "ARCHIVED",
+        });
+    });
+
+    it("requires a published linked event only when a notice becomes public", async () => {
+        const event = await makeEvent();
+        const publicId = await linkedDraft(event.id);
+        const internalId = await linkedDraft(event.id, "OFFICERS_ONLY");
+        expect((await patch(publicId, "PUBLISH")).status).toBe(409);
+        expect((await patch(publicId, "PUBLISH", superAdmin, bg)).status).toBe(409);
+        expect((await patch(internalId, "PUBLISH")).status).toBe(200);
+        const content = {
+            title: "Public correction",
+            bodyHtml: "<p>Official copy</p>",
+            audience: "ALL_MEMBERS",
+        };
+        const before = await row(internalId);
+        for (const [who, extra] of [
+            [executive, {}],
+            [superAdmin, bg],
+        ] as const) {
+            expect((await patch(internalId, "EDIT", who, { ...content, ...extra })).status).toBe(
+                409,
+            );
+            expect(await row(internalId)).toEqual(before);
+        }
+        await conn.db
+            .update(events)
+            .set({
+                status: "PUBLISHED",
+                publishedBy: executive.user.id,
+                publishedAt: new Date(),
+                venue: "Synthetic venue",
+                publicSummary: "Synthetic summary",
+            })
+            .where(eq(events.id, event.id));
+        expect((await patch(publicId, "PUBLISH")).status).toBe(200);
+        expect((await patch(internalId, "EDIT", superAdmin, { ...content, ...bg })).status).toBe(
+            200,
+        );
+        expect((await row(internalId)).publishedAt).toEqual(before.publishedAt);
+        expect((await patch(internalId, "PIN")).status).toBe(200);
+        await conn.db.update(events).set({ status: "APPROVED" }).where(eq(events.id, event.id));
+        jar.token = member.token;
+        const html = renderToStaticMarkup(await PortalAnnouncementsPage());
+        expect(html).toContain("Public correction");
+        expect(
+            (await loadPortalHomeData(conn.db, member.user.id)).recentNotices.map(
+                (notice) => notice.id,
+            ),
+        ).toContain(internalId);
+        expect((await row(publicId)).status).toBe("PUBLISHED");
+        expect((await patch(internalId, "EDIT", executive, content)).status).toBe(200);
+        expect((await patch(internalId, "UNPIN")).status).toBe(200);
+    });
+
+    it("checks the linked event's committed publication state after waiting for its lock", async () => {
+        const event = await makeEvent("PUBLISHED");
+        const id = await linkedDraft(event.id);
+        const before = await row(id);
+        const response = await behindGovernanceChange(
+            (tx) => tx.update(events).set({ status: "APPROVED" }).where(eq(events.id, event.id)),
+            () => patch(id, "PUBLISH"),
+        );
+        expect(response.status).toBe(409);
+        expect((await response.json()).error.code).toBe("EVENT_NOT_PUBLISHED");
+        expect(await row(id)).toEqual(before);
+    });
+
+    it("excludes archived public notices from both Member Portal surfaces", async () => {
+        const id = await freshDraft();
+        const title = `Archive exclusion ${randomUUID()}`;
+        await patch(id, "EDIT", officer, {
+            title,
+            bodyHtml: "<p>Notice</p>",
+            audience: "ALL_MEMBERS",
+        });
+        await patch(id, "PUBLISH");
+        await patch(id, "PIN");
+        jar.token = member.token;
+        expect(renderToStaticMarkup(await PortalAnnouncementsPage())).toContain(title);
+        expect(
+            (await loadPortalHomeData(conn.db, member.user.id)).recentNotices.map(
+                (notice) => notice.id,
+            ),
+        ).toContain(id);
+        await patch(id, "ARCHIVE");
+        jar.token = member.token;
+        expect(renderToStaticMarkup(await PortalAnnouncementsPage())).not.toContain(title);
+        expect(
+            (await loadPortalHomeData(conn.db, member.user.id)).recentNotices.map(
+                (notice) => notice.id,
+            ),
+        ).not.toContain(id);
+    });
+
+    it.each(["CLOSED", "COMPLETED", "REJECTED"] as const)(
+        "derives read-only controls and denies mutations for %s resources",
+        async (status) => {
+            const event = await makeEvent("PUBLISHED");
+            const id = await linkedDraft(event.id);
+            await patch(id, "PUBLISH");
+            let closedId: string | undefined;
+            if (status === "CLOSED") {
+                const [term] = await conn.db
+                    .insert(academicTerms)
+                    .values({
+                        code: randomUUID(),
+                        name: "Synthetic closed term",
+                        status: "CLOSED",
+                        closedAt: new Date(),
+                        startDate: "2025-01-01",
+                        endDate: "2025-12-31",
+                        createdBy: executive.user.id,
+                    })
+                    .returning();
+                closedId = term.id;
+                await conn.db
+                    .update(events)
+                    .set({ academicTermId: closedId })
+                    .where(eq(events.id, event.id));
+                await conn.db
+                    .update(announcements)
+                    .set({ academicTermId: closedId })
+                    .where(eq(announcements.id, id));
+            } else {
+                await conn.db
+                    .update(events)
+                    .set({
+                        status,
+                        ...(status === "COMPLETED"
+                            ? { completedBy: executive.user.id, completedAt: new Date() }
+                            : {}),
+                    })
+                    .where(eq(events.id, event.id));
+            }
+            for (const who of [executive, superAdmin]) {
+                jar.token = who.token;
+                const response = await detail(request(), { params: Promise.resolve({ id }) });
+                expect((await response.json()).data.announcement.readOnlyReason).toMatch(
+                    /permanently read-only/,
+                );
+                const html = renderToStaticMarkup(
+                    await AnnouncementPage({ params: Promise.resolve({ id }) }),
+                );
+                expect(html).toContain("permanently read-only");
+                expect(html).not.toMatch(
+                    /Edit published content|Pin announcement|>Unpin<|>Archive</,
+                );
+                for (const action of ["EDIT", "PIN", "UNPIN", "ARCHIVE"]) {
+                    expect(
+                        (
+                            await patch(id, action, who, {
+                                ...(who === superAdmin ? bg : {}),
+                                ...(action === "EDIT"
+                                    ? {
+                                          title: "Locked",
+                                          bodyHtml: "<p>Locked</p>",
+                                          audience: "ALL_MEMBERS",
+                                      }
+                                    : {}),
+                            })
+                        ).status,
+                    ).toBe(409);
+                }
+            }
+            const draftResponse = await create(officer, { eventId: null });
+            const draft = (await draftResponse.json()).data.announcement.id;
+            await conn.db
+                .update(announcements)
+                .set({ academicTermId: closedId ?? termId, eventId: closedId ? null : event.id })
+                .where(eq(announcements.id, draft));
+            jar.token = executive.token;
+            expect(
+                renderToStaticMarkup(
+                    await AnnouncementPage({ params: Promise.resolve({ id: draft }) }),
+                ),
+            ).not.toContain("Publish announcement");
+            expect((await patch(draft, "PUBLISH")).status).toBe(409);
+            jar.token = officer.token;
+            const authorHtml = renderToStaticMarkup(
+                await AnnouncementPage({ params: Promise.resolve({ id: draft }) }),
+            );
+            expect(authorHtml).toContain("permanently read-only");
+            expect(authorHtml).not.toContain("Edit draft");
+        },
+    );
+
+    it.each(["DISABLED", "NEEDS_REVIEW"] as const)(
+        "rechecks a committed %s hold after preflight and durably revokes sessions after rollback",
+        async (accountStatus) => {
+            const who = await makeUser("EXECUTIVE");
+            const id = await freshDraft(who);
+            const before = await row(id);
+            const run = txGuards.runAuthorizedTransaction;
+            let lateSessionId: string | undefined;
+            const spy = vi
+                .spyOn(txGuards, "runAuthorizedTransaction")
+                .mockImplementationOnce(async (db, params, work) => {
+                    await conn.db
+                        .update(users)
+                        .set({
+                            accountStatus,
+                            ...(accountStatus === "DISABLED" ? { disabledAt: new Date() } : {}),
+                        })
+                        .where(eq(users.id, who.user.id));
+                    // A session created after the status trigger isolates the guard's post-rollback revocation.
+                    lateSessionId = (
+                        await createSession(conn.db, {
+                            userId: who.user.id,
+                            roleTierSnapshot: "EXECUTIVE",
+                        })
+                    ).sessionId;
+                    return run(db, params, work);
+                });
+            try {
+                expect((await patch(id, "PUBLISH", who)).status).toBe(403);
+            } finally {
+                spy.mockRestore();
+            }
+            expect(await row(id)).toEqual(before);
+            const sessions = await conn.db
+                .select()
+                .from(userSessions)
+                .where(eq(userSessions.userId, who.user.id));
+            expect(
+                sessions.find((session) => session.id === lateSessionId)?.revokedAt,
+            ).toBeInstanceOf(Date);
+            expect(sessions.every((session) => session.revokedAt !== null)).toBe(true);
+            expect(
+                await conn.db
+                    .select()
+                    .from(auditLogs)
+                    .where(
+                        and(
+                            eq(auditLogs.entityId, id),
+                            eq(auditLogs.action, "ANNOUNCEMENT_PUBLISHED"),
+                        ),
+                    ),
+            ).toHaveLength(0);
+        },
+    );
+
+    it("rechecks Executive publication authority after a committed downgrade following preflight", async () => {
+        const who = await makeUser("EXECUTIVE");
+        const id = await freshDraft(who);
+        const before = await row(id);
+        const run = txGuards.runAuthorizedTransaction;
+        const spy = vi
+            .spyOn(txGuards, "runAuthorizedTransaction")
+            .mockImplementationOnce(async (db, params, work) => {
+                await conn.db
+                    .update(users)
+                    .set({ systemRole: "OFFICER" })
+                    .where(eq(users.id, who.user.id));
+                return run(db, params, work);
+            });
+        try {
+            expect((await patch(id, "PUBLISH", who)).status).toBe(403);
+        } finally {
+            spy.mockRestore();
+        }
+        expect(await row(id)).toEqual(before);
+    });
+
+    it("serializes concurrent publication into one publication and audit event", async () => {
+        const id = await freshDraft();
+        const expectedUpdatedAt = (await row(id)).updatedAt.toISOString();
+        jar.token = executive.token;
+        const responses = await Promise.all(
+            [1, 2].map(() =>
+                PATCH(request("PATCH", { action: "PUBLISH", expectedUpdatedAt }), {
+                    params: Promise.resolve({ id }),
+                }),
+            ),
+        );
+        expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
+        expect(
+            await conn.db
+                .select()
+                .from(auditLogs)
+                .where(
+                    and(eq(auditLogs.entityId, id), eq(auditLogs.action, "ANNOUNCEMENT_PUBLISHED")),
+                ),
+        ).toHaveLength(1);
+    });
+
+    it("serializes an Officer draft edit against Executive publication", async () => {
+        const id = await freshDraft();
+        const expectedUpdatedAt = (await row(id)).updatedAt.toISOString();
+        jar.token = officer.token;
+        const officerSession = await server.getServerSession(conn.db);
+        jar.token = executive.token;
+        const executiveSession = await server.getServerSession(conn.db);
+        const spy = vi
+            .spyOn(server, "getServerSession")
+            .mockResolvedValueOnce(officerSession)
+            .mockResolvedValueOnce(executiveSession);
+        let responses: Response[];
+        try {
+            responses = await Promise.all([
+                PATCH(
+                    request("PATCH", {
+                        action: "EDIT",
+                        title: "Concurrent author edit",
+                        bodyHtml: "<p>Author copy</p>",
+                        audience: "ALL_MEMBERS",
+                        expectedUpdatedAt,
+                    }),
+                    { params: Promise.resolve({ id }) },
+                ),
+                PATCH(request("PATCH", { action: "PUBLISH", expectedUpdatedAt }), {
+                    params: Promise.resolve({ id }),
+                }),
+            ]);
+        } finally {
+            spy.mockRestore();
+        }
+        expect(responses.filter((response) => response.status === 200)).toHaveLength(1);
+        expect([403, 409]).toContain(responses.find((response) => response.status !== 200)?.status);
+        const saved = await row(id);
+        expect(saved.status === "DRAFT" ? saved.title : saved.publishedBy).toBe(
+            saved.status === "DRAFT" ? "Concurrent author edit" : executive.user.id,
+        );
+        expect(
+            await conn.db.select().from(auditLogs).where(eq(auditLogs.entityId, id)),
+        ).toHaveLength(2);
+    });
+
+    it.each(["CLOSED", "COMPLETED", "REJECTED"] as const)(
+        "serializes announcement mutation behind %s governance changes",
+        async (status) => {
+            const event = await makeEvent("PUBLISHED");
+            const id = await linkedDraft(event.id);
+            const before = await row(id);
+            const response = await behindGovernanceChange(
+                async (tx) =>
+                    status === "CLOSED"
+                        ? tx
+                              .update(academicTerms)
+                              .set({ status: "CLOSED", closedAt: new Date() })
+                              .where(eq(academicTerms.id, termId))
+                        : tx
+                              .update(events)
+                              .set({
+                                  status,
+                                  ...(status === "COMPLETED"
+                                      ? { completedBy: executive.user.id, completedAt: new Date() }
+                                      : {}),
+                              })
+                              .where(eq(events.id, event.id)),
+                () => patch(id, "PUBLISH"),
+            );
+            try {
+                expect(response.status).toBe(409);
+                expect(await row(id)).toEqual(before);
+            } finally {
+                if (status === "CLOSED")
+                    await conn.db
+                        .update(academicTerms)
+                        .set({ status: "ACTIVE", closedAt: null })
+                        .where(eq(academicTerms.id, termId));
+            }
+        },
+    );
+
+    it.each(["DISABLED", "NEEDS_REVIEW", "DOWNGRADE"] as const)(
+        "serializes publication behind an actor %s change",
+        async (change) => {
+            const who = await makeUser("EXECUTIVE");
+            const id = await freshDraft(who);
+            const before = await row(id);
+            const response = await behindGovernanceChange(
+                (tx) =>
+                    tx
+                        .update(users)
+                        .set(
+                            change === "DOWNGRADE"
+                                ? { systemRole: "OFFICER" }
+                                : {
+                                      accountStatus: change,
+                                      ...(change === "DISABLED" ? { disabledAt: new Date() } : {}),
+                                  },
+                        )
+                        .where(eq(users.id, who.user.id)),
+                () => patch(id, "PUBLISH", who),
+            );
+            expect(response.status).toBe(403);
+            expect(await row(id)).toEqual(before);
+        },
+    );
 });

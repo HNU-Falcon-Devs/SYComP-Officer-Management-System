@@ -1,7 +1,7 @@
 import "server-only";
-import { and, desc, eq, or, sql } from "drizzle-orm";
+import { and, desc, eq, getTableColumns, or, sql } from "drizzle-orm";
 import type { DbExecutor } from "@/db";
-import { announcements } from "@/db/schema";
+import { academicTerms, announcements, events } from "@/db/schema";
 import type { SessionActorDto } from "@/lib/auth/dto";
 import type { AnnouncementDto, AnnouncementListQuery } from "./validation";
 
@@ -36,9 +36,43 @@ export function announcementMutationVisibility(actor: SessionActorDto, action: s
     );
 }
 
-export function announcementDto(row: typeof announcements.$inferSelect): AnnouncementDto {
+type AnnouncementWithScope = typeof announcements.$inferSelect & {
+    termStatus?: (typeof academicTerms.$inferSelect)["status"];
+    eventStatus?: (typeof events.$inferSelect)["status"] | null;
+};
+
+export function announcementAuditState(
+    row: typeof announcements.$inferSelect,
+    changedFields: string[],
+) {
     return {
-        ...row,
+        academicTermId: row.academicTermId,
+        eventId: row.eventId,
+        authoredBy: row.authoredBy,
+        audience: row.audience,
+        status: row.status,
+        isPinned: row.isPinned,
+        publishedBy: row.publishedBy,
+        publishedAt: row.publishedAt,
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+        changedFields,
+    };
+}
+
+export function announcementDto(row: AnnouncementWithScope): AnnouncementDto {
+    const { termStatus, eventStatus, ...announcement } = row;
+    const readOnlyReason =
+        row.status === "ARCHIVED"
+            ? "Archived announcements are permanent read-only records."
+            : termStatus === "CLOSED"
+              ? "This academic term is closed. This announcement is permanently read-only."
+              : eventStatus === "COMPLETED" || eventStatus === "REJECTED"
+                ? `The associated event is ${eventStatus.toLowerCase()}. This announcement is permanently read-only.`
+                : null;
+    return {
+        ...announcement,
+        readOnlyReason,
         createdAt: row.createdAt.toISOString(),
         updatedAt: row.updatedAt.toISOString(),
         publishedAt: row.publishedAt?.toISOString() ?? null,
@@ -57,8 +91,14 @@ export async function queryAnnouncements(
     );
     const [rows, counts] = await Promise.all([
         db
-            .select()
+            .select({
+                ...getTableColumns(announcements),
+                termStatus: academicTerms.status,
+                eventStatus: events.status,
+            })
             .from(announcements)
+            .innerJoin(academicTerms, eq(academicTerms.id, announcements.academicTermId))
+            .leftJoin(events, eq(events.id, announcements.eventId))
             .where(where)
             .orderBy(
                 desc(announcements.isPinned),
@@ -78,8 +118,14 @@ export async function queryAnnouncements(
 
 export async function loadAnnouncement(db: DbExecutor, actor: SessionActorDto, id: string) {
     const [row] = await db
-        .select()
+        .select({
+            ...getTableColumns(announcements),
+            termStatus: academicTerms.status,
+            eventStatus: events.status,
+        })
         .from(announcements)
+        .innerJoin(academicTerms, eq(academicTerms.id, announcements.academicTermId))
+        .leftJoin(events, eq(events.id, announcements.eventId))
         .where(and(eq(announcements.id, id), announcementVisibility(actor)))
         .limit(1);
     return row;
