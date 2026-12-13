@@ -33,6 +33,7 @@ import { Button } from "@/components/ui/button";
 import { Sheet } from "@/components/ui/sheet";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
 import { BrandMark } from "./brand-mark";
+import { InstallApp } from "./pwa";
 import { SecurityOnboardingBanner } from "./security-onboarding-banner";
 
 interface NavItem {
@@ -481,6 +482,9 @@ export function ShellB({ actor, activeTerm, children }: ShellBProps) {
                 </header>
 
                 <SecurityOnboardingBanner actor={actor} accountHref={ROUTES.workspace.account} />
+                {pathname !== ROUTES.workspace.account && pathname !== ROUTES.workspace.scanner && (
+                    <InstallApp mobile />
+                )}
 
                 <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6">
                     {children}

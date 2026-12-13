@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>Offline | SYComP OMS</title>
+        <style>
+            body {
+                margin: 0;
+                min-height: 100svh;
+                display: grid;
+                place-items: center;
+                background: #fafafc;
+                color: #16151d;
+                font:
+                    1rem/1.55 system-ui,
+                    sans-serif;
+            }
+            main {
+                max-width: 24rem;
+                padding: 2rem;
+            }
+            h1 {
+                font-size: 1.75rem;
+                letter-spacing: -0.03em;
+                margin: 1rem 0 0.5rem;
+            }
+            p {
+                margin: 0 0 1.5rem;
+            }
+            a {
+                display: inline-block;
+                background: #6d28d9;
+                color: white;
+                font-weight: 600;
+                padding: 0.75rem 1.25rem;
+                border-radius: 0.5rem;
+                text-decoration: none;
+            }
+            a:focus-visible {
+                outline: 3px solid currentColor;
+                outline-offset: -5px;
+            }
+            @media (prefers-color-scheme: dark) {
+                body {
+                    background: #121216;
+                    color: #fafafc;
+                }
+                a {
+                    background: #7c3aed;
+                }
+            }
+        </style>
+    </head>
+    <body>
+        <main>
+            <img src="/icons/icon-192.png" alt="SYComP OMS" width="80" height="80" />
+            <h1>You’re offline</h1>
+            <p>
+                Reconnect to open SYComP OMS. Live updates and attendance scanning require an
+                internet connection.
+            </p>
+            <a href="/">Return to SYComP OMS</a>
+        </main>
+    </body>
+</html>

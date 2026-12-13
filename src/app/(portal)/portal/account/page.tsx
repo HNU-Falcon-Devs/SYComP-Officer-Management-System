@@ -1,3 +1,4 @@
+import { InstallApp } from "@/components/shells/pwa";
 import { AccountSecurityForms } from "@/components/auth/account-security-forms";
 import { requireServerAuth } from "@/lib/auth/server";
 
@@ -15,6 +16,7 @@ export default async function PortalAccountPage() {
                     Bind your official university email and manage your password.
                 </p>
             </div>
+            <InstallApp />
             <AccountSecurityForms actor={actor} universityDomain={universityDomain} />
         </div>
     );

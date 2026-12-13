@@ -16,6 +16,8 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
+    icons: { apple: "/icons/apple-touch-icon.png" },
+    appleWebApp: { capable: true, title: "SYComP" },
     title: {
         default: "SYComP OMS",
         template: "%s | SYComP OMS",

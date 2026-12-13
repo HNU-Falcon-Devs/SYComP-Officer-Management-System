@@ -18,6 +18,7 @@ import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
 import { BrandMark } from "./brand-mark";
+import { InstallApp } from "./pwa";
 import { SecurityOnboardingBanner } from "./security-onboarding-banner";
 
 const PORTAL_TABS = [
@@ -104,6 +105,7 @@ export function ShellA({ actor, children }: ShellAProps) {
             </header>
 
             <SecurityOnboardingBanner actor={actor} accountHref={ROUTES.portal.account} />
+            {pathname !== ROUTES.portal.account && <InstallApp mobile />}
 
             <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-6 pb-24 md:pb-8">
                 {children}
