@@ -8,3 +8,5 @@ skills-lock.json
 .agents/
 docs/
 next-env.d.ts
+public/sw.js
+public/sw.js.map

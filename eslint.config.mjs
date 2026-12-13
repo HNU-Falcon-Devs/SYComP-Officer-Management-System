@@ -16,6 +16,8 @@ const eslintConfig = defineConfig([
         "coverage/**",
         ".agents/**",
         "next-env.d.ts",
+        "public/sw.js",
+        "public/sw.js.map",
     ]),
 ]);
 
