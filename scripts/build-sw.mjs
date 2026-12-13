@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -48,6 +48,21 @@ export function buildServiceWorker(options = {}) {
         log = console.log,
         errorLog = console.error,
     } = options;
+
+    for (const relativeArtifact of [swDest, `${swDest}.map`]) {
+        try {
+            unlinkSync(path.resolve(cwd, relativeArtifact));
+        } catch (error) {
+            if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
+                continue;
+            }
+            const message = error instanceof Error ? error.message : String(error);
+            errorLog(
+                `[build-sw] Failed to clear generated artifact ${relativeArtifact}: ${message}`,
+            );
+            return { ok: false, skipped: false, exitCode: 1 };
+        }
+    }
 
     const swSrcPath = path.resolve(cwd, swSrc);
     if (!existsSync(swSrcPath)) {
