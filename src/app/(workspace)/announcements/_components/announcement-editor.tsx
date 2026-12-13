@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { formatAnnouncementDate } from "../_lib/presentation";
-import { readAnnouncementResponse } from "../_lib/mutation-response";
+import { readAnnouncementResponse, unverifiedMutation } from "../_lib/mutation-response";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Archive, ArrowLeft, FileEdit, Globe, Pin, Save, ShieldAlert, Users } from "lucide-react";
@@ -114,7 +114,7 @@ export function AnnouncementEditor({
             if (action === "CREATE") router.replace(`/announcements/${saved.id}`);
             else router.refresh();
         } catch {
-            setError({ message: "Check your connection and try again." });
+            setError(unverifiedMutation.error);
         } finally {
             inFlight.current = false;
             setBusy(false);
@@ -224,7 +224,7 @@ export function AnnouncementEditor({
                             >
                                 Reload and discard unsaved changes
                             </button>
-                        ) : error.code === "ANNOUNCEMENT_RESPONSE_UNVERIFIED" ? (
+                        ) : error.code === unverifiedMutation.error.code ? (
                             editing ? (
                                 "Your current edits are retained here."
                             ) : null

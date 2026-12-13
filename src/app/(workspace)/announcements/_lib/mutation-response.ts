@@ -36,38 +36,42 @@ type Result =
     | { ok: true; announcement: AnnouncementDto }
     | { ok: false; error: { message: string; code?: string } };
 
+export const unverifiedMutation = {
+    ok: false,
+    error: {
+        code: "ANNOUNCEMENT_RESPONSE_UNVERIFIED",
+        message:
+            "The save could not be verified. Check the announcements list, including Drafts, before retrying.",
+    },
+} as const;
+
 export async function readAnnouncementResponse(
     response: Response,
     expectedId?: string,
 ): Promise<Result> {
+    // A timeout or gateway failure can follow a successful commit.
+    if (
+        !response.ok &&
+        (response.status < 400 || response.status === 408 || response.status >= 500)
+    ) {
+        return unverifiedMutation;
+    }
     const body: unknown = await response.json().catch(() => null);
     if (!response.ok) {
         const parsed = errorEnvelope.safeParse(body);
-        if (parsed.success) {
-            const { code, message, details } = parsed.data.error;
-            return {
-                ok: false,
-                error: {
-                    code,
-                    message:
-                        details?.issues?.map((issue) => issue.message).join(" ") ||
-                        message ||
-                        "Announcement could not be saved. Try again.",
-                },
-            };
-        }
-        return { ok: false, error: { message: "Announcement could not be saved. Try again." } };
-    }
-    const parsed = successEnvelope.safeParse(body);
-    if (!parsed.success || (expectedId && parsed.data.data.announcement.id !== expectedId)) {
+        if (!parsed.success) return unverifiedMutation;
+        const { code, message, details } = parsed.data.error;
         return {
             ok: false,
             error: {
-                code: "ANNOUNCEMENT_RESPONSE_UNVERIFIED",
-                message:
-                    "The save could not be verified. Check the announcements list before retrying.",
+                code,
+                message: details?.issues?.map((issue) => issue.message).join(" ") || message,
             },
         };
+    }
+    const parsed = successEnvelope.safeParse(body);
+    if (!parsed.success || (expectedId && parsed.data.data.announcement.id !== expectedId)) {
+        return unverifiedMutation;
     }
     return { ok: true, announcement: parsed.data.data.announcement };
 }

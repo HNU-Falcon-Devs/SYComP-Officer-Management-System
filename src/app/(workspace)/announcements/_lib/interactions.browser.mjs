@@ -2,6 +2,9 @@
 // The caller supplies an Executive page and a mutable published notice URL.
 import assert from "node:assert/strict";
 
+const checkRecords =
+    /could not be verified.*check the announcements list.*drafts.*before retrying/i;
+
 export async function checkAnnouncementInteractions(page, noticeUrl) {
     const list = new URL("/announcements", noticeUrl).href;
     const button = (name) => page.getByRole("button", { name, exact: true });
@@ -45,7 +48,7 @@ export async function checkAnnouncementInteractions(page, noticeUrl) {
             }
             await alert
                 .filter({
-                    hasText: status === 502 ? /could not be saved/ : /could not be verified/,
+                    hasText: checkRecords,
                 })
                 .waitFor();
             assert.doesNotMatch(await alert.innerText(), /Gateway|SyntaxError|Unexpected token/);
@@ -113,12 +116,59 @@ export async function checkPendingOverride(page, trigger) {
         assert(await dialog.evaluate((node) => node === document.activeElement));
         assert.equal(await dialog.locator("button:enabled,textarea:enabled").count(), 0);
         pending.resolve();
-        await dialog.getByText(/could not be saved/).waitFor();
+        await dialog.getByText(checkRecords).waitFor();
         assert(await dialog.evaluate((node) => node.contains(document.activeElement)));
         await dialog.getByRole("button", { name: "Cancel" }).click();
         await dialog.waitFor({ state: "detached" });
     } finally {
         pending.resolve();
         await page.unroute(path.href, intercept);
+    }
+}
+
+// Use a disposable Officer account. Let the server create one draft, then lose its reply.
+export async function checkUnverifiedDraft(page, base, failure) {
+    const api = new URL("/api/announcements", base).href;
+    const url = new URL("/announcements/new", base).href;
+    await page.goto(url);
+    const title = "Committee briefing " + failure;
+    const body = "<p>Bring the revised schedule.</p>";
+    await page.fill("#announcement-title", title);
+    await page.fill("#announcement-body", body);
+    await page.selectOption("#announcement-audience", "OFFICERS_ONLY");
+    await page.selectOption("#announcement-event", { index: 1 });
+    const fields = page.locator("main input, main textarea, main select");
+    const values = () => fields.evaluateAll((nodes) => nodes.map((node) => node.value));
+    const before = await values();
+    let posts = 0;
+    let saved;
+    const intercept = async (route) => {
+        if (route.request().method() !== "POST") return route.continue();
+        if (++posts > 1) return route.abort();
+        const response = await route.fetch();
+        assert.equal(response.status(), 201);
+        saved = (await response.json()).data.announcement;
+        if (failure === "transport") return route.abort("connectionreset");
+        return route.fulfill({ status: 504, body: "<html>Gateway timeout</html>" });
+    };
+    await page.route(api, intercept);
+    try {
+        await page.getByRole("button", { name: "Save draft" }).click();
+        const alert = page.locator("main").getByRole("alert");
+        await alert.filter({ hasText: checkRecords }).waitFor();
+        assert.doesNotMatch(
+            await alert.innerText(),
+            /save again|try again|failed to fetch|gateway/i,
+        );
+        assert.equal(page.url(), url);
+        assert.deepEqual(await values(), before);
+        const detail = await page.request.get(api + "/" + saved.id);
+        const draft = (await detail.json()).data.announcement;
+        assert.equal(draft.status, "DRAFT");
+        assert.equal(draft.title, title);
+        assert.equal(draft.bodyHtml, body);
+        assert.equal(posts, 1);
+    } finally {
+        await page.unroute(api, intercept);
     }
 }
