@@ -10,6 +10,7 @@ vi.mock("next/navigation", () => ({
     useSearchParams: () => new URLSearchParams(),
 }));
 
+import { PortalCalendarView } from "@/app/(portal)/portal/calendar/_components/portal-calendar-view";
 import {
     executeSequencedEventsCalendarFetch,
     executeSequencedEventsListFetch,
@@ -21,7 +22,7 @@ import {
     reconcileTaskTermFilters,
     TasksWorkspace,
 } from "@/app/(workspace)/tasks/_components/tasks-workspace";
-import type { EventListItemDto } from "@/app/api/events/_lib/validation";
+import type { EventListItemDto, PublicPortalEventDto } from "@/app/api/events/_lib/validation";
 import type {
     TaskDto,
     TasksListSummary,
@@ -31,6 +32,13 @@ import type {
 import { CommitteesTab } from "@/components/event-hub/committees-tab";
 import { EventHubWorkspace } from "@/components/event-hub/event-hub-workspace";
 import { resolveTaskCommitteeId, TaskFormModal } from "@/components/event-hub/task-form-modal";
+import {
+    getTaskWorkflowPermissions,
+    isTaskWorkflowLocked,
+    TASK_STATUS_LABELS,
+    TaskWorkflowControls,
+} from "@/components/event-hub/task-workflow-controls";
+import { EventTasksTab } from "@/components/event-hub/tasks-tab";
 import { BreakGlassModal } from "@/components/ui/break-glass-modal";
 
 describe("Stage 2 R2 UI regressions (locks, dialogs, selectors, KPIs)", () => {
@@ -1089,5 +1097,290 @@ describe("Stage 2 R2 UI regressions (locks, dialogs, selectors, KPIs)", () => {
         expect(calState.items).toEqual([]);
         expect(calState.total).toBe(0);
         expect(overlapFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it("enforces role, committee-head, assignee, and historical/pre-approval locks in shared TaskWorkflowControls", () => {
+        const makeTask = (overrides: Partial<TaskDto> = {}): TaskDto =>
+            ({
+                id: "task-1",
+                title: "Prepare slide deck",
+                description: null,
+                status: "TO_DO",
+                priority: "MEDIUM",
+                dueAt: "2026-09-01T16:30:00.000Z",
+                isOverdue: false,
+                academicTerm: {
+                    id: "term-1",
+                    code: "AY2026-S1",
+                    name: "1st Sem AY 2026-2027",
+                    status: "ACTIVE",
+                },
+                event: {
+                    id: "event-1",
+                    slug: "tech-summit",
+                    title: "Tech Summit",
+                    status: "PUBLISHED",
+                },
+                committee: {
+                    id: "comm-1",
+                    name: "Program",
+                    headUserId: "head-1",
+                },
+                linkedDocument: null,
+                assignees: [
+                    {
+                        userId: "officer-1",
+                        studentIdNumber: "2026-1001",
+                        fullName: "Assigned Officer",
+                        systemRole: "OFFICER",
+                        assignedAt: "2026-09-01T00:00:00.000Z",
+                    },
+                ],
+                createdBy: null,
+                completedBy: null,
+                completedAt: null,
+                createdAt: "2026-09-01T00:00:00.000Z",
+                updatedAt: "2026-09-01T00:00:00.000Z",
+                ...overrides,
+            }) as TaskDto;
+
+        const noop = () => undefined;
+
+        // 1. Assigned non-manager Officer: can progress TO_DO -> IN_PROGRESS and IN_PROGRESS -> FOR_REVIEW, never manage
+        const todoTask = makeTask({ status: "TO_DO" });
+        const officerPerms = getTaskWorkflowPermissions({
+            task: todoTask,
+            actorId: "officer-1",
+            userRole: "OFFICER",
+            headedCommitteeIds: new Set(),
+            isLocked: isTaskWorkflowLocked(todoTask),
+        });
+        expect(officerPerms).toEqual({ canManage: false, canProgress: true });
+        const officerTodoHtml = renderToStaticMarkup(
+            <TaskWorkflowControls
+                task={todoTask}
+                canManage={officerPerms.canManage}
+                canProgress={officerPerms.canProgress}
+                busy={false}
+                onStatusChange={noop}
+                onEdit={noop}
+                onDelete={noop}
+            />,
+        );
+        expect(officerTodoHtml).toContain("Start");
+        expect(officerTodoHtml).not.toContain(">Done<");
+        expect(officerTodoHtml).not.toContain('aria-label="Edit Prepare slide deck"');
+        expect(officerTodoHtml).not.toContain('aria-label="Delete Prepare slide deck"');
+
+        const reviewTask = makeTask({ status: "FOR_REVIEW" });
+        const officerReviewHtml = renderToStaticMarkup(
+            <TaskWorkflowControls
+                task={reviewTask}
+                canManage={false}
+                canProgress={true}
+                busy={false}
+                onStatusChange={noop}
+                onEdit={noop}
+                onDelete={noop}
+            />,
+        );
+        expect(officerReviewHtml).not.toContain("Mark Done");
+        expect(officerReviewHtml).not.toContain("Return");
+
+        // 2. Committee Head for own committee: full management controls across statuses
+        const headPerms = getTaskWorkflowPermissions({
+            task: reviewTask,
+            actorId: "head-1",
+            userRole: "OFFICER",
+            headedCommitteeIds: new Set(["comm-1"]),
+            isLocked: isTaskWorkflowLocked(reviewTask),
+        });
+        expect(headPerms).toEqual({ canManage: true, canProgress: true });
+        const headReviewHtml = renderToStaticMarkup(
+            <TaskWorkflowControls
+                task={reviewTask}
+                canManage={headPerms.canManage}
+                canProgress={headPerms.canProgress}
+                busy={false}
+                onStatusChange={noop}
+                onEdit={noop}
+                onDelete={noop}
+            />,
+        );
+        expect(headReviewHtml).toContain("Mark Done");
+        expect(headReviewHtml).toContain("Return");
+        expect(headReviewHtml).toContain('aria-label="Edit Prepare slide deck"');
+        expect(headReviewHtml).toContain('aria-label="Delete Prepare slide deck"');
+
+        const doneTask = makeTask({ status: "DONE" });
+        const headDoneHtml = renderToStaticMarkup(
+            <TaskWorkflowControls
+                task={doneTask}
+                canManage={true}
+                canProgress={true}
+                busy={false}
+                onStatusChange={noop}
+                onEdit={noop}
+                onDelete={noop}
+            />,
+        );
+        expect(headDoneHtml).toContain("Reopen");
+
+        // 3. Committee Head of another committee (not assigned): zero actions
+        expect(
+            getTaskWorkflowPermissions({
+                task: todoTask,
+                actorId: "other-head",
+                userRole: "OFFICER",
+                headedCommitteeIds: new Set(["comm-other"]),
+                isLocked: isTaskWorkflowLocked(todoTask),
+            }),
+        ).toEqual({ canManage: false, canProgress: false });
+
+        // 4. Historical and pre-approval locks suppress all actions even for EXECUTIVE and SUPER_ADMIN
+        for (const lockedTask of [
+            makeTask({
+                academicTerm: {
+                    id: "term-closed",
+                    code: "AY2025-S2",
+                    name: "Closed Term",
+                    status: "CLOSED",
+                },
+            }),
+            makeTask({
+                event: {
+                    id: "event-done",
+                    slug: "completed-event",
+                    title: "Completed Event",
+                    status: "COMPLETED",
+                },
+            }),
+            makeTask({
+                event: {
+                    id: "event-draft",
+                    slug: "draft-event",
+                    title: "Draft Event",
+                    status: "DRAFT",
+                },
+            }),
+        ]) {
+            expect(isTaskWorkflowLocked(lockedTask)).toBe(true);
+            for (const role of ["EXECUTIVE", "SUPER_ADMIN"] as const) {
+                expect(
+                    getTaskWorkflowPermissions({
+                        task: lockedTask,
+                        actorId: "exec-1",
+                        userRole: role,
+                        headedCommitteeIds: new Set(["comm-1"]),
+                        isLocked: isTaskWorkflowLocked(lockedTask),
+                    }),
+                ).toEqual({ canManage: false, canProgress: false });
+            }
+        }
+
+        // 5. Both consumers (TasksWorkspace and EventTasksTab) render with shared workflow controls & labels
+        expect(TASK_STATUS_LABELS).toEqual({
+            TO_DO: "To Do",
+            IN_PROGRESS: "In Progress",
+            FOR_REVIEW: "For Review",
+            DONE: "Done",
+        });
+
+        const workspaceHtml = renderToStaticMarkup(
+            <TasksWorkspace
+                actorId="officer-1"
+                userRole="OFFICER"
+                defaultScope="mine"
+                initialItems={[todoTask]}
+                initialTotal={1}
+                initialSummary={{ openCount: 1, overdueCount: 0, reviewCount: 0, doneCount: 0 }}
+                terms={[
+                    {
+                        id: "term-1",
+                        code: "AY2026-S1",
+                        name: "1st Sem AY 2026-2027",
+                        status: "ACTIVE",
+                    },
+                ]}
+                activeTerm={{
+                    id: "term-1",
+                    code: "AY2026-S1",
+                    name: "1st Sem AY 2026-2027",
+                    status: "ACTIVE",
+                }}
+                events={[]}
+                committees={[]}
+                eligibleOfficers={[]}
+                documents={[]}
+            />,
+        );
+        expect(workspaceHtml).toContain("Prepare slide deck");
+        expect(workspaceHtml).toContain("Start");
+        expect(workspaceHtml).not.toContain('aria-label="Edit Prepare slide deck"');
+
+        const preApprovalTabHtml = renderToStaticMarkup(
+            <EventTasksTab
+                eventId="event-1"
+                academicTermId="term-1"
+                eventStatus="DRAFT"
+                termStatus="ACTIVE"
+                committees={[]}
+                eligibleOfficers={[]}
+                actorId="exec-1"
+                userRole="EXECUTIVE"
+            />,
+        );
+        expect(preApprovalTabHtml).toContain("Event tasks unlock once this proposal is APPROVED.");
+    });
+
+    it("hydrates Manila datetime-local inputs and PortalCalendarView via shared manila-date helpers", () => {
+        const modalHtml = renderToStaticMarkup(
+            <TaskFormModal
+                open={true}
+                userRole="EXECUTIVE"
+                initialTask={
+                    {
+                        id: "task-due-1",
+                        title: "Midnight PHT deliverable",
+                        description: null,
+                        status: "TO_DO",
+                        priority: "HIGH",
+                        dueAt: "2026-09-01T16:30:00.000Z",
+                        isOverdue: false,
+                        event: null,
+                        committee: null,
+                        linkedDocument: null,
+                        assignees: [],
+                    } as unknown as TaskDto
+                }
+                events={[]}
+                committees={[]}
+                eligibleOfficers={[]}
+                onClose={() => undefined}
+                onSaved={() => undefined}
+            />,
+        );
+        expect(modalHtml).toContain('value="2026-09-02T00:30"');
+
+        const portalEvents: PublicPortalEventDto[] = [
+            {
+                id: "ev-portal-1",
+                slug: "general-assembly",
+                title: "SYComP General Assembly",
+                publicSummary: "Opening assembly for all BSIT/BSCS members.",
+                venue: "HNU Barder Hall",
+                targetAudience: "All Computing Students",
+                startAt: "2026-09-01T16:30:00.000Z",
+                endAt: "2026-09-01T18:30:00.000Z",
+                status: "PUBLISHED",
+                academicTerm: {
+                    code: "AY2026-S1",
+                    name: "1st Sem AY 2026-2027",
+                },
+            },
+        ];
+        const portalHtml = renderToStaticMarkup(<PortalCalendarView events={portalEvents} />);
+        expect(portalHtml).toContain("SYComP General Assembly");
+        expect(portalHtml).toContain("Event Calendar");
     });
 });

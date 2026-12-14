@@ -43,6 +43,7 @@ import { EventAttendanceTab } from "@/components/event-hub/attendance-tab";
 import { CommitteesTab } from "@/components/event-hub/committees-tab";
 import { EventDocumentsTab } from "@/components/event-hub/documents-tab";
 import { EventStatusBadge } from "@/components/event-hub/event-status-badge";
+import { toManilaDateTimeLocal } from "@/components/event-hub/manila-date";
 import { EventTasksTab } from "@/components/event-hub/tasks-tab";
 import { Badge } from "@/components/ui/badge";
 import { BreakGlassModal } from "@/components/ui/break-glass-modal";
@@ -59,23 +60,6 @@ const VALID_TABS = new Set<EventHubTabId>([
     "attendance",
     "documents",
 ]);
-
-function toLocalDateTimeInput(iso: string): string {
-    const date = new Date(iso);
-    if (Number.isNaN(date.getTime())) return "";
-    const parts = new Intl.DateTimeFormat("en-CA", {
-        timeZone: "Asia/Manila",
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-        hourCycle: "h23",
-    }).formatToParts(date);
-    const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
-    const hour = map.hour === "24" ? "00" : map.hour;
-    return `${map.year}-${map.month}-${map.day}T${hour}:${map.minute}`;
-}
 
 function decisionBadge(decision: EventProposalDecision) {
     switch (decision) {
@@ -149,8 +133,8 @@ export function EventHubWorkspace({
     const [editPublicSummary, setEditPublicSummary] = useState(event.publicSummary ?? "");
     const [editVenue, setEditVenue] = useState(event.venue ?? "");
     const [editAudience, setEditAudience] = useState(event.targetAudience ?? "");
-    const [editStart, setEditStart] = useState(toLocalDateTimeInput(event.startAt));
-    const [editEnd, setEditEnd] = useState(toLocalDateTimeInput(event.endAt));
+    const [editStart, setEditStart] = useState(toManilaDateTimeLocal(event.startAt));
+    const [editEnd, setEditEnd] = useState(toManilaDateTimeLocal(event.endAt));
     const [editBgReason, setEditBgReason] = useState("");
     const [savingEdit, setSavingEdit] = useState(false);
 
@@ -201,8 +185,8 @@ export function EventHubWorkspace({
         setEditPublicSummary(event.publicSummary ?? "");
         setEditVenue(event.venue ?? "");
         setEditAudience(event.targetAudience ?? "");
-        setEditStart(toLocalDateTimeInput(event.startAt));
-        setEditEnd(toLocalDateTimeInput(event.endAt));
+        setEditStart(toManilaDateTimeLocal(event.startAt));
+        setEditEnd(toManilaDateTimeLocal(event.endAt));
         setEditBgReason("");
         setEditOpen(true);
     }

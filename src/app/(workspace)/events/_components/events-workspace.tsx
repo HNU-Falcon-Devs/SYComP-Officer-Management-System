@@ -25,6 +25,13 @@ import {
     type EventStatus,
 } from "@/app/api/events/_lib/validation";
 import { EventStatusBadge } from "@/components/event-hub/event-status-badge";
+import {
+    buildManilaMonthGrid,
+    formatCalendarMonthLabel,
+    getManilaDayKey,
+    getManilaMonthDateBounds,
+    getManilaYearMonth,
+} from "@/components/event-hub/manila-date";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -72,40 +79,7 @@ export interface EventsCalendarFetchCallbacks {
 
 const DEFAULT_MAX_CALENDAR_PAGES = 50;
 
-export function getManilaYearMonth(date: Date): { year: number; month: number } {
-    const parts = new Intl.DateTimeFormat("en-CA", {
-        timeZone: "Asia/Manila",
-        year: "numeric",
-        month: "2-digit",
-    }).formatToParts(date);
-    const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
-    return { year: Number(map.year), month: Number(map.month) - 1 };
-}
-
-export function getManilaDayKey(iso: string): string {
-    const parts = new Intl.DateTimeFormat("en-CA", {
-        timeZone: "Asia/Manila",
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit",
-    }).formatToParts(new Date(iso));
-    const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
-    return `${map.year}-${map.month}-${map.day}`;
-}
-
-export function getManilaMonthDateBounds(
-    year: number,
-    monthIndex: number,
-): { from: string; to: string; daysInMonth: number } {
-    const daysInMonth = new Date(Date.UTC(year, monthIndex + 1, 0)).getUTCDate();
-    const mm = String(monthIndex + 1).padStart(2, "0");
-    const dd = String(daysInMonth).padStart(2, "0");
-    return {
-        from: `${year}-${mm}-01`,
-        to: `${year}-${mm}-${dd}`,
-        daysInMonth,
-    };
-}
+export { getManilaDayKey, getManilaMonthDateBounds, getManilaYearMonth };
 
 function buildEventsFilterKey(filters: EventsFilterState): string {
     return `${filters.view}|${filters.termId}|${filters.status}|${filters.q.trim()}`;
@@ -463,34 +437,12 @@ export function EventsWorkspace({
     const loading = viewMode === "list" ? listLoading : calendarLoading;
     const errorMsg = viewMode === "list" ? listErrorMsg : calendarErrorMsg;
 
-    const calendarCells = useMemo(() => {
-        const firstDay = new Date(Date.UTC(calYear, calMonth, 1));
-        const startWeekday = firstDay.getUTCDay();
-        const daysInMonth = new Date(Date.UTC(calYear, calMonth + 1, 0)).getUTCDate();
-        const byDay = new Map<string, EventListItemDto[]>();
-        for (const item of calendarItems) {
-            const key = getManilaDayKey(item.startAt);
-            const list = byDay.get(key) ?? [];
-            list.push(item);
-            byDay.set(key, list);
-        }
+    const calendarCells = useMemo(
+        () => buildManilaMonthGrid(calYear, calMonth, calendarItems),
+        [calMonth, calYear, calendarItems],
+    );
 
-        const cells: Array<{ day: number | null; key: string; events: EventListItemDto[] }> = [];
-        for (let i = 0; i < startWeekday; i += 1) {
-            cells.push({ day: null, key: `empty-${i}`, events: [] });
-        }
-        for (let day = 1; day <= daysInMonth; day += 1) {
-            const key = `${calYear}-${String(calMonth + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
-            cells.push({ day, key, events: byDay.get(key) ?? [] });
-        }
-        return cells;
-    }, [calMonth, calYear, calendarItems]);
-
-    const monthLabel = new Intl.DateTimeFormat("en-US", {
-        month: "long",
-        year: "numeric",
-        timeZone: "UTC",
-    }).format(new Date(Date.UTC(calYear, calMonth, 1)));
+    const monthLabel = formatCalendarMonthLabel(calYear, calMonth);
 
     return (
         <div className="flex flex-col gap-5">
@@ -863,7 +815,7 @@ export function EventsWorkspace({
                                                     {cell.day}
                                                 </div>
                                                 <div className="mt-1 flex flex-col gap-1">
-                                                    {cell.events.map((ev) => (
+                                                    {cell.items.map((ev) => (
                                                         <Link
                                                             key={ev.id}
                                                             href={ROUTES.workspace.eventDetail(
