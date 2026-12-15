@@ -2,7 +2,7 @@
 
 import type { ReactNode } from "react";
 import Link from "next/link";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname } from "next/navigation";
 import {
     Calendar,
     ClipboardCheck,
@@ -11,7 +11,6 @@ import {
     Megaphone,
     UserCircle,
 } from "lucide-react";
-import { toast } from "sonner";
 import { ROUTES } from "@/config/routes";
 import type { SessionActorDto } from "@/lib/auth/dto";
 import { cn } from "@/lib/utils";
@@ -20,6 +19,7 @@ import { ThemeToggle } from "@/components/ui/theme-toggle";
 import { BrandMark } from "./brand-mark";
 import { InstallApp } from "./pwa";
 import { SecurityOnboardingBanner } from "./security-onboarding-banner";
+import { useSignOut } from "./sign-out";
 
 const PORTAL_TABS = [
     { label: "Home", href: ROUTES.portal.home, icon: Home, exact: true },
@@ -36,18 +36,7 @@ interface ShellAProps {
 
 export function ShellA({ actor, children }: ShellAProps) {
     const pathname = usePathname();
-    const router = useRouter();
-
-    async function handleSignOut() {
-        try {
-            await fetch(ROUTES.api.auth.logout, { method: "POST" });
-        } catch {
-            // Still redirect on network hiccup
-        }
-        toast.success("Signed out.");
-        router.push(ROUTES.auth.login);
-        router.refresh();
-    }
+    const { signingOut, handleSignOut } = useSignOut();
 
     return (
         <div className="flex min-h-screen flex-col bg-background text-foreground">
@@ -94,8 +83,10 @@ export function ShellA({ actor, children }: ShellAProps) {
                         <Button
                             variant="ghost"
                             size="icon"
-                            aria-label="Sign out"
-                            title="Sign out"
+                            disabled={signingOut}
+                            aria-busy={signingOut || undefined}
+                            aria-label={signingOut ? "Signing out" : "Sign out"}
+                            title={signingOut ? "Signing out..." : "Sign out"}
                             onClick={handleSignOut}
                         >
                             <LogOut className="size-5" strokeWidth={1.75} aria-hidden="true" />

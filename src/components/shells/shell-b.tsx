@@ -2,7 +2,7 @@
 
 import { useState, useSyncExternalStore, type ReactNode } from "react";
 import Link from "next/link";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname } from "next/navigation";
 import {
     BookUser,
     CalendarDays,
@@ -23,7 +23,6 @@ import {
     UsersRound,
     type LucideIcon,
 } from "lucide-react";
-import { toast } from "sonner";
 import type { SystemRole } from "@/config/permissions";
 import { ROUTES } from "@/config/routes";
 import type { SessionActorDto } from "@/lib/auth/dto";
@@ -35,6 +34,7 @@ import { ThemeToggle } from "@/components/ui/theme-toggle";
 import { BrandMark } from "./brand-mark";
 import { InstallApp } from "./pwa";
 import { SecurityOnboardingBanner } from "./security-onboarding-banner";
+import { useSignOut } from "./sign-out";
 
 interface NavItem {
     label: string;
@@ -301,7 +301,7 @@ function SidebarNavList({
 
 export function ShellB({ actor, activeTerm, children }: ShellBProps) {
     const pathname = usePathname();
-    const router = useRouter();
+    const { signingOut, handleSignOut } = useSignOut();
     const [mobileOpen, setMobileOpen] = useState(false);
 
     const collapsed = useSyncExternalStore(
@@ -318,17 +318,6 @@ export function ShellB({ actor, activeTerm, children }: ShellBProps) {
         } catch {
             // Ignore storage errors in private browsing
         }
-    }
-
-    async function handleSignOut() {
-        try {
-            await fetch(ROUTES.api.auth.logout, { method: "POST" });
-        } catch {
-            // Continue redirect on network hiccup
-        }
-        toast.success("Signed out.");
-        router.push(ROUTES.auth.login);
-        router.refresh();
     }
 
     const roleBadge = formatRoleBadge(actor.systemRole);
@@ -475,8 +464,10 @@ export function ShellB({ actor, activeTerm, children }: ShellBProps) {
                             <Button
                                 variant="ghost"
                                 size="icon"
-                                aria-label="Sign out"
-                                title="Sign out"
+                                disabled={signingOut}
+                                aria-busy={signingOut || undefined}
+                                aria-label={signingOut ? "Signing out" : "Sign out"}
+                                title={signingOut ? "Signing out..." : "Sign out"}
                                 onClick={handleSignOut}
                             >
                                 <LogOut className="size-5" strokeWidth={1.75} aria-hidden="true" />

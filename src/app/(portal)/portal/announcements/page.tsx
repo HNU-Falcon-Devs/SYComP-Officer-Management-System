@@ -4,6 +4,7 @@ import { getDb } from "@/db";
 import { announcements } from "@/db/schema";
 import { requireServerAuth } from "@/lib/auth/server";
 import { sanitizeRichText } from "@/lib/security/sanitize";
+import { SafeHtmlDisplay } from "@/components/editor/rich-text-editor";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 
@@ -68,11 +69,9 @@ export default async function PortalAnnouncementsPage() {
                                 ) : null}
                             </CardHeader>
                             <CardContent>
-                                <div
-                                    className="prose prose-sm max-w-none text-sm leading-relaxed text-foreground"
-                                    dangerouslySetInnerHTML={{
-                                        __html: sanitizeRichText(item.bodyHtml),
-                                    }}
+                                <SafeHtmlDisplay
+                                    html={sanitizeRichText(item.bodyHtml)}
+                                    emptyLabel="No announcement details provided."
                                 />
                             </CardContent>
                         </Card>
