@@ -33,11 +33,11 @@ import {
     manilaDayStartUtc,
     manilaNextDayStartUtc,
 } from "@/lib/admin/audit-logs";
+import { loadActorSummariesByIds } from "@/app/api/events/_lib/queries";
 import type { EligibleOfficerOption } from "@/app/api/events/_lib/validation";
 import {
     isTaskOverdue,
     type EventTaskProgressSummary,
-    type TaskActorSummary,
     type TaskAssigneeDto,
     type TaskDocumentOption,
     type TaskDto,
@@ -61,24 +61,6 @@ export interface LoadedTaskRecord {
         | undefined;
     eventCreatedBy: string | undefined;
     dto: TaskDto;
-}
-
-async function loadActorsMap(
-    db: DbExecutor,
-    ids: Array<string | null | undefined>,
-): Promise<Map<string, TaskActorSummary>> {
-    const unique = Array.from(new Set(ids.filter((id): id is string => Boolean(id))));
-    if (unique.length === 0) return new Map();
-    const rows = await db
-        .select({
-            id: users.id,
-            studentIdNumber: users.studentIdNumber,
-            fullName: users.fullName,
-            systemRole: users.systemRole,
-        })
-        .from(users)
-        .where(inArray(users.id, unique));
-    return new Map(rows.map((row) => [row.id, row]));
 }
 
 async function hydrateTasksDto(
@@ -137,7 +119,7 @@ async function hydrateTasksDto(
             .innerJoin(users, eq(taskAssignees.userId, users.id))
             .where(inArray(taskAssignees.taskId, taskIds))
             .orderBy(asc(users.fullName)),
-        loadActorsMap(
+        loadActorSummariesByIds(
             db,
             rows.flatMap((r) => [r.task.createdBy, r.task.completedBy]),
         ),

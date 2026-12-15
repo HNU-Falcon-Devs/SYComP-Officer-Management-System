@@ -40,7 +40,7 @@ export interface LoadedEventRecord {
     dto: EventDetailDto;
 }
 
-async function loadActorsByIds(
+export async function loadActorSummariesByIds(
     db: DbExecutor,
     ids: Array<string | null | undefined>,
 ): Promise<Map<string, EventActorSummary>> {
@@ -319,7 +319,7 @@ export async function queryEventsList(
 
     const eventIds = rows.map((row) => row.id);
     const [actorMap, committeeCounts, taskCounts, openCpCounts] = await Promise.all([
-        loadActorsByIds(
+        loadActorSummariesByIds(
             db,
             rows.map((r) => r.createdBy),
         ),
@@ -426,7 +426,7 @@ export async function loadEventDetailByIdOrSlug(
         [cpRow],
         [openCpRow],
     ] = await Promise.all([
-        loadActorsByIds(db, [raw.createdBy, raw.approvedBy, raw.publishedBy, raw.completedBy]),
+        loadActorSummariesByIds(db, [raw.createdBy, raw.approvedBy, raw.publishedBy, raw.completedBy]),
         db
             .select({ cnt: count() })
             .from(eventCommittees)

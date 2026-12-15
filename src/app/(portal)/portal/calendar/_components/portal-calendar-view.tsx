@@ -15,30 +15,14 @@ import {
 } from "lucide-react";
 import { formatManilaTimestamp } from "@/lib/admin/audit-logs";
 import type { PublicPortalEventDto } from "@/app/api/events/_lib/validation";
+import {
+    buildManilaMonthGrid,
+    formatCalendarMonthLabel,
+    getManilaYearMonth,
+} from "@/components/event-hub/manila-date";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
-
-function getManilaYearMonth(date: Date): { year: number; month: number } {
-    const parts = new Intl.DateTimeFormat("en-CA", {
-        timeZone: "Asia/Manila",
-        year: "numeric",
-        month: "2-digit",
-    }).formatToParts(date);
-    const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
-    return { year: Number(map.year), month: Number(map.month) - 1 };
-}
-
-function getManilaDayKey(iso: string): string {
-    const parts = new Intl.DateTimeFormat("en-CA", {
-        timeZone: "Asia/Manila",
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit",
-    }).formatToParts(new Date(iso));
-    const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
-    return `${map.year}-${map.month}-${map.day}`;
-}
 
 export function PortalCalendarView({ events }: { events: PublicPortalEventDto[] }) {
     const [viewMode, setViewMode] = useState<"list" | "month">("list");
@@ -57,34 +41,12 @@ export function PortalCalendarView({ events }: { events: PublicPortalEventDto[] 
         return () => window.removeEventListener("keydown", onKeyDown);
     }, [selected]);
 
-    const cells = useMemo(() => {
-        const firstDay = new Date(Date.UTC(calYear, calMonth, 1));
-        const startWeekday = firstDay.getUTCDay();
-        const daysInMonth = new Date(Date.UTC(calYear, calMonth + 1, 0)).getUTCDate();
-        const byDay = new Map<string, PublicPortalEventDto[]>();
-        for (const item of events) {
-            const key = getManilaDayKey(item.startAt);
-            const list = byDay.get(key) ?? [];
-            list.push(item);
-            byDay.set(key, list);
-        }
+    const cells = useMemo(
+        () => buildManilaMonthGrid(calYear, calMonth, events),
+        [calMonth, calYear, events],
+    );
 
-        const grid: Array<{ day: number | null; key: string; items: PublicPortalEventDto[] }> = [];
-        for (let i = 0; i < startWeekday; i += 1) {
-            grid.push({ day: null, key: `empty-${i}`, items: [] });
-        }
-        for (let day = 1; day <= daysInMonth; day += 1) {
-            const key = `${calYear}-${String(calMonth + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
-            grid.push({ day, key, items: byDay.get(key) ?? [] });
-        }
-        return grid;
-    }, [calMonth, calYear, events]);
-
-    const monthLabel = new Intl.DateTimeFormat("en-US", {
-        month: "long",
-        year: "numeric",
-        timeZone: "UTC",
-    }).format(new Date(Date.UTC(calYear, calMonth, 1)));
+    const monthLabel = formatCalendarMonthLabel(calYear, calMonth);
 
     return (
         <div className="flex flex-col gap-5">
