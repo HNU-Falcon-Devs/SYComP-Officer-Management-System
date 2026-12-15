@@ -357,11 +357,163 @@ describe.skipIf(!directUrl)("Portal Home ongoing events & verified attendance su
 
         // Verified attendance excludes ABSENT and excludes unpublished (APPROVED) events
         expect(home.myAttendance).toHaveLength(3);
+        expect(home.checkpointsLoggedCount).toBe(3);
         expect(home.myAttendance.map((r) => r.status).sort()).toEqual([
             "EXCUSED",
             "LATE",
             "PRESENT",
         ]);
+        // D02: distinct events with PRESENT or LATE (ongoingPub has PRESENT, completedEv has LATE + EXCUSED -> 2 distinct events)
+        expect(home.eventsAttendedCount).toBe(2);
+
+        // Public-only DTO verification on upcomingEvents
+        const ongoingDto = home.upcomingEvents.find((e) => e.id === ongoingPub.id);
+        expect(ongoingDto).toBeDefined();
+        expect(ongoingDto?.publicSummary).toBe("Live ongoing event.");
+        expect(ongoingDto?.academicTerm.code).toBeTruthy();
+        expect("descriptionHtml" in (ongoingDto as unknown as Record<string, unknown>)).toBe(false);
+        expect("createdBy" in (ongoingDto as unknown as Record<string, unknown>)).toBe(false);
+    });
+
+    it("counts distinct PRESENT/LATE events without counting EXCUSED-only events or double-counting multi-checkpoint events (D02)", async () => {
+        const suffix = randomUUID().slice(0, 8);
+        const studentId = `PHD2-${suffix}`;
+        const passwordHash = await hashPassword(normalizeDefaultPassword("Member", studentId));
+        const [member, recorder] = await conn.db
+            .insert(users)
+            .values([
+                {
+                    studentIdNumber: studentId,
+                    firstName: "Member",
+                    lastName: suffix,
+                    fullName: `Member ${suffix}`,
+                    passwordHash,
+                    mustChangePassword: false,
+                    systemRole: "MEMBER",
+                    accountStatus: "ACTIVE",
+                },
+                {
+                    studentIdNumber: `PHD2E-${suffix}`,
+                    firstName: "Exec",
+                    lastName: suffix,
+                    fullName: `Exec ${suffix}`,
+                    passwordHash,
+                    mustChangePassword: false,
+                    systemRole: "EXECUTIVE",
+                    accountStatus: "ACTIVE",
+                },
+            ])
+            .returning();
+        createdUserIds.push(member.id, recorder.id);
+
+        const now = new Date("2099-08-15T12:00:00Z");
+        const insertedEvents = await conn.db
+            .insert(events)
+            .values([
+                {
+                    academicTermId: activeTermId,
+                    title: `Multi-CP Event ${suffix}`,
+                    slug: `multi-cp-${suffix.toLowerCase()}`,
+                    descriptionHtml: "<p>Internal details</p>",
+                    publicSummary: "Two attended checkpoints",
+                    venue: "HNU Hall",
+                    startAt: new Date("2099-08-15T08:00:00Z"),
+                    endAt: new Date("2099-08-15T17:00:00Z"),
+                    status: "PUBLISHED",
+                    createdBy: recorder.id,
+                    approvedBy: recorder.id,
+                    approvedAt: now,
+                    publishedBy: recorder.id,
+                    publishedAt: now,
+                },
+                {
+                    academicTermId: activeTermId,
+                    title: `Excused Only Event ${suffix}`,
+                    slug: `excused-only-${suffix.toLowerCase()}`,
+                    descriptionHtml: "<p>Internal details</p>",
+                    publicSummary: "Excused only",
+                    venue: "HNU Gym",
+                    startAt: new Date("2099-08-16T08:00:00Z"),
+                    endAt: new Date("2099-08-16T12:00:00Z"),
+                    status: "COMPLETED",
+                    createdBy: recorder.id,
+                    approvedBy: recorder.id,
+                    approvedAt: now,
+                    publishedBy: recorder.id,
+                    publishedAt: now,
+                    completedBy: recorder.id,
+                    completedAt: now,
+                },
+            ])
+            .returning();
+        for (const ev of insertedEvents) createdEventIds.push(ev.id);
+        const [multiCpEvent, excusedOnlyEvent] = insertedEvents;
+
+        const cps = await conn.db
+            .insert(attendanceCheckpoints)
+            .values([
+                {
+                    eventId: multiCpEvent.id,
+                    label: "AM In",
+                    audienceScope: "ALL",
+                    sortOrder: 1,
+                    status: "CLOSED",
+                    createdBy: recorder.id,
+                },
+                {
+                    eventId: multiCpEvent.id,
+                    label: "PM In",
+                    audienceScope: "ALL",
+                    sortOrder: 2,
+                    status: "CLOSED",
+                    createdBy: recorder.id,
+                },
+                {
+                    eventId: excusedOnlyEvent.id,
+                    label: "Session In",
+                    audienceScope: "ALL",
+                    sortOrder: 1,
+                    status: "CLOSED",
+                    createdBy: recorder.id,
+                },
+            ])
+            .returning();
+        for (const cp of cps) createdCheckpointIds.push(cp.id);
+
+        await conn.db.insert(attendanceRecords).values([
+            {
+                checkpointId: cps[0].id,
+                userId: member.id,
+                status: "PRESENT",
+                recordedVia: "QR_SCAN",
+                recordedBy: recorder.id,
+            },
+            {
+                checkpointId: cps[1].id,
+                userId: member.id,
+                status: "LATE",
+                recordedVia: "MANUAL_EXECUTIVE",
+                recordedBy: recorder.id,
+                lastEditedBy: recorder.id,
+                lastEditedAt: now,
+                editReason: "Late afternoon arrival",
+            },
+            {
+                checkpointId: cps[2].id,
+                userId: member.id,
+                status: "EXCUSED",
+                recordedVia: "MANUAL_EXECUTIVE",
+                recordedBy: recorder.id,
+                lastEditedBy: recorder.id,
+                lastEditedAt: now,
+                editReason: "Excused absence",
+            },
+        ]);
+
+        const home = await loadPortalHomeData(conn.db, member.id, now);
+        // 3 checkpoints logged (PRESENT + LATE + EXCUSED), but only 1 distinct attended event (multiCpEvent)
+        expect(home.checkpointsLoggedCount).toBe(3);
+        expect(home.eventsAttendedCount).toBe(1);
     });
 
     it("shuts down the database client unconditionally when portal-home fixture cleanup throws without affecting unrelated records (R2-F02)", async () => {
