@@ -63,17 +63,45 @@ function decodeEntities(text: string): string {
         .replace(/&amp;/gi, "&");
 }
 
-function extractSafeHref(attrString: string): string | null {
-    const match = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrString);
-    const raw = (match?.[1] ?? match?.[2] ?? match?.[3] ?? "").trim();
-    if (!raw) return null;
+function escapeHtmlAttribute(value: string): string {
+    return value
+        .replace(/&/g, "&amp;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+}
+
+export function parseSafeHref(raw: string): string | null {
+    const trimmed = raw.trim();
+    if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
     try {
-        const parsed = new URL(decodeEntities(raw));
-        if (parsed.protocol === "https:" || parsed.protocol === "mailto:") {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol === "https:") {
+            return parsed.toString();
+        }
+        if (parsed.protocol === "mailto:" && parsed.pathname.trim().length > 0) {
             return parsed.toString();
         }
     } catch {
         return null;
+    }
+    return null;
+}
+
+export function serializeSafeLinkOpenTag(rawHref: string): string | null {
+    const safeHref = parseSafeHref(rawHref);
+    if (!safeHref) return null;
+    return `<a href="${escapeHtmlAttribute(safeHref)}">`;
+}
+
+export function extractSafeHref(attrString: string): string | null {
+    const attrRe = /([^\s"'=<>`/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+    let match: RegExpExecArray | null;
+    while ((match = attrRe.exec(attrString)) !== null) {
+        if (match[1].toLowerCase() !== "href") continue;
+        const raw = match[2] ?? match[3] ?? match[4] ?? "";
+        return parseSafeHref(decodeEntities(raw));
     }
     return null;
 }
@@ -88,7 +116,7 @@ interface ParsedNode {
 function parseAllowlistedHtml(html: string): ParsedNode[] {
     const root: ParsedNode = { tag: null, children: [] };
     const stack: ParsedNode[] = [root];
-    const tokenRe = /<\/?([a-zA-Z0-9-]+)([^>]*)>|([^<]+)/g;
+    const tokenRe = /<\/?([a-zA-Z0-9-]+)((?:[^>"']|"[^"]*"|'[^']*')*)>|([^<]+)/g;
 
     let skipDepth = 0;
     let skipTagName: string | null = null;
@@ -354,11 +382,11 @@ export function RichTextEditor({
         if (disabled) return;
         const href = window.prompt("Enter HTTPS URL:", "https://");
         if (!href) return;
-        const trimmed = href.trim();
-        if (!trimmed.startsWith("https://") && !trimmed.startsWith("mailto:")) {
+        const openTag = serializeSafeLinkOpenTag(href);
+        if (!openTag) {
             return;
         }
-        insertWrap(`<a href="${trimmed}">`, "</a>", "Reference link");
+        insertWrap(openTag, "</a>", "Reference link");
     }
 
     const toolbarBtnClass =
