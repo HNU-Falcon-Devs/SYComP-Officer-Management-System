@@ -47,6 +47,7 @@ interface DirectoryTableProps {
     initialTotal: number;
     terms: TermOption[];
     initialTermId: string;
+    initialStatusFilter?: AccountStatus | "";
 }
 
 function StatusBadge({ status }: { status: AccountStatus }) {
@@ -80,12 +81,13 @@ export function DirectoryTable({
     initialTotal,
     terms,
     initialTermId,
+    initialStatusFilter = "",
 }: DirectoryTableProps) {
     const router = useRouter();
     const [items, setItems] = useState<DirectoryUserItem[]>(initialItems);
     const [total, setTotal] = useState(initialTotal);
     const [q, setQ] = useState("");
-    const [statusFilter, setStatusFilter] = useState("");
+    const [statusFilter, setStatusFilter] = useState<AccountStatus | "">(initialStatusFilter);
     const [roleFilter, setRoleFilter] = useState("");
     const [termId, setTermId] = useState(initialTermId);
     const [loading, setLoading] = useState(false);
@@ -195,7 +197,11 @@ export function DirectoryTable({
                     aria-live="polite"
                     className="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/10 p-3.5 text-sm font-medium text-destructive"
                 >
-                    <AlertCircle className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                    <AlertCircle
+                        className="mt-0.5 size-4 shrink-0"
+                        strokeWidth={1.75}
+                        aria-hidden="true"
+                    />
                     <span>{errorMsg}</span>
                 </div>
             ) : null}
@@ -220,7 +226,7 @@ export function DirectoryTable({
                         <select
                             aria-label="Filter by account status"
                             value={statusFilter}
-                            onChange={(e) => setStatusFilter(e.target.value)}
+                            onChange={(e) => setStatusFilter(e.target.value as AccountStatus | "")}
                             className="min-h-11 rounded-md border border-border bg-muted px-3 text-sm sm:min-h-10"
                         >
                             <option value="">All Statuses</option>
@@ -255,7 +261,11 @@ export function DirectoryTable({
                             </select>
                             <Button type="submit" disabled={loading}>
                                 {loading ? (
-                                    <Loader2 className="size-4 animate-spin" strokeWidth={1.75} aria-hidden="true" />
+                                    <Loader2
+                                        className="size-4 animate-spin"
+                                        strokeWidth={1.75}
+                                        aria-hidden="true"
+                                    />
                                 ) : (
                                     "Filter"
                                 )}
@@ -308,7 +318,10 @@ export function DirectoryTable({
                                 />
                             </div>
                             <div className="flex flex-wrap items-end gap-2">
-                                <Button type="submit" disabled={savingAction || reason.trim().length < 5}>
+                                <Button
+                                    type="submit"
+                                    disabled={savingAction || reason.trim().length < 5}
+                                >
                                     Save Status
                                 </Button>
                                 <Button
@@ -316,7 +329,11 @@ export function DirectoryTable({
                                     disabled={savingAction || reason.trim().length < 5}
                                     onClick={handleAdminPasswordReset}
                                 >
-                                    <KeyRound className="size-4" strokeWidth={1.75} aria-hidden="true" />
+                                    <KeyRound
+                                        className="size-4"
+                                        strokeWidth={1.75}
+                                        aria-hidden="true"
+                                    />
                                     Reset Password
                                 </Button>
                                 <Button variant="ghost" onClick={() => setManagedUser(null)}>
