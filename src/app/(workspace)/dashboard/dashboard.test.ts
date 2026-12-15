@@ -1,28 +1,19 @@
 import { describe, expect, it } from "vitest";
+import { isTaskOverdue } from "@/app/api/tasks/_lib/validation";
 import {
     formatCommitteeCompletion,
     groupOfficerTasks,
-    isDashboardTaskOverdue,
     type OfficerTaskLike,
 } from "./_lib/helpers";
 
 describe("dashboard helpers", () => {
     const now = new Date("2026-10-15T04:00:00.000Z"); // 2026-10-15 12:00:00 PHT
 
-    it("never marks null deadlines as overdue and respects exact cutoff", () => {
-        expect(isDashboardTaskOverdue({ status: "TO_DO", dueAt: null }, now.getTime())).toBe(false);
-        expect(
-            isDashboardTaskOverdue(
-                { status: "TO_DO", dueAt: "2026-10-15T03:59:59.000Z" },
-                now.getTime(),
-            ),
-        ).toBe(true);
-        expect(
-            isDashboardTaskOverdue(
-                { status: "IN_PROGRESS", dueAt: "2026-10-15T04:00:00.000Z" },
-                now.getTime(),
-            ),
-        ).toBe(false);
+    it("never marks null deadlines or DONE tasks as overdue and respects exact cutoff", () => {
+        expect(isTaskOverdue("TO_DO", null, now.getTime())).toBe(false);
+        expect(isTaskOverdue("TO_DO", "2026-10-15T03:59:59.000Z", now.getTime())).toBe(true);
+        expect(isTaskOverdue("IN_PROGRESS", "2026-10-15T04:00:00.000Z", now.getTime())).toBe(false);
+        expect(isTaskOverdue("DONE", "2026-10-15T03:59:59.000Z", now.getTime())).toBe(false);
     });
 
     it("groups officer tasks accurately by status and 7-day due-soon window without duplication", () => {

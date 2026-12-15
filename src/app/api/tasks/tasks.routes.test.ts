@@ -2126,4 +2126,203 @@ describe.skipIf(!directUrl)("M3B Tasks & Deliverables routes (local Supabase)", 
             if (blockingTaskId) createdTaskIds.push(blockingTaskId);
         }
     });
+
+    it("supports opt-in actionableOnly overdue filtering without exposing historical or unauthorized DRAFT tasks", async () => {
+        const suffix = randomUUID().slice(0, 8);
+        const passwordHash = await hashPassword(normalizeDefaultPassword("ActOnly", suffix));
+
+        const [exec, officerA, officerB] = await conn.db
+            .insert(users)
+            .values([
+                {
+                    studentIdNumber: `AOE-${suffix}`,
+                    firstName: "ActExec",
+                    lastName: suffix,
+                    fullName: `Act Exec ${suffix}`,
+                    passwordHash,
+                    mustChangePassword: false,
+                    systemRole: "EXECUTIVE",
+                    accountStatus: "ACTIVE",
+                },
+                {
+                    studentIdNumber: `AOA-${suffix}`,
+                    firstName: "ActOffA",
+                    lastName: suffix,
+                    fullName: `Act Officer A ${suffix}`,
+                    passwordHash,
+                    mustChangePassword: false,
+                    systemRole: "OFFICER",
+                    accountStatus: "ACTIVE",
+                },
+                {
+                    studentIdNumber: `AOB-${suffix}`,
+                    firstName: "ActOffB",
+                    lastName: suffix,
+                    fullName: `Act Officer B ${suffix}`,
+                    passwordHash,
+                    mustChangePassword: false,
+                    systemRole: "OFFICER",
+                    accountStatus: "ACTIVE",
+                },
+            ])
+            .returning();
+        createdUserIds.push(exec.id, officerA.id, officerB.id);
+
+        const pastDue = new Date(Date.now() - 3 * 86_400_000);
+        const futureStart = new Date(Date.now() + 7 * 86_400_000);
+
+        const [publishedEv, completedEv, officerADraftEv] = await conn.db
+            .insert(events)
+            .values([
+                {
+                    academicTermId: activeTermId,
+                    title: `AO Published ${suffix}`,
+                    slug: `ao-published-${suffix.toLowerCase()}`,
+                    descriptionHtml: "<p>Pub</p>",
+                    publicSummary: "Published.",
+                    venue: "Hall A",
+                    startAt: futureStart,
+                    endAt: new Date(futureStart.getTime() + 3_600_000),
+                    status: "PUBLISHED",
+                    createdBy: exec.id,
+                    approvedBy: exec.id,
+                    approvedAt: pastDue,
+                    publishedBy: exec.id,
+                    publishedAt: pastDue,
+                },
+                {
+                    academicTermId: activeTermId,
+                    title: `AO Completed ${suffix}`,
+                    slug: `ao-completed-${suffix.toLowerCase()}`,
+                    descriptionHtml: "<p>Comp</p>",
+                    publicSummary: "Completed.",
+                    venue: "Hall B",
+                    startAt: pastDue,
+                    endAt: new Date(pastDue.getTime() + 3_600_000),
+                    status: "COMPLETED",
+                    createdBy: exec.id,
+                    approvedBy: exec.id,
+                    approvedAt: pastDue,
+                    publishedBy: exec.id,
+                    publishedAt: pastDue,
+                    completedBy: exec.id,
+                    completedAt: pastDue,
+                },
+                {
+                    academicTermId: activeTermId,
+                    title: `AO Draft ${suffix}`,
+                    slug: `ao-draft-${suffix.toLowerCase()}`,
+                    descriptionHtml: "<p>Draft</p>",
+                    publicSummary: "Draft.",
+                    venue: "Hall C",
+                    startAt: futureStart,
+                    endAt: new Date(futureStart.getTime() + 3_600_000),
+                    status: "DRAFT",
+                    createdBy: officerA.id,
+                },
+            ])
+            .returning();
+        createdEventIds.push(publishedEv.id, completedEv.id, officerADraftEv.id);
+
+        const [generalTask, publishedTask, completedTask, draftTask] = await conn.db
+            .insert(tasks)
+            .values([
+                {
+                    academicTermId: activeTermId,
+                    eventId: null,
+                    title: `AO General Overdue ${suffix}`,
+                    status: "TO_DO",
+                    priority: "MEDIUM",
+                    dueAt: pastDue,
+                    createdBy: exec.id,
+                },
+                {
+                    academicTermId: activeTermId,
+                    eventId: publishedEv.id,
+                    title: `AO Published Overdue ${suffix}`,
+                    status: "IN_PROGRESS",
+                    priority: "HIGH",
+                    dueAt: pastDue,
+                    createdBy: exec.id,
+                },
+                {
+                    academicTermId: activeTermId,
+                    eventId: completedEv.id,
+                    title: `AO Completed Overdue ${suffix}`,
+                    status: "TO_DO",
+                    priority: "HIGH",
+                    dueAt: pastDue,
+                    createdBy: exec.id,
+                },
+                {
+                    academicTermId: activeTermId,
+                    eventId: officerADraftEv.id,
+                    title: `AO Draft Overdue ${suffix}`,
+                    status: "TO_DO",
+                    priority: "LOW",
+                    dueAt: pastDue,
+                    createdBy: officerA.id,
+                },
+            ])
+            .returning();
+        createdTaskIds.push(generalTask.id, publishedTask.id, completedTask.id, draftTask.id);
+
+        const execSession = await createSession(conn.db, {
+            userId: exec.id,
+            roleTierSnapshot: "EXECUTIVE",
+        });
+        cookieJar.value = execSession.token;
+
+        const actionableRes = await tasksGet(
+            makeJsonRequest(
+                `/api/tasks?scope=all&termId=${activeTermId}&overdueOnly=true&actionableOnly=true&limit=100`,
+                "GET",
+            ),
+        );
+        expect(actionableRes.status).toBe(200);
+        const actionableBody = (await actionableRes.json()) as {
+            data: { items: Array<{ id: string }> };
+        };
+        const actionableIds = actionableBody.data.items.map((item) => item.id);
+        expect(actionableIds).toContain(generalTask.id);
+        expect(actionableIds).toContain(publishedTask.id);
+        expect(actionableIds).not.toContain(completedTask.id);
+        expect(actionableIds).not.toContain(draftTask.id);
+
+        const historicalRes = await tasksGet(
+            makeJsonRequest(
+                `/api/tasks?scope=all&termId=${activeTermId}&overdueOnly=true&limit=100`,
+                "GET",
+            ),
+        );
+        expect(historicalRes.status).toBe(200);
+        const historicalBody = (await historicalRes.json()) as {
+            data: { items: Array<{ id: string }> };
+        };
+        const historicalIds = historicalBody.data.items.map((item) => item.id);
+        expect(historicalIds).toContain(completedTask.id);
+
+        const invalidRes = await tasksGet(
+            makeJsonRequest(`/api/tasks?scope=all&actionableOnly=invalid`, "GET"),
+        );
+        expect(invalidRes.status).toBe(400);
+
+        // Officer B with actionableOnly=true still cannot see Officer A's DRAFT task
+        const officerBSession = await createSession(conn.db, {
+            userId: officerB.id,
+            roleTierSnapshot: "OFFICER",
+        });
+        cookieJar.value = officerBSession.token;
+        const officerRes = await tasksGet(
+            makeJsonRequest(
+                `/api/tasks?scope=all&termId=${activeTermId}&overdueOnly=true&actionableOnly=true&limit=100`,
+                "GET",
+            ),
+        );
+        expect(officerRes.status).toBe(200);
+        const officerBody = (await officerRes.json()) as {
+            data: { items: Array<{ id: string }> };
+        };
+        expect(officerBody.data.items.map((item) => item.id)).not.toContain(draftTask.id);
+    });
 });

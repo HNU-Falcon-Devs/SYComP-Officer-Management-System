@@ -19,11 +19,22 @@ export default async function TasksPage({ searchParams }: TasksPageProps) {
         loadTasksWorkspaceMeta(db, actor.id),
     ]);
 
-    const { scope, termId, status, overdueOnly, eventId } = parseTasksPageFilters(rawParams, {
-        defaultScope,
-        terms: meta.terms,
-        events: meta.events,
-    });
+    const { scope, termId, status, overdueOnly, actionableOnly, eventId } = parseTasksPageFilters(
+        rawParams,
+        {
+            defaultScope,
+            terms: meta.terms,
+            events: meta.events,
+        },
+    );
+    const workspaceKey = JSON.stringify([
+        scope,
+        termId ?? null,
+        status ?? null,
+        overdueOnly,
+        actionableOnly,
+        eventId ?? null,
+    ]);
 
     const listResult = await queryTasksList(db, actor, {
         scope,
@@ -32,6 +43,7 @@ export default async function TasksPage({ searchParams }: TasksPageProps) {
         eventId,
         generalOnly: false,
         overdueOnly,
+        actionableOnly,
         page: 1,
         limit: TASKS_DEFAULT_LIMIT,
     });
@@ -46,6 +58,7 @@ export default async function TasksPage({ searchParams }: TasksPageProps) {
                 </p>
             </div>
             <TasksWorkspace
+                key={workspaceKey}
                 actorId={actor.id}
                 userRole={actor.systemRole}
                 defaultScope={scope}
@@ -62,6 +75,7 @@ export default async function TasksPage({ searchParams }: TasksPageProps) {
                     termId: termId ?? "",
                     status: status ?? "",
                     overdueOnly,
+                    actionableOnly,
                     eventId: eventId ?? "",
                 }}
             />

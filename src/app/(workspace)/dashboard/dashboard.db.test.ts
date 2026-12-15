@@ -18,6 +18,7 @@ import {
     users,
 } from "@/db/schema";
 import { hashPassword, normalizeDefaultPassword } from "@/lib/auth/password";
+import { queryTasksList } from "@/app/api/tasks/_lib/queries";
 import {
     loadExecutiveDashboardData,
     loadOfficerDashboardData,
@@ -105,12 +106,14 @@ describe.skipIf(!directUrl)("Workspace Dashboard role-scoped loaders", () => {
                     await tx
                         .delete(officerAppointments)
                         .where(inArray(officerAppointments.userId, createdUserIds));
-                    await tx.delete(users).where(inArray(users.id, createdUserIds));
                 }
                 if (createdTermIds.length > 0) {
                     await tx
                         .delete(academicTerms)
                         .where(inArray(academicTerms.id, createdTermIds));
+                }
+                if (createdUserIds.length > 0) {
+                    await tx.delete(users).where(inArray(users.id, createdUserIds));
                 }
 
                 await tx.execute(
@@ -764,5 +767,366 @@ describe.skipIf(!directUrl)("Workspace Dashboard role-scoped loaders", () => {
                 throw new Error("__ROLLBACK_NO_ACTIVE_TERM_TEST__");
             }),
         ).rejects.toThrow("__ROLLBACK_NO_ACTIVE_TERM_TEST__");
+    });
+
+    it("maintains overdue drill-down parity with actionableOnly, preserves historical visibility, and prioritizes ONGOING meetings with OPEN checkpoints", async () => {
+        const suffix = randomUUID().slice(0, 8);
+        const passwordHash = await hashPassword(normalizeDefaultPassword("Parity", suffix));
+
+        await expect(
+            conn.db.transaction(async (tx) => {
+                const now = new Date();
+                const pastDue = new Date(now.getTime() - 5 * 86_400_000);
+                const futureDue = new Date(now.getTime() + 14 * 86_400_000);
+
+                // Isolate this test on a dedicated synthetic ACTIVE term inside a rolled-back transaction
+                await tx
+                    .update(academicTerms)
+                    .set({ status: "CLOSED", closedAt: now })
+                    .where(eq(academicTerms.status, "ACTIVE"));
+
+                const [exec, officerA, officerB] = await tx
+                    .insert(users)
+                    .values([
+                        {
+                            studentIdNumber: `PE-${suffix}`,
+                            firstName: "ParityExec",
+                            lastName: suffix,
+                            fullName: `Parity Exec ${suffix}`,
+                            passwordHash,
+                            mustChangePassword: false,
+                            systemRole: "EXECUTIVE",
+                            accountStatus: "ACTIVE",
+                        },
+                        {
+                            studentIdNumber: `POA-${suffix}`,
+                            firstName: "ParityOffA",
+                            lastName: suffix,
+                            fullName: `Parity Officer A ${suffix}`,
+                            passwordHash,
+                            mustChangePassword: false,
+                            systemRole: "OFFICER",
+                            accountStatus: "ACTIVE",
+                        },
+                        {
+                            studentIdNumber: `POB-${suffix}`,
+                            firstName: "ParityOffB",
+                            lastName: suffix,
+                            fullName: `Parity Officer B ${suffix}`,
+                            passwordHash,
+                            mustChangePassword: false,
+                            systemRole: "OFFICER",
+                            accountStatus: "ACTIVE",
+                        },
+                    ])
+                    .returning();
+
+                const [isolatedActiveTerm, closedTerm] = await tx
+                    .insert(academicTerms)
+                    .values([
+                        {
+                            code: `PARITY-ACTIVE-${suffix}`,
+                            name: `Parity Active Term ${suffix}`,
+                            startDate: "2026-08-01",
+                            endDate: "2026-12-31",
+                            status: "ACTIVE",
+                            createdBy: exec.id,
+                            activatedAt: pastDue,
+                        },
+                        {
+                            code: `PARITY-CLOSED-${suffix}`,
+                            name: `Parity Closed Term ${suffix}`,
+                            startDate: "2025-01-01",
+                            endDate: "2025-05-01",
+                            status: "CLOSED",
+                            createdBy: exec.id,
+                            closedAt: new Date("2025-05-01T00:00:00.000Z"),
+                        },
+                    ])
+                    .returning();
+
+                const execActor = { id: exec.id, systemRole: "EXECUTIVE" as const };
+
+                const [approvedEv, publishedEv, completedEv] = await tx
+                    .insert(events)
+                    .values([
+                        {
+                            academicTermId: isolatedActiveTerm.id,
+                            title: `Parity Approved Event ${suffix}`,
+                            slug: `parity-approved-${suffix.toLowerCase()}`,
+                            descriptionHtml: "<p>Approved</p>",
+                            publicSummary: "Approved event summary.",
+                            venue: "HNU Room 101",
+                            startAt: futureDue,
+                            endAt: new Date(futureDue.getTime() + 3_600_000),
+                            status: "APPROVED",
+                            createdBy: exec.id,
+                            approvedBy: exec.id,
+                            approvedAt: pastDue,
+                        },
+                        {
+                            academicTermId: isolatedActiveTerm.id,
+                            title: `Parity Published Event ${suffix}`,
+                            slug: `parity-published-${suffix.toLowerCase()}`,
+                            descriptionHtml: "<p>Published</p>",
+                            publicSummary: "Published event summary.",
+                            venue: "HNU Room 102",
+                            startAt: futureDue,
+                            endAt: new Date(futureDue.getTime() + 3_600_000),
+                            status: "PUBLISHED",
+                            createdBy: exec.id,
+                            approvedBy: exec.id,
+                            approvedAt: pastDue,
+                            publishedBy: exec.id,
+                            publishedAt: pastDue,
+                        },
+                        {
+                            academicTermId: isolatedActiveTerm.id,
+                            title: `Parity Completed Event ${suffix}`,
+                            slug: `parity-completed-${suffix.toLowerCase()}`,
+                            descriptionHtml: "<p>Completed</p>",
+                            publicSummary: "Completed event summary.",
+                            venue: "HNU Room 103",
+                            startAt: pastDue,
+                            endAt: new Date(pastDue.getTime() + 3_600_000),
+                            status: "COMPLETED",
+                            createdBy: exec.id,
+                            approvedBy: exec.id,
+                            approvedAt: pastDue,
+                            publishedBy: exec.id,
+                            publishedAt: pastDue,
+                            completedBy: exec.id,
+                            completedAt: pastDue,
+                        },
+                    ])
+                    .returning();
+
+                const [
+                    generalOverdueTask,
+                    approvedMultiAssigneeOverdueTask,
+                    publishedOverdueTask,
+                    completedEventOverdueTask,
+                    donePastDueTask,
+                    nullDeadlineTask,
+                    futureDeadlineTask,
+                    closedTermOverdueTask,
+                ] = await tx
+                    .insert(tasks)
+                    .values([
+                        {
+                            academicTermId: isolatedActiveTerm.id,
+                            eventId: null,
+                            title: `General Overdue ${suffix}`,
+                            status: "TO_DO",
+                            priority: "HIGH",
+                            dueAt: pastDue,
+                            createdBy: exec.id,
+                        },
+                        {
+                            academicTermId: isolatedActiveTerm.id,
+                            eventId: approvedEv.id,
+                            title: `Approved Multi-Assignee Overdue ${suffix}`,
+                            status: "IN_PROGRESS",
+                            priority: "URGENT",
+                            dueAt: pastDue,
+                            createdBy: exec.id,
+                        },
+                        {
+                            academicTermId: isolatedActiveTerm.id,
+                            eventId: publishedEv.id,
+                            title: `Published Overdue ${suffix}`,
+                            status: "FOR_REVIEW",
+                            priority: "MEDIUM",
+                            dueAt: pastDue,
+                            createdBy: exec.id,
+                        },
+                        {
+                            academicTermId: isolatedActiveTerm.id,
+                            eventId: completedEv.id,
+                            title: `Completed Event Unfinished Overdue ${suffix}`,
+                            status: "TO_DO",
+                            priority: "HIGH",
+                            dueAt: pastDue,
+                            createdBy: exec.id,
+                        },
+                        {
+                            academicTermId: isolatedActiveTerm.id,
+                            eventId: publishedEv.id,
+                            title: `Done Past Due ${suffix}`,
+                            status: "DONE",
+                            priority: "LOW",
+                            dueAt: pastDue,
+                            completedBy: exec.id,
+                            completedAt: now,
+                            createdBy: exec.id,
+                        },
+                        {
+                            academicTermId: isolatedActiveTerm.id,
+                            eventId: publishedEv.id,
+                            title: `Null Deadline Open ${suffix}`,
+                            status: "TO_DO",
+                            priority: "LOW",
+                            dueAt: null,
+                            createdBy: exec.id,
+                        },
+                        {
+                            academicTermId: isolatedActiveTerm.id,
+                            eventId: publishedEv.id,
+                            title: `Future Deadline Open ${suffix}`,
+                            status: "TO_DO",
+                            priority: "LOW",
+                            dueAt: futureDue,
+                            createdBy: exec.id,
+                        },
+                        {
+                            academicTermId: closedTerm.id,
+                            eventId: null,
+                            title: `Closed Term Overdue ${suffix}`,
+                            status: "TO_DO",
+                            priority: "HIGH",
+                            dueAt: pastDue,
+                            createdBy: exec.id,
+                        },
+                    ])
+                    .returning();
+
+                await tx.insert(taskAssignees).values([
+                    {
+                        taskId: approvedMultiAssigneeOverdueTask.id,
+                        userId: officerA.id,
+                        assignedBy: exec.id,
+                    },
+                    {
+                        taskId: approvedMultiAssigneeOverdueTask.id,
+                        userId: officerB.id,
+                        assignedBy: exec.id,
+                    },
+                ]);
+
+                // Meetings: older SCHEDULED (with an OPEN checkpoint) vs two newer ONGOING meetings
+                const [olderScheduledMeeting, ongoingMeetingFirst, ongoingMeetingSecond] = await tx
+                    .insert(meetings)
+                    .values([
+                        {
+                            academicTermId: isolatedActiveTerm.id,
+                            title: `Older Scheduled Meeting ${suffix}`,
+                            status: "SCHEDULED",
+                            scheduledStartAt: new Date("2026-10-01T01:00:00.000Z"),
+                            scheduledEndAt: new Date("2026-10-01T02:00:00.000Z"),
+                            createdBy: exec.id,
+                        },
+                        {
+                            academicTermId: isolatedActiveTerm.id,
+                            title: `Ongoing Meeting First ${suffix}`,
+                            status: "ONGOING",
+                            scheduledStartAt: new Date("2026-10-02T01:00:00.000Z"),
+                            scheduledEndAt: new Date("2026-10-02T02:00:00.000Z"),
+                            createdBy: exec.id,
+                        },
+                        {
+                            academicTermId: isolatedActiveTerm.id,
+                            title: `Ongoing Meeting Second ${suffix}`,
+                            status: "ONGOING",
+                            scheduledStartAt: new Date("2026-10-03T01:00:00.000Z"),
+                            scheduledEndAt: new Date("2026-10-03T02:00:00.000Z"),
+                            createdBy: exec.id,
+                        },
+                    ])
+                    .returning();
+
+                const [, , ongoingOpenCp] = await tx
+                    .insert(attendanceCheckpoints)
+                    .values([
+                        {
+                            meetingId: olderScheduledMeeting.id,
+                            label: `Older Scheduled Open CP ${suffix}`,
+                            audienceScope: "OFFICERS_ONLY",
+                            sortOrder: 1,
+                            status: "OPEN",
+                            createdBy: exec.id,
+                        },
+                        {
+                            meetingId: ongoingMeetingFirst.id,
+                            label: `Ongoing Scheduled CP ${suffix}`,
+                            audienceScope: "OFFICERS_ONLY",
+                            sortOrder: 1,
+                            status: "SCHEDULED",
+                            createdBy: exec.id,
+                        },
+                        {
+                            meetingId: ongoingMeetingFirst.id,
+                            label: `Ongoing Open CP ${suffix}`,
+                            audienceScope: "OFFICERS_ONLY",
+                            sortOrder: 2,
+                            status: "OPEN",
+                            createdBy: exec.id,
+                        },
+                    ])
+                    .returning();
+
+                const execData = await loadExecutiveDashboardData(tx, now);
+                const officerData = await loadOfficerDashboardData(
+                    tx,
+                    { id: officerA.id, systemRole: "OFFICER" },
+                    now,
+                );
+                const actionableList = await queryTasksList(tx, execActor, {
+                    scope: "all",
+                    termId: isolatedActiveTerm.id,
+                    generalOnly: false,
+                    overdueOnly: true,
+                    actionableOnly: true,
+                    page: 1,
+                    limit: 100,
+                });
+                const historicalOverdueList = await queryTasksList(tx, execActor, {
+                    scope: "all",
+                    termId: isolatedActiveTerm.id,
+                    generalOnly: false,
+                    overdueOnly: true,
+                    actionableOnly: false,
+                    page: 1,
+                    limit: 100,
+                });
+
+                // Exactly 3 actionable overdue tasks: general + approved (counted once despite 2 assignees) + published
+                expect(execData.oversight.overdueDeliverablesCount).toBe(3);
+                expect(actionableList.total).toBe(3);
+
+                const actionableIds = actionableList.items.map((t) => t.id);
+                expect(actionableIds).toContain(generalOverdueTask.id);
+                expect(actionableIds).toContain(approvedMultiAssigneeOverdueTask.id);
+                expect(actionableIds).toContain(publishedOverdueTask.id);
+                expect(actionableIds).not.toContain(completedEventOverdueTask.id);
+                expect(actionableIds).not.toContain(donePastDueTask.id);
+                expect(actionableIds).not.toContain(nullDeadlineTask.id);
+                expect(actionableIds).not.toContain(futureDeadlineTask.id);
+                expect(actionableIds).not.toContain(closedTermOverdueTask.id);
+
+                // Ordinary overdueOnly without actionableOnly preserves completed-event historical tasks
+                expect(historicalOverdueList.total).toBe(4);
+                const historicalIds = historicalOverdueList.items.map((t) => t.id);
+                expect(historicalIds).toContain(completedEventOverdueTask.id);
+                expect(historicalIds).not.toContain(donePastDueTask.id);
+                expect(historicalIds).not.toContain(nullDeadlineTask.id);
+                expect(historicalIds).not.toContain(closedTermOverdueTask.id);
+
+                // Meeting priority: ONGOING before SCHEDULED, deterministic within status, and OPEN checkpoint selected from upcomingMeetings[0]
+                expect(execData.oversight.upcomingMeetings.map((m) => m.id)).toEqual([
+                    ongoingMeetingFirst.id,
+                    ongoingMeetingSecond.id,
+                    olderScheduledMeeting.id,
+                ]);
+                expect(execData.oversight.nextMeetingOpenCheckpointId).toBe(ongoingOpenCp.id);
+
+                expect(officerData.upcomingMeetings.map((m) => m.id)).toEqual([
+                    ongoingMeetingFirst.id,
+                    ongoingMeetingSecond.id,
+                    olderScheduledMeeting.id,
+                ]);
+
+                throw new Error("__ROLLBACK_PARITY_AND_MEETINGS_TEST__");
+            }),
+        ).rejects.toThrow("__ROLLBACK_PARITY_AND_MEETINGS_TEST__");
     });
 });

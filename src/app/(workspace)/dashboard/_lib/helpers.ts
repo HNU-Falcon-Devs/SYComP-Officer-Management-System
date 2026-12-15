@@ -13,15 +13,6 @@ export interface GroupedOfficerTasks<T extends OfficerTaskLike> {
     upcomingToDo: T[];
 }
 
-export function isDashboardTaskOverdue(
-    task: Pick<OfficerTaskLike, "status" | "dueAt">,
-    nowMs: number,
-): boolean {
-    if (!task.dueAt) return false;
-    const dueMs = Date.parse(task.dueAt);
-    return !Number.isNaN(dueMs) && dueMs < nowMs;
-}
-
 export function groupOfficerTasks<T extends OfficerTaskLike>(
     tasks: readonly T[],
     now: Date = new Date(),

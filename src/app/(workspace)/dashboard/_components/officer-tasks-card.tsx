@@ -7,7 +7,7 @@ import { ArrowRight, CalendarClock, CheckSquare } from "lucide-react";
 import { toast } from "sonner";
 import { ROUTES } from "@/config/routes";
 import { formatManilaTimestamp } from "@/lib/admin/audit-logs";
-import type { TaskStatus } from "@/app/api/tasks/_lib/validation";
+import { isTaskOverdue, type TaskStatus } from "@/app/api/tasks/_lib/validation";
 import {
     TaskOverdueBadge,
     TaskPriorityBadge,
@@ -15,7 +15,7 @@ import {
 } from "@/components/event-hub/task-badges";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { groupOfficerTasks, isDashboardTaskOverdue } from "../_lib/helpers";
+import { groupOfficerTasks } from "../_lib/helpers";
 import type { OfficerDashboardTaskItem } from "../_lib/queries";
 
 interface OfficerTasksCardProps {
@@ -25,8 +25,21 @@ interface OfficerTasksCardProps {
 
 export function OfficerTasksCard({ initialTasks, renderedAtIso }: OfficerTasksCardProps) {
     const router = useRouter();
-    const [tasks, setTasks] = useState<OfficerDashboardTaskItem[]>(initialTasks);
+    const [pendingOverrides, setPendingOverrides] = useState<{
+        baseline: OfficerDashboardTaskItem[];
+        updates: Record<string, Extract<TaskStatus, "IN_PROGRESS" | "FOR_REVIEW">>;
+    } | null>(null);
     const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
+
+    const tasks = useMemo(() => {
+        if (!pendingOverrides || pendingOverrides.baseline !== initialTasks) {
+            return initialTasks;
+        }
+        return initialTasks.map((item) => {
+            const nextStatus = pendingOverrides.updates[item.id];
+            return nextStatus ? { ...item, status: nextStatus } : item;
+        });
+    }, [initialTasks, pendingOverrides]);
 
     const referenceDate = useMemo(() => new Date(renderedAtIso), [renderedAtIso]);
     const nowMs = referenceDate.getTime();
@@ -51,9 +64,13 @@ export function OfficerTasksCard({ initialTasks, renderedAtIso }: OfficerTasksCa
                 toast.error(payload.error?.message ?? "Unable to update task status.");
                 return;
             }
-            setTasks((prev) =>
-                prev.map((item) => (item.id === task.id ? { ...item, status: nextStatus } : item)),
-            );
+            setPendingOverrides((prev) => ({
+                baseline: initialTasks,
+                updates: {
+                    ...(prev?.baseline === initialTasks ? prev.updates : {}),
+                    [task.id]: nextStatus,
+                },
+            }));
             toast.success(
                 nextStatus === "IN_PROGRESS"
                     ? `Started "${task.title}".`
@@ -136,7 +153,11 @@ export function OfficerTasksCard({ initialTasks, renderedAtIso }: OfficerTasksCa
                                 </div>
                                 <ul className="divide-y divide-border">
                                     {group.items.map((task) => {
-                                        const overdue = isDashboardTaskOverdue(task, nowMs);
+                                        const overdue = isTaskOverdue(
+                                            task.status,
+                                            task.dueAt,
+                                            nowMs,
+                                        );
                                         const busy = busyTaskId === task.id;
                                         return (
                                             <li

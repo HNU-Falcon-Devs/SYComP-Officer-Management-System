@@ -10,6 +10,7 @@ export interface ParsedTasksPageFilters {
     termId: string | undefined;
     status: TaskStatus | undefined;
     overdueOnly: boolean;
+    actionableOnly: boolean;
     eventId: string | undefined;
 }
 
@@ -29,6 +30,7 @@ export function parseTasksPageFilters(
     const rawTermId = asScalar(rawParams?.termId);
     const rawStatus = asScalar(rawParams?.status);
     const rawOverdueOnly = asScalar(rawParams?.overdueOnly);
+    const rawActionableOnly = asScalar(rawParams?.actionableOnly);
     const rawEventId = asScalar(rawParams?.eventId);
 
     const scope: "mine" | "all" =
@@ -40,6 +42,7 @@ export function parseTasksPageFilters(
     const status: TaskStatus | undefined =
         rawStatus && VALID_TASK_STATUSES.has(rawStatus) ? (rawStatus as TaskStatus) : undefined;
     const overdueOnly = rawOverdueOnly === "true";
+    const actionableOnly = rawActionableOnly === "true";
     const eventId =
         rawEventId &&
         isUuidString(rawEventId) &&
@@ -49,5 +52,5 @@ export function parseTasksPageFilters(
             ? rawEventId
             : undefined;
 
-    return { scope, termId, status, overdueOnly, eventId };
+    return { scope, termId, status, overdueOnly, actionableOnly, eventId };
 }

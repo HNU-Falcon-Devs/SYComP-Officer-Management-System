@@ -70,11 +70,11 @@ describe("Tasks validation and transition helpers", () => {
         expect(isPgForeignKeyViolation({ code: "23505" })).toBe(false);
     });
 
-    it("parses and validates tasks list query params including due date range", () => {
+    it("parses and validates tasks list query params including actionableOnly and due date range", () => {
         const parsed = tasksListQuerySchema.safeParse(
             parseTasksSearchParams(
                 new URLSearchParams(
-                    "scope=mine&status=IN_PROGRESS&priority=URGENT&overdueOnly=true&dueFrom=2026-11-01&dueTo=2026-11-30",
+                    "scope=mine&status=IN_PROGRESS&priority=URGENT&overdueOnly=true&actionableOnly=true&dueFrom=2026-11-01&dueTo=2026-11-30",
                 ),
             ),
         );
@@ -82,7 +82,21 @@ describe("Tasks validation and transition helpers", () => {
         if (parsed.success) {
             expect(parsed.data.scope).toBe("mine");
             expect(parsed.data.overdueOnly).toBe(true);
+            expect(parsed.data.actionableOnly).toBe(true);
         }
+
+        const defaultActionable = tasksListQuerySchema.safeParse(
+            parseTasksSearchParams(new URLSearchParams("overdueOnly=true")),
+        );
+        expect(defaultActionable.success).toBe(true);
+        if (defaultActionable.success) {
+            expect(defaultActionable.data.actionableOnly).toBe(false);
+        }
+
+        const badActionable = tasksListQuerySchema.safeParse(
+            parseTasksSearchParams(new URLSearchParams("actionableOnly=yes")),
+        );
+        expect(badActionable.success).toBe(false);
 
         const badRange = tasksListQuerySchema.safeParse(
             parseTasksSearchParams(new URLSearchParams("dueFrom=2026-11-30&dueTo=2026-11-01")),

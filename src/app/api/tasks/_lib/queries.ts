@@ -9,6 +9,7 @@ import {
     gte,
     ilike,
     inArray,
+    isNotNull,
     isNull,
     lt,
     ne,
@@ -371,9 +372,22 @@ export async function queryTasksList(
         );
     }
 
+    const now = new Date();
+
     if (query.overdueOnly) {
         conditions.push(ne(tasks.status, "DONE"));
-        conditions.push(lt(tasks.dueAt, new Date()));
+        conditions.push(isNotNull(tasks.dueAt));
+        conditions.push(lt(tasks.dueAt, now));
+    }
+
+    if (query.actionableOnly) {
+        const actionableGuard = or(
+            isNull(tasks.eventId),
+            inArray(events.status, ["APPROVED", "PUBLISHED"]),
+        );
+        if (actionableGuard) {
+            conditions.push(actionableGuard);
+        }
     }
 
     if (query.q) {
@@ -394,7 +408,6 @@ export async function queryTasksList(
 
     const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
     const offset = (query.page - 1) * query.limit;
-    const now = new Date();
 
     const [agg] = await db
         .select({

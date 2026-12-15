@@ -66,6 +66,7 @@ export interface TasksWorkspaceInitialFilters {
     termId?: string;
     status?: TaskStatus | "";
     overdueOnly?: boolean;
+    actionableOnly?: boolean;
     eventId?: string;
 }
 
@@ -234,6 +235,7 @@ export function TasksWorkspace({
     const [dueFrom, setDueFrom] = useState("");
     const [dueTo, setDueTo] = useState("");
     const [overdueOnly, setOverdueOnly] = useState(initialFilters?.overdueOnly ?? false);
+    const [actionableOnly, setActionableOnly] = useState(initialFilters?.actionableOnly ?? false);
 
     const [loading, setLoading] = useState(false);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -280,6 +282,7 @@ export function TasksWorkspace({
             nextDueFrom?: string;
             nextDueTo?: string;
             nextOverdueOnly?: boolean;
+            nextActionableOnly?: boolean;
             nextQ?: string;
         }) => {
             const effPage = overrides?.targetPage ?? 1;
@@ -293,6 +296,7 @@ export function TasksWorkspace({
             const effDueFrom = overrides?.nextDueFrom ?? dueFrom;
             const effDueTo = overrides?.nextDueTo ?? dueTo;
             const effOverdue = overrides?.nextOverdueOnly ?? overdueOnly;
+            const effActionableOnly = overrides?.nextActionableOnly ?? actionableOnly;
             const effQ = overrides?.nextQ ?? q;
 
             const params = new URLSearchParams({
@@ -313,6 +317,7 @@ export function TasksWorkspace({
             if (effDueFrom) params.set("dueFrom", effDueFrom);
             if (effDueTo) params.set("dueTo", effDueTo);
             if (effOverdue) params.set("overdueOnly", "true");
+            if (effActionableOnly) params.set("actionableOnly", "true");
             if (effQ.trim()) params.set("q", effQ.trim());
 
             await executeSequencedTasksFetch({
@@ -330,6 +335,7 @@ export function TasksWorkspace({
             });
         },
         [
+            actionableOnly,
             assigneeFilter,
             committeeFilter,
             dueFrom,
@@ -551,6 +557,22 @@ export function TasksWorkspace({
                                 onClick={() => {
                                     setTermFilter("");
                                     void fetchTasks({ targetPage: 1, nextTerm: "" });
+                                }}
+                                className="inline-flex size-6 items-center justify-center rounded-full text-muted-foreground hover:bg-card hover:text-foreground"
+                            >
+                                <X className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                            </button>
+                        </span>
+                    ) : null}
+                    {actionableOnly ? (
+                        <span className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-border bg-muted px-3 text-xs font-medium text-foreground sm:min-h-9">
+                            <span>Actionable events &amp; general only</span>
+                            <button
+                                type="button"
+                                aria-label="Clear actionable-only filter"
+                                onClick={() => {
+                                    setActionableOnly(false);
+                                    void fetchTasks({ targetPage: 1, nextActionableOnly: false });
                                 }}
                                 className="inline-flex size-6 items-center justify-center rounded-full text-muted-foreground hover:bg-card hover:text-foreground"
                             >

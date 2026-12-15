@@ -19,6 +19,7 @@ export default async function EventsPage({ searchParams }: EventsPageProps) {
     ]);
 
     const { view, termId, status, q } = parseEventsPageFilters(rawParams, meta.terms);
+    const workspaceKey = JSON.stringify([view, termId ?? null, status ?? null, q ?? null]);
 
     const listResult = await queryEventsList(db, actor, {
         view: view !== "all" ? view : undefined,
@@ -39,6 +40,7 @@ export default async function EventsPage({ searchParams }: EventsPageProps) {
                 </p>
             </div>
             <EventsWorkspace
+                key={workspaceKey}
                 initialItems={listResult.items}
                 initialTotal={listResult.total}
                 terms={meta.terms}

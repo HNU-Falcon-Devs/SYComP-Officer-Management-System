@@ -20,8 +20,6 @@ import { loadOpenScannerCheckpoints } from "@/lib/attendance/validation";
 import type { EventStatus } from "@/app/api/events/_lib/validation";
 import type { TaskPriority, TaskStatus } from "@/app/api/tasks/_lib/validation";
 
-export const DUE_SOON_WINDOW_DAYS = 7;
-
 export const SUPER_ADMIN_GOVERNANCE_AUDIT_ACTIONS = [
     "MASTERLIST_IMPORTED",
     "USER_STATUS_CHANGED",
@@ -137,7 +135,6 @@ export interface ActiveEventOversightItem {
     title: string;
     status: "APPROVED" | "PUBLISHED";
     startAt: string;
-    committeeCount: number;
     committeeTaskTotal: number;
     committeeTaskDone: number;
     checkpoints: {
@@ -334,7 +331,11 @@ async function loadActiveTermOperationalOversight(
                     inArray(meetings.status, ["SCHEDULED", "ONGOING"]),
                 ),
             )
-            .orderBy(asc(meetings.scheduledStartAt), asc(meetings.id))
+            .orderBy(
+                sql`CASE WHEN ${meetings.status} = 'ONGOING' THEN 0 ELSE 1 END ASC`,
+                asc(meetings.scheduledStartAt),
+                asc(meetings.id),
+            )
             .limit(3),
         db
             .select({ userId: officerAppointments.userId })
@@ -413,11 +414,9 @@ async function loadActiveTermOperationalOversight(
         ]);
 
     const eventById = new Map(activeEventRows.map((ev) => [ev.id, ev]));
-    const committeeCountByEvent = new Map<string, number>();
     const reassignmentWarnings: CommitteeHeadReassignmentWarning[] = [];
 
     for (const c of committeeRows) {
-        committeeCountByEvent.set(c.eventId, (committeeCountByEvent.get(c.eventId) ?? 0) + 1);
         const ev = eventById.get(c.eventId);
         if (!ev) continue;
 
@@ -489,7 +488,6 @@ async function loadActiveTermOperationalOversight(
             title: ev.title,
             status: ev.status as "APPROVED" | "PUBLISHED",
             startAt: ev.startAt.toISOString(),
-            committeeCount: committeeCountByEvent.get(ev.id) ?? 0,
             committeeTaskTotal: taskStats.total,
             committeeTaskDone: taskStats.done,
             checkpoints: cpStats,
@@ -644,19 +642,15 @@ export async function loadOfficerDashboardData(
                         inArray(meetings.status, ["SCHEDULED", "ONGOING"]),
                     ),
                 )
-                .orderBy(asc(meetings.scheduledStartAt), asc(meetings.id))
+                .orderBy(
+                    sql`CASE WHEN ${meetings.status} = 'ONGOING' THEN 0 ELSE 1 END ASC`,
+                    asc(meetings.scheduledStartAt),
+                    asc(meetings.id),
+                )
                 .limit(5),
         ]);
 
-    // Deduplicate committees defensively and compute committee-only task completion
-    const uniqueCommitteeMap = new Map<string, (typeof committeeRows)[number]>();
-    for (const row of committeeRows) {
-        if (!uniqueCommitteeMap.has(row.id)) {
-            uniqueCommitteeMap.set(row.id, row);
-        }
-    }
-    const uniqueCommittees = Array.from(uniqueCommitteeMap.values());
-    const committeeIds = uniqueCommittees.map((c) => c.id);
+    const committeeIds = committeeRows.map((c) => c.id);
 
     const committeeTaskStats =
         committeeIds.length > 0
@@ -683,7 +677,7 @@ export async function loadOfficerDashboardData(
         statsMap.set(row.committeeId, curr);
     }
 
-    const committees: OfficerDashboardCommitteeItem[] = uniqueCommittees
+    const committees: OfficerDashboardCommitteeItem[] = committeeRows
         .map((c) => {
             const stats = statsMap.get(c.id) ?? { total: 0, done: 0 };
             return {

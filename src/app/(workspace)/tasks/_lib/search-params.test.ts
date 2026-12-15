@@ -22,6 +22,7 @@ describe("parseTasksPageFilters", () => {
                     termId: termA,
                     status: "IN_PROGRESS",
                     overdueOnly: "true",
+                    actionableOnly: "true",
                     eventId: eventA,
                 },
                 { ...meta, defaultScope: "mine" },
@@ -31,13 +32,14 @@ describe("parseTasksPageFilters", () => {
             termId: termA,
             status: "IN_PROGRESS",
             overdueOnly: true,
+            actionableOnly: true,
             eventId: eventA,
         });
 
         // Event from termB is cleared when filtered to termA
         expect(
             parseTasksPageFilters(
-                { termId: termA, eventId: eventB },
+                { termId: termA, eventId: eventB, actionableOnly: "false" },
                 { ...meta, defaultScope: "all" },
             ),
         ).toEqual({
@@ -45,6 +47,7 @@ describe("parseTasksPageFilters", () => {
             termId: termA,
             status: undefined,
             overdueOnly: false,
+            actionableOnly: false,
             eventId: undefined,
         });
     });
@@ -55,6 +58,7 @@ describe("parseTasksPageFilters", () => {
             termId: undefined,
             status: undefined,
             overdueOnly: false,
+            actionableOnly: false,
             eventId: undefined,
         });
 
@@ -65,6 +69,7 @@ describe("parseTasksPageFilters", () => {
                     termId: [termA, termB],
                     status: ["TO_DO", "DONE"],
                     overdueOnly: ["true", "false"],
+                    actionableOnly: ["true", "false"],
                     eventId: [eventA, eventB],
                 },
                 { ...meta, defaultScope: "mine" },
@@ -74,6 +79,7 @@ describe("parseTasksPageFilters", () => {
             termId: undefined,
             status: undefined,
             overdueOnly: false,
+            actionableOnly: false,
             eventId: undefined,
         });
     });

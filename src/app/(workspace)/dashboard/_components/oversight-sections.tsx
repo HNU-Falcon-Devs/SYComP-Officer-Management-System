@@ -47,7 +47,7 @@ export function GovernanceAttentionStrip({
     const termParam = activeTerm ? `&termId=${encodeURIComponent(activeTerm.id)}` : "";
     const pendingHref = `${ROUTES.workspace.events}?status=PENDING_REVIEW${termParam}`;
     const approvedHref = `${ROUTES.workspace.events}?status=APPROVED${termParam}`;
-    const overdueHref = `${ROUTES.workspace.tasks}?scope=all&overdueOnly=true${termParam}`;
+    const overdueHref = `${ROUTES.workspace.tasks}?scope=all&overdueOnly=true&actionableOnly=true${termParam}`;
 
     return (
         <section
