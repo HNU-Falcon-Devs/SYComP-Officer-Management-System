@@ -1,24 +1,12 @@
 import { getDb } from "@/db";
 import { requireServerAuth } from "@/lib/auth/server";
-import { isUuidString } from "@/app/api/events/_lib/validation";
 import { loadTasksWorkspaceMeta, queryTasksList } from "@/app/api/tasks/_lib/queries";
-import {
-    TASK_STATUSES,
-    TASKS_DEFAULT_LIMIT,
-    type TaskStatus,
-} from "@/app/api/tasks/_lib/validation";
+import { TASKS_DEFAULT_LIMIT } from "@/app/api/tasks/_lib/validation";
 import { TasksWorkspace } from "./_components/tasks-workspace";
-
-const VALID_TASK_STATUSES = new Set<string>(TASK_STATUSES);
+import { parseTasksPageFilters, type RawSearchParams } from "./_lib/search-params";
 
 interface TasksPageProps {
-    searchParams?: Promise<{
-        scope?: string;
-        termId?: string;
-        status?: string;
-        overdueOnly?: string;
-        eventId?: string;
-    }>;
+    searchParams?: Promise<RawSearchParams>;
 }
 
 export default async function TasksPage({ searchParams }: TasksPageProps) {
@@ -27,39 +15,15 @@ export default async function TasksPage({ searchParams }: TasksPageProps) {
 
     const defaultScope = actor.systemRole === "OFFICER" ? "mine" : "all";
     const [rawParams, meta] = await Promise.all([
-        searchParams ?? Promise.resolve({}),
+        searchParams ?? Promise.resolve({} as RawSearchParams),
         loadTasksWorkspaceMeta(db, actor.id),
     ]);
 
-    const params = rawParams as {
-        scope?: string;
-        termId?: string;
-        status?: string;
-        overdueOnly?: string;
-        eventId?: string;
-    };
-
-    const scope: "mine" | "all" =
-        params.scope === "mine" || params.scope === "all" ? params.scope : defaultScope;
-    const termId =
-        params.termId &&
-        isUuidString(params.termId) &&
-        meta.terms.some((t) => t.id === params.termId)
-            ? params.termId
-            : undefined;
-    const status: TaskStatus | undefined =
-        params.status && VALID_TASK_STATUSES.has(params.status)
-            ? (params.status as TaskStatus)
-            : undefined;
-    const overdueOnly = params.overdueOnly === "true";
-    const eventId =
-        params.eventId &&
-        isUuidString(params.eventId) &&
-        meta.events.some(
-            (ev) => ev.id === params.eventId && (!termId || ev.academicTermId === termId),
-        )
-            ? params.eventId
-            : undefined;
+    const { scope, termId, status, overdueOnly, eventId } = parseTasksPageFilters(rawParams, {
+        defaultScope,
+        terms: meta.terms,
+        events: meta.events,
+    });
 
     const listResult = await queryTasksList(db, actor, {
         scope,
