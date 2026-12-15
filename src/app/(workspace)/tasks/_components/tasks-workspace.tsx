@@ -62,6 +62,13 @@ interface TermOption {
     status: "DRAFT" | "ACTIVE" | "CLOSED";
 }
 
+export interface TasksWorkspaceInitialFilters {
+    termId?: string;
+    status?: TaskStatus | "";
+    overdueOnly?: boolean;
+    eventId?: string;
+}
+
 export interface TasksWorkspaceProps {
     actorId: string;
     userRole: SystemRole;
@@ -75,6 +82,7 @@ export interface TasksWorkspaceProps {
     committees: TaskWorkspaceCommitteeOption[];
     eligibleOfficers: EligibleOfficerOption[];
     documents: TaskDocumentOption[];
+    initialFilters?: TasksWorkspaceInitialFilters;
 }
 
 export function reconcileTaskTermFilters(
@@ -180,6 +188,7 @@ export function TasksWorkspace({
     committees,
     eligibleOfficers,
     documents,
+    initialFilters,
 }: TasksWorkspaceProps) {
     const isExecutive = userRole === "EXECUTIVE";
     const isSuperAdmin = userRole === "SUPER_ADMIN";
@@ -214,15 +223,17 @@ export function TasksWorkspace({
 
     // Filter state
     const [q, setQ] = useState("");
-    const [statusFilter, setStatusFilter] = useState<TaskStatus | "">("");
+    const [statusFilter, setStatusFilter] = useState<TaskStatus | "">(
+        initialFilters?.status ?? "",
+    );
     const [priorityFilter, setPriorityFilter] = useState<TaskPriority | "">("");
-    const [eventFilter, setEventFilter] = useState("");
+    const [eventFilter, setEventFilter] = useState(initialFilters?.eventId ?? "");
     const [committeeFilter, setCommitteeFilter] = useState("");
     const [assigneeFilter, setAssigneeFilter] = useState("");
-    const [termFilter, setTermFilter] = useState("");
+    const [termFilter, setTermFilter] = useState(initialFilters?.termId ?? "");
     const [dueFrom, setDueFrom] = useState("");
     const [dueTo, setDueTo] = useState("");
-    const [overdueOnly, setOverdueOnly] = useState(false);
+    const [overdueOnly, setOverdueOnly] = useState(initialFilters?.overdueOnly ?? false);
 
     const [loading, setLoading] = useState(false);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
