@@ -4,6 +4,7 @@ import { useSyncExternalStore, type ReactNode } from "react";
 import { WifiOff } from "lucide-react";
 import { ThemeProvider } from "next-themes";
 import { Toaster } from "sonner";
+import { PwaRegistration } from "@/components/shells/pwa";
 
 function subscribeOnlineStatus(callback: () => void) {
     window.addEventListener("online", callback);
@@ -59,7 +60,7 @@ export function Providers({ children }: { children: ReactNode }) {
             disableTransitionOnChange
         >
             <OfflineBanner />
-            {children}
+            <PwaRegistration>{children}</PwaRegistration>
             <Toaster
                 position="top-right"
                 toastOptions={{
