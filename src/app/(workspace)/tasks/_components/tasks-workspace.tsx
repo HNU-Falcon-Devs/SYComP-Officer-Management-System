@@ -4,7 +4,6 @@ import { useCallback, useMemo, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
 import {
     AlertCircle,
-    ArrowRight,
     CalendarClock,
     CheckCircle2,
     CheckSquare,
@@ -16,12 +15,9 @@ import {
     Eye,
     List,
     Loader2,
-    Pencil,
     Plus,
-    RotateCcw,
     Search,
     ShieldAlert,
-    Trash2,
     X,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -47,6 +43,12 @@ import {
     TaskStatusBadge,
 } from "@/components/event-hub/task-badges";
 import { TaskFormModal } from "@/components/event-hub/task-form-modal";
+import {
+    getTaskWorkflowPermissions,
+    isTaskWorkflowLocked,
+    TASK_STATUS_LABELS,
+    TaskWorkflowControls,
+} from "@/components/event-hub/task-workflow-controls";
 import { Badge } from "@/components/ui/badge";
 import { BreakGlassModal } from "@/components/ui/break-glass-modal";
 import { Button } from "@/components/ui/button";
@@ -74,13 +76,6 @@ export interface TasksWorkspaceProps {
     eligibleOfficers: EligibleOfficerOption[];
     documents: TaskDocumentOption[];
 }
-
-const STATUS_LABELS: Record<TaskStatus, string> = {
-    TO_DO: "To Do",
-    IN_PROGRESS: "In Progress",
-    FOR_REVIEW: "For Review",
-    DONE: "Done",
-};
 
 export function reconcileTaskTermFilters(
     nextTerm: string,
@@ -344,22 +339,13 @@ export function TasksWorkspace({
     }
 
     function getTaskPermissions(task: TaskDto) {
-        const isPreApprovalEvent =
-            task.event?.status === "DRAFT" ||
-            task.event?.status === "PENDING_REVIEW" ||
-            task.event?.status === "NEEDS_REVISION";
-        const isLocked =
-            task.academicTerm.status === "CLOSED" ||
-            task.event?.status === "COMPLETED" ||
-            task.event?.status === "REJECTED" ||
-            isPreApprovalEvent;
-        const isOwnCommitteeHead = Boolean(
-            task.committee && headedCommitteeIds.has(task.committee.id),
-        );
-        const canManage = !isLocked && (isSuperAdmin || isExecutive || isOwnCommitteeHead);
-        const isAssigned = task.assignees.some((a) => a.userId === actorId);
-        const canProgress = canManage || (!isLocked && isAssigned);
-        return { canManage, canProgress, isLocked };
+        return getTaskWorkflowPermissions({
+            task,
+            actorId,
+            userRole,
+            headedCommitteeIds,
+            isLocked: isTaskWorkflowLocked(task),
+        });
     }
 
     async function runStatusUpdate(
@@ -390,7 +376,7 @@ export function TasksWorkspace({
             }
             setItems((prev) => prev.map((t) => (t.id === task.id ? payload.data!.task : t)));
             setPendingBg(null);
-            toast.success(`Task moved to ${STATUS_LABELS[nextStatus]}.`);
+            toast.success(`Task moved to ${TASK_STATUS_LABELS[nextStatus]}.`);
             void fetchTasks({ targetPage: page });
         } catch {
             setErrorMsg("Network error while updating task status.");
@@ -433,7 +419,7 @@ export function TasksWorkspace({
             setErrorMsg(null);
             setPendingBg({
                 actionLabel: nextStatus === "DONE" ? "TASK_COMPLETED" : "TASK_STATUS_UPDATED",
-                targetLabel: `${task.title} -> ${STATUS_LABELS[nextStatus]}`,
+                targetLabel: `${task.title} -> ${TASK_STATUS_LABELS[nextStatus]}`,
                 run: (reason) => runStatusUpdate(task, nextStatus, reason),
             });
             return;
@@ -459,112 +445,19 @@ export function TasksWorkspace({
 
     function renderActions(task: TaskDto) {
         const { canManage, canProgress } = getTaskPermissions(task);
-        const busy = busyTaskId === task.id;
         return (
-            <div className="flex flex-wrap items-center gap-1.5">
-                {canProgress && task.status === "TO_DO" ? (
-                    <Button
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        disabled={busy}
-                        onClick={() => requestStatusChange(task, "IN_PROGRESS")}
-                    >
-                        <ArrowRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                        <span>Start</span>
-                    </Button>
-                ) : null}
-                {canProgress && task.status === "IN_PROGRESS" ? (
-                    <Button
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        disabled={busy}
-                        onClick={() => requestStatusChange(task, "FOR_REVIEW")}
-                    >
-                        <ArrowRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                        <span>Submit for Review</span>
-                    </Button>
-                ) : null}
-                {canManage && task.status === "FOR_REVIEW" ? (
-                    <>
-                        <Button
-                            type="button"
-                            size="sm"
-                            disabled={busy}
-                            onClick={() => requestStatusChange(task, "DONE")}
-                        >
-                            <CheckCircle2 className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                            <span>Mark Done</span>
-                        </Button>
-                        <Button
-                            type="button"
-                            variant="secondary"
-                            size="sm"
-                            disabled={busy}
-                            onClick={() => requestStatusChange(task, "IN_PROGRESS")}
-                        >
-                            <RotateCcw className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                            <span>Return</span>
-                        </Button>
-                    </>
-                ) : null}
-                {canManage && task.status !== "DONE" && task.status !== "FOR_REVIEW" ? (
-                    <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        disabled={busy}
-                        onClick={() => requestStatusChange(task, "DONE")}
-                    >
-                        <CheckCircle2 className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                        <span>Done</span>
-                    </Button>
-                ) : null}
-                {canManage && task.status === "DONE" ? (
-                    <Button
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        disabled={busy}
-                        onClick={() => requestStatusChange(task, "IN_PROGRESS")}
-                    >
-                        <RotateCcw className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                        <span>Reopen</span>
-                    </Button>
-                ) : null}
-                {canManage ? (
-                    <>
-                        <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            disabled={busy}
-                            aria-label={`Edit ${task.title}`}
-                            onClick={() => {
-                                setEditingTask(task);
-                                setFormOpen(true);
-                            }}
-                        >
-                            <Pencil className="size-4" strokeWidth={1.75} aria-hidden="true" />
-                        </Button>
-                        <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            disabled={busy}
-                            aria-label={`Delete ${task.title}`}
-                            onClick={() => requestDelete(task)}
-                        >
-                            <Trash2
-                                className="size-4 text-destructive"
-                                strokeWidth={1.75}
-                                aria-hidden="true"
-                            />
-                        </Button>
-                    </>
-                ) : null}
-            </div>
+            <TaskWorkflowControls
+                task={task}
+                canManage={canManage}
+                canProgress={canProgress}
+                busy={busyTaskId === task.id}
+                onStatusChange={requestStatusChange}
+                onEdit={(selected) => {
+                    setEditingTask(selected);
+                    setFormOpen(true);
+                }}
+                onDelete={requestDelete}
+            />
         );
     }
 
@@ -744,7 +637,7 @@ export function TasksWorkspace({
                             <option value="">All Statuses</option>
                             {TASK_STATUSES.map((st) => (
                                 <option key={st} value={st}>
-                                    {STATUS_LABELS[st]}
+                                    {TASK_STATUS_LABELS[st]}
                                 </option>
                             ))}
                         </select>

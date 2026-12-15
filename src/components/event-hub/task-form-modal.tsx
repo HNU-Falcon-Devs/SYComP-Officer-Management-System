@@ -15,26 +15,9 @@ import {
     type TaskWorkspaceCommitteeOption,
     type TaskWorkspaceEventOption,
 } from "@/app/api/tasks/_lib/validation";
+import { toManilaDateTimeLocal } from "@/components/event-hub/manila-date";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-
-function toManilaDateTimeLocal(iso: string | null): string {
-    if (!iso) return "";
-    const date = new Date(iso);
-    if (Number.isNaN(date.getTime())) return "";
-    const parts = new Intl.DateTimeFormat("en-CA", {
-        timeZone: "Asia/Manila",
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-        hourCycle: "h23",
-    }).formatToParts(date);
-    const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
-    const hour = map.hour === "24" ? "00" : map.hour;
-    return `${map.year}-${map.month}-${map.day}T${hour}:${map.minute}`;
-}
 
 export interface TaskFormModalProps {
     open: boolean;
