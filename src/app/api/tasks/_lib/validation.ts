@@ -70,6 +70,10 @@ export const tasksListQuerySchema = z
             .enum(["true", "false"])
             .optional()
             .transform((val) => val === "true"),
+        actionableOnly: z
+            .enum(["true", "false"])
+            .optional()
+            .transform((val) => val === "true"),
         q: z.string().trim().max(120).optional(),
         dueFrom: z.string().refine(isValidCalendarDate, "Use a valid YYYY-MM-DD date.").optional(),
         dueTo: z.string().refine(isValidCalendarDate, "Use a valid YYYY-MM-DD date.").optional(),
@@ -98,6 +102,7 @@ export function parseTasksSearchParams(searchParams: URLSearchParams) {
         priority: getParam("priority"),
         assigneeId: getParam("assigneeId"),
         overdueOnly: getParam("overdueOnly"),
+        actionableOnly: getParam("actionableOnly"),
         q: getParam("q"),
         dueFrom: getParam("dueFrom"),
         dueTo: getParam("dueTo"),

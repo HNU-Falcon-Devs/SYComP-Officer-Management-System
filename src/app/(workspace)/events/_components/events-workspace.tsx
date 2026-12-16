@@ -49,6 +49,7 @@ interface EventsWorkspaceProps {
     initialTotal: number;
     terms: TermOption[];
     activeTerm: TermOption | null;
+    initialFilters?: Partial<EventsFilterState>;
 }
 
 export type EventsFilterView = "all" | "proposals" | "active" | "archived";
@@ -263,7 +264,13 @@ export function EventsWorkspace({
     initialTotal,
     terms,
     activeTerm,
+    initialFilters,
 }: EventsWorkspaceProps) {
+    const startView: EventsFilterView = initialFilters?.view ?? "all";
+    const startTermId = initialFilters?.termId ?? "";
+    const startStatus: EventStatus | "" = initialFilters?.status ?? "";
+    const startQ = initialFilters?.q ?? "";
+
     // Independent list view state
     const [listItems, setListItems] = useState<EventListItemDto[]>(initialItems);
     const [listTotal, setListTotal] = useState(initialTotal);
@@ -271,7 +278,12 @@ export function EventsWorkspace({
     const [listLoading, setListLoading] = useState(false);
     const [listErrorMsg, setListErrorMsg] = useState<string | null>(null);
     const [listLoadedFiltersKey, setListLoadedFiltersKey] = useState<string | null>(() =>
-        buildEventsFilterKey({ view: "all", termId: "", status: "", q: "" }),
+        buildEventsFilterKey({
+            view: startView,
+            termId: startTermId,
+            status: startStatus,
+            q: startQ,
+        }),
     );
     const listSeqRef = useRef(0);
 
@@ -288,11 +300,11 @@ export function EventsWorkspace({
 
     // Shared filter & mode state
     const [viewMode, setViewMode] = useState<"list" | "calendar">("list");
-    const [filterView, setFilterView] = useState<EventsFilterView>("all");
-    const [termFilter, setTermFilter] = useState("");
-    const [statusFilter, setStatusFilter] = useState<EventStatus | "">("");
-    const [q, setQ] = useState("");
-    const [appliedQ, setAppliedQ] = useState("");
+    const [filterView, setFilterView] = useState<EventsFilterView>(startView);
+    const [termFilter, setTermFilter] = useState(startTermId);
+    const [statusFilter, setStatusFilter] = useState<EventStatus | "">(startStatus);
+    const [q, setQ] = useState(startQ);
+    const [appliedQ, setAppliedQ] = useState(startQ);
 
     const fetchListEvents = useCallback(
         async (opts?: {

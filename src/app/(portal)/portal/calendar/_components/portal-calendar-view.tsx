@@ -1,17 +1,14 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import {
     Archive,
     Calendar,
-    CalendarClock,
     ChevronLeft,
     ChevronRight,
     Globe,
     List,
     MapPin,
-    Users,
-    X,
 } from "lucide-react";
 import { formatManilaTimestamp } from "@/lib/admin/audit-logs";
 import type { PublicPortalEventDto } from "@/app/api/events/_lib/validation";
@@ -23,6 +20,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { PublicEventDetail } from "./public-event-detail";
 
 export function PortalCalendarView({ events }: { events: PublicPortalEventDto[] }) {
     const [viewMode, setViewMode] = useState<"list" | "month">("list");
@@ -31,15 +29,6 @@ export function PortalCalendarView({ events }: { events: PublicPortalEventDto[] 
     const initialYm = getManilaYearMonth(new Date());
     const [calYear, setCalYear] = useState(initialYm.year);
     const [calMonth, setCalMonth] = useState(initialYm.month);
-
-    useEffect(() => {
-        if (!selected) return;
-        const onKeyDown = (e: KeyboardEvent) => {
-            if (e.key === "Escape") setSelected(null);
-        };
-        window.addEventListener("keydown", onKeyDown);
-        return () => window.removeEventListener("keydown", onKeyDown);
-    }, [selected]);
 
     const cells = useMemo(
         () => buildManilaMonthGrid(calYear, calMonth, events),
@@ -242,111 +231,7 @@ export function PortalCalendarView({ events }: { events: PublicPortalEventDto[] 
                 </Card>
             )}
 
-            {selected ? (
-                <div
-                    className="fixed inset-0 z-50 flex items-end justify-center bg-foreground/30 p-0 md:items-center md:p-4"
-                    role="dialog"
-                    aria-modal="true"
-                    aria-labelledby="portal-event-detail-title"
-                >
-                    <div
-                        className="w-full max-w-lg rounded-t-[14px] border border-border bg-card p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom))] md:rounded-[14px] md:pb-5"
-                        style={{ boxShadow: "var(--shadow-overlay-md)" }}
-                    >
-                        <div className="flex items-start justify-between gap-3 border-b border-border pb-3">
-                            <div>
-                                <div className="flex flex-wrap items-center gap-2">
-                                    {selected.status === "PUBLISHED" ? (
-                                        <Badge variant="success">
-                                            <Globe
-                                                className="size-3"
-                                                strokeWidth={1.75}
-                                                aria-hidden="true"
-                                            />
-                                            PUBLISHED
-                                        </Badge>
-                                    ) : (
-                                        <Badge variant="neutral">
-                                            <Archive
-                                                className="size-3"
-                                                strokeWidth={1.75}
-                                                aria-hidden="true"
-                                            />
-                                            COMPLETED
-                                        </Badge>
-                                    )}
-                                    <Badge variant="neutral" className="font-mono">
-                                        {selected.academicTerm.code}
-                                    </Badge>
-                                </div>
-                                <h2
-                                    id="portal-event-detail-title"
-                                    className="mt-2 text-lg font-semibold"
-                                >
-                                    {selected.title}
-                                </h2>
-                            </div>
-                            <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon"
-                                aria-label="Close event details"
-                                onClick={() => setSelected(null)}
-                            >
-                                <X className="size-4" strokeWidth={1.75} aria-hidden="true" />
-                            </Button>
-                        </div>
-
-                        <div className="mt-4 flex flex-col gap-3 text-sm">
-                            {selected.publicSummary ? (
-                                <p className="leading-relaxed text-foreground">
-                                    {selected.publicSummary}
-                                </p>
-                            ) : (
-                                <p className="text-muted-foreground">
-                                    No additional public summary provided.
-                                </p>
-                            )}
-
-                            <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted/40 p-3 text-xs">
-                                <div className="flex items-center gap-2">
-                                    <CalendarClock
-                                        className="size-3.5 text-muted-foreground"
-                                        strokeWidth={1.75}
-                                        aria-hidden="true"
-                                    />
-                                    <span className="font-mono text-foreground">
-                                        {formatManilaTimestamp(selected.startAt)} &ndash;{" "}
-                                        {formatManilaTimestamp(selected.endAt)}
-                                    </span>
-                                </div>
-                                {selected.venue ? (
-                                    <div className="flex items-center gap-2">
-                                        <MapPin
-                                            className="size-3.5 text-muted-foreground"
-                                            strokeWidth={1.75}
-                                            aria-hidden="true"
-                                        />
-                                        <span className="text-foreground">{selected.venue}</span>
-                                    </div>
-                                ) : null}
-                                {selected.targetAudience ? (
-                                    <div className="flex items-center gap-2">
-                                        <Users
-                                            className="size-3.5 text-muted-foreground"
-                                            strokeWidth={1.75}
-                                            aria-hidden="true"
-                                        />
-                                        <span className="text-foreground">
-                                            {selected.targetAudience}
-                                        </span>
-                                    </div>
-                                ) : null}
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            ) : null}
+            <PublicEventDetail event={selected} onClose={() => setSelected(null)} />
         </div>
     );
 }
