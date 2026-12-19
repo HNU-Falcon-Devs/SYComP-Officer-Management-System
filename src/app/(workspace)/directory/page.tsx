@@ -1,4 +1,5 @@
 import { and, asc, count, desc, eq, inArray } from "drizzle-orm";
+import { ACCOUNT_STATUSES, type AccountStatus } from "@/config/permissions";
 import { getDb } from "@/db";
 import { academicTerms, officerAppointments, users } from "@/db/schema";
 import { requireServerAuth } from "@/lib/auth/server";
@@ -8,8 +9,25 @@ import {
     type TermOption,
 } from "@/components/admin/directory-table";
 
-export default async function DirectoryPage() {
+interface DirectoryPageProps {
+    searchParams: Promise<Record<string, string | string[] | undefined>>;
+}
+
+function parseInitialStatusFilter(raw: string | string[] | undefined): AccountStatus | "" {
+    const candidate = Array.isArray(raw) ? raw[0] : raw;
+    if (candidate && (ACCOUNT_STATUSES as readonly string[]).includes(candidate)) {
+        return candidate as AccountStatus;
+    }
+    return "";
+}
+
+export default async function DirectoryPage({ searchParams }: DirectoryPageProps) {
     const { actor } = await requireServerAuth("directory:view");
+    const resolvedSearchParams = await searchParams;
+    const initialStatusFilter = parseInitialStatusFilter(resolvedSearchParams.status);
+    const userWhereClause = initialStatusFilter
+        ? eq(users.accountStatus, initialStatusFilter)
+        : undefined;
     const db = getDb();
 
     const [termsRows, [{ total }], userRows] = await Promise.all([
@@ -21,7 +39,7 @@ export default async function DirectoryPage() {
             })
             .from(academicTerms)
             .orderBy(desc(academicTerms.startDate)),
-        db.select({ total: count() }).from(users),
+        db.select({ total: count() }).from(users).where(userWhereClause),
         db
             .select({
                 id: users.id,
@@ -33,6 +51,7 @@ export default async function DirectoryPage() {
                 statusReason: users.statusReason,
             })
             .from(users)
+            .where(userWhereClause)
             .orderBy(asc(users.lastName), asc(users.firstName))
             .limit(25),
     ]);
@@ -88,11 +107,13 @@ export default async function DirectoryPage() {
                 </p>
             </div>
             <DirectoryTable
+                key={initialStatusFilter}
                 isSuperAdmin={actor.systemRole === "SUPER_ADMIN"}
                 initialItems={initialItems}
                 initialTotal={Number(total)}
                 terms={termOptions}
                 initialTermId={activeTerm?.id ?? ""}
+                initialStatusFilter={initialStatusFilter}
             />
         </div>
     );
