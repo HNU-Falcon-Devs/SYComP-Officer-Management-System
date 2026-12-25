@@ -3,6 +3,7 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { Download, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { BrandMark } from "./brand-mark";
 
 interface InstallEvent extends Event {
     prompt(): Promise<void>;
@@ -101,13 +102,16 @@ export function InstallApp({ mobile = false }: { mobile?: boolean }) {
             aria-label="App installation"
             className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-card p-4"
         >
-            <div className="min-w-0 flex-1 basis-64">
-                <h2 className="font-semibold">Install App</h2>
-                <p className="mt-1 text-sm text-muted-foreground" role="status">
-                    {state.install
-                        ? "Open SYComP OMS directly from your device."
-                        : "Choose Install app in your browser menu if available. On iPhone or iPad, open Safari, tap Share, then Add to Home Screen."}
-                </p>
+            <div className="flex min-w-0 flex-1 basis-64 items-start gap-3">
+                <BrandMark className="mt-0.5 size-10" />
+                <div className="min-w-0 flex-1">
+                    <h2 className="font-semibold">Install App</h2>
+                    <p className="mt-1 text-sm text-muted-foreground" role="status">
+                        {state.install
+                            ? "Open SYComP OMS directly from your device."
+                            : "Choose Install app in your browser menu if available. On iPhone or iPad, open Safari, tap Share, then Add to Home Screen."}
+                    </p>
+                </div>
             </div>
             {state.install && (
                 <Button variant="secondary" className="sm:min-h-11" onClick={state.install}>
