@@ -25,7 +25,7 @@ const {
         mockCookiesGet: vi.fn(),
         mockGetDb: vi.fn(),
         mockGetSessionFromToken: vi.fn(),
-        mockIo: vi.fn(async () => undefined),
+        mockIo: vi.fn(async (): Promise<void> => undefined),
         mockRevokeAllUserSessions: vi.fn(),
         fakeDb: { __fakeDb: true },
     };
@@ -84,6 +84,7 @@ describe("getServerSession", () => {
     beforeEach(() => {
         vi.clearAllMocks();
         mockGetDb.mockReturnValue(fakeDb);
+        mockIo.mockReset();
         mockIo.mockResolvedValue(undefined);
     });
 
@@ -92,14 +93,20 @@ describe("getServerSession", () => {
         mockCookiesGet.mockReturnValue({ value: "valid-session-token" });
         mockGetSessionFromToken.mockResolvedValue({ sessionId: "sess-io", user });
 
-        const session = await getServerSession();
-
-        expect(session).toEqual({ sessionId: "sess-io", user });
-        expect(mockIo).toHaveBeenCalledTimes(1);
-        expect(mockGetSessionFromToken).toHaveBeenCalledTimes(1);
-        expect(mockIo.mock.invocationCallOrder[0]).toBeLessThan(
-            mockGetSessionFromToken.mock.invocationCallOrder[0],
+        let resolveIo!: () => void;
+        mockIo.mockReturnValueOnce(
+            new Promise<void>((resolve) => {
+                resolveIo = resolve;
+            }),
         );
+
+        const pendingSession = getServerSession();
+        await vi.waitFor(() => expect(mockIo).toHaveBeenCalledTimes(1));
+        expect(mockGetSessionFromToken).not.toHaveBeenCalled();
+
+        resolveIo();
+        await expect(pendingSession).resolves.toEqual({ sessionId: "sess-io", user });
+        expect(mockGetSessionFromToken).toHaveBeenCalledTimes(1);
     });
 
     it("returns null without calling io() or getSessionFromToken when no session cookie is present", async () => {
