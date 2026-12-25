@@ -205,7 +205,7 @@ describe.skipIf(!directUrl)("M4A Google Drive & Documents routes (local Supabase
         creatorId: string,
         options?: {
             termId?: string;
-            status?: "DRAFT" | "APPROVED" | "PUBLISHED" | "COMPLETED";
+            status?: "DRAFT" | "PENDING_REVIEW" | "APPROVED" | "PUBLISHED" | "COMPLETED";
             title?: string;
         },
     ) {
@@ -1102,5 +1102,446 @@ describe.skipIf(!directUrl)("M4A Google Drive & Documents routes (local Supabase
             .where(eq(documents.driveFileId, driveFileId));
         expect(rows).toHaveLength(1);
         expect(mockDrive.hasFile(driveFileId)).toBe(true);
+    });
+
+    it("enforces session-bound upload verification before arming cleanup or setting permissions", async () => {
+        const officerA = await createTestUser("OFFICER");
+        const officerB = await createTestUser("OFFICER");
+        const mockDrive = getMockDriveProvider();
+
+        // Officer A initializes and uploads a PDF into the shared General folder without finalizing
+        cookieJar.value = officerA.token;
+        const initARes = await uploadInitPost(
+            makeJsonRequest("/api/documents/upload-init", "POST", {
+                title: "Officer A Shared Folder PDF",
+                documentTypeId: commLetterTypeId,
+                filename: "officer-a.pdf",
+                mimeType: "application/pdf",
+                fileSizeBytes: 64,
+            }),
+        );
+        expect(initARes.status).toBe(200);
+        const initAJson = (await initARes.json()) as {
+            data: { uploadUrl: string; uploadIntentToken: string; folderCacheId: string };
+        };
+        createdFolderCacheIds.push(initAJson.data.folderCacheId);
+
+        const putARes = await mockUploadPut(
+            makePutBinaryRequest(
+                initAJson.data.uploadUrl,
+                Buffer.from("%PDF-1.7\nOfficerA"),
+                "application/pdf",
+            ),
+        );
+        expect(putARes.status).toBe(200);
+        const officerAFileId = ((await putARes.json()) as { data: { id: string } }).data.id;
+
+        // Officer B requests intents in the same folder with mismatched MIME (PNG) and matching MIME (PDF)
+        cookieJar.value = officerB.token;
+        const initBPngRes = await uploadInitPost(
+            makeJsonRequest("/api/documents/upload-init", "POST", {
+                title: "Officer B PNG Intent",
+                documentTypeId: commLetterTypeId,
+                filename: "officer-b.png",
+                mimeType: "image/png",
+                fileSizeBytes: 64,
+            }),
+        );
+        expect(initBPngRes.status).toBe(200);
+        const initBPngJson = (await initBPngRes.json()) as {
+            data: { uploadIntentToken: string; folderCacheId: string };
+        };
+        createdFolderCacheIds.push(initBPngJson.data.folderCacheId);
+
+        const initBPdfRes = await uploadInitPost(
+            makeJsonRequest("/api/documents/upload-init", "POST", {
+                title: "Officer B PDF Intent",
+                documentTypeId: commLetterTypeId,
+                filename: "officer-b.pdf",
+                mimeType: "application/pdf",
+                fileSizeBytes: 64,
+            }),
+        );
+        expect(initBPdfRes.status).toBe(200);
+        const initBPdfJson = (await initBPdfRes.json()) as {
+            data: { uploadIntentToken: string; folderCacheId: string };
+        };
+        createdFolderCacheIds.push(initBPdfJson.data.folderCacheId);
+
+        const crossMimeRes = await uploadFinalizePost(
+            makeJsonRequest("/api/documents/upload-finalize", "POST", {
+                driveFileId: officerAFileId,
+                uploadIntentToken: initBPngJson.data.uploadIntentToken,
+            }),
+        );
+        expect(crossMimeRes.status).toBe(403);
+        expect(await crossMimeRes.json()).toMatchObject({
+            error: { code: "UPLOAD_INTENT_MISMATCH" },
+        });
+        expect(mockDrive.hasFile(officerAFileId)).toBe(true);
+        expect(mockDrive.getFilePermissions(officerAFileId)).toEqual([]);
+
+        const crossSameMimeRes = await uploadFinalizePost(
+            makeJsonRequest("/api/documents/upload-finalize", "POST", {
+                driveFileId: officerAFileId,
+                uploadIntentToken: initBPdfJson.data.uploadIntentToken,
+            }),
+        );
+        expect(crossSameMimeRes.status).toBe(403);
+        expect(await crossSameMimeRes.json()).toMatchObject({
+            error: { code: "UPLOAD_INTENT_MISMATCH" },
+        });
+        expect(mockDrive.hasFile(officerAFileId)).toBe(true);
+        expect(mockDrive.getFilePermissions(officerAFileId)).toEqual([]);
+
+        // Same actor submitting File A with a different upload session token is also rejected
+        cookieJar.value = officerA.token;
+        const initA2Res = await uploadInitPost(
+            makeJsonRequest("/api/documents/upload-init", "POST", {
+                title: "Officer A Second Session",
+                documentTypeId: commLetterTypeId,
+                filename: "officer-a-2.pdf",
+                mimeType: "application/pdf",
+                fileSizeBytes: 64,
+            }),
+        );
+        expect(initA2Res.status).toBe(200);
+        const initA2Json = (await initA2Res.json()) as {
+            data: { uploadIntentToken: string; folderCacheId: string };
+        };
+        createdFolderCacheIds.push(initA2Json.data.folderCacheId);
+
+        const wrongSessionRes = await uploadFinalizePost(
+            makeJsonRequest("/api/documents/upload-finalize", "POST", {
+                driveFileId: officerAFileId,
+                uploadIntentToken: initA2Json.data.uploadIntentToken,
+            }),
+        );
+        expect(wrongSessionRes.status).toBe(403);
+        expect(await wrongSessionRes.json()).toMatchObject({
+            error: { code: "UPLOAD_INTENT_MISMATCH" },
+        });
+        expect(mockDrive.hasFile(officerAFileId)).toBe(true);
+        expect(mockDrive.getFilePermissions(officerAFileId)).toEqual([]);
+
+        // Unbound file in the same folder without appProperties is rejected without deletion
+        const [folderRow] = await conn.db
+            .select({ driveFolderId: driveFolderCache.driveFolderId })
+            .from(driveFolderCache)
+            .where(eq(driveFolderCache.id, initAJson.data.folderCacheId))
+            .limit(1);
+        expect(folderRow).toBeDefined();
+
+        const unboundFileId = mockDrive.seedFileForTest({
+            name: "unbound.pdf",
+            mimeType: "application/pdf",
+            size: 64,
+            parents: [folderRow.driveFolderId],
+            headerBytes: Buffer.from("%PDF-1.7\nUnbound"),
+        });
+
+        const unboundRes = await uploadFinalizePost(
+            makeJsonRequest("/api/documents/upload-finalize", "POST", {
+                driveFileId: unboundFileId,
+                uploadIntentToken: initAJson.data.uploadIntentToken,
+            }),
+        );
+        expect(unboundRes.status).toBe(403);
+        expect(await unboundRes.json()).toMatchObject({
+            error: { code: "UPLOAD_INTENT_MISMATCH" },
+        });
+        expect(mockDrive.hasFile(unboundFileId)).toBe(true);
+        expect(mockDrive.getFilePermissions(unboundFileId)).toEqual([]);
+
+        // Officer A finalizing with the matching session token succeeds
+        const validFinRes = await uploadFinalizePost(
+            makeJsonRequest("/api/documents/upload-finalize", "POST", {
+                driveFileId: officerAFileId,
+                uploadIntentToken: initAJson.data.uploadIntentToken,
+            }),
+        );
+        expect(validFinRes.status).toBe(201);
+        const validFinJson = (await validFinRes.json()) as {
+            data: { document: { id: string } };
+        };
+        createdDocumentIds.push(validFinJson.data.document.id);
+    });
+
+    it("enforces BR-EVT-01 draft event isolation across documents endpoints and queries", async () => {
+        const officerA = await createTestUser("OFFICER");
+        const officerB = await createTestUser("OFFICER");
+        const executive = await createTestUser("EXECUTIVE");
+        const superAdmin = await createTestUser("SUPER_ADMIN");
+        const mockDrive = getMockDriveProvider();
+
+        const draftEvent = await createTestEvent(officerA.user.id, {
+            status: "DRAFT",
+            title: `Private Draft ${randomUUID().slice(0, 6)}`,
+        });
+        const publishedEvent = await createTestEvent(officerA.user.id, {
+            status: "PUBLISHED",
+            title: `Public Event ${randomUUID().slice(0, 6)}`,
+        });
+
+        // Officer A attaches a draft-event doc, a published-event doc, and a general doc
+        cookieJar.value = officerA.token;
+        const draftDocRes = await externalPost(
+            makeJsonRequest("/api/documents/external", "POST", {
+                title: "Draft Proposal Attachment",
+                documentTypeId: commLetterTypeId,
+                eventId: draftEvent.id,
+                isProposalAttachment: true,
+                webViewLink: "https://drive.google.com/file/d/1DraftProposalDoc/view",
+            }),
+        );
+        expect(draftDocRes.status).toBe(201);
+        const draftDocId = (
+            (await draftDocRes.json()) as { data: { document: { id: string } } }
+        ).data.document.id;
+        createdDocumentIds.push(draftDocId);
+
+        const publishedDocRes = await externalPost(
+            makeJsonRequest("/api/documents/external", "POST", {
+                title: "Published Event Brief",
+                documentTypeId: commLetterTypeId,
+                eventId: publishedEvent.id,
+                webViewLink: "https://drive.google.com/file/d/1PublishedEventDoc/view",
+            }),
+        );
+        expect(publishedDocRes.status).toBe(201);
+        const publishedDocId = (
+            (await publishedDocRes.json()) as { data: { document: { id: string } } }
+        ).data.document.id;
+        createdDocumentIds.push(publishedDocId);
+
+        const generalDocRes = await externalPost(
+            makeJsonRequest("/api/documents/external", "POST", {
+                title: "General Memo Doc",
+                documentTypeId: commLetterTypeId,
+                webViewLink: "https://drive.google.com/file/d/1GeneralMemoDoc/view",
+            }),
+        );
+        expect(generalDocRes.status).toBe(201);
+        const generalDocId = (
+            (await generalDocRes.json()) as { data: { document: { id: string } } }
+        ).data.document.id;
+        createdDocumentIds.push(generalDocId);
+
+        // Non-creator OFFICER (Officer B): list omits draft doc/event while retaining general & published docs
+        cookieJar.value = officerB.token;
+        const listBRes = await documentsGet(
+            makeJsonRequest(`/api/documents?includeMeta=true&limit=100`, "GET"),
+        );
+        expect(listBRes.status).toBe(200);
+        const listBJson = (await listBRes.json()) as {
+            data: {
+                items: Array<{ id: string }>;
+                pagination: { total: number };
+                meta: { events: Array<{ id: string }> };
+            };
+        };
+        const idsB = listBJson.data.items.map((d) => d.id);
+        expect(idsB).not.toContain(draftDocId);
+        expect(idsB).toContain(publishedDocId);
+        expect(idsB).toContain(generalDocId);
+        expect(listBJson.data.meta.events.map((e) => e.id)).not.toContain(draftEvent.id);
+        expect(listBJson.data.meta.events.map((e) => e.id)).toContain(publishedEvent.id);
+
+        // Officer B blocked with 403 on direct draft event/document reads and mutations
+        expect(
+            (
+                await documentsGet(
+                    makeJsonRequest(
+                        `/api/documents?eventId=${draftEvent.id}&includeMeta=true`,
+                        "GET",
+                    ),
+                )
+            ).status,
+        ).toBe(403);
+        expect(
+            (
+                await documentByIdGet(makeJsonRequest(`/api/documents/${draftDocId}`, "GET"), {
+                    params: Promise.resolve({ id: draftDocId }),
+                })
+            ).status,
+        ).toBe(403);
+        expect(
+            (
+                await documentByIdPatch(
+                    makeJsonRequest(`/api/documents/${draftDocId}`, "PATCH", {
+                        title: "Unauthorized Rename",
+                    }),
+                    { params: Promise.resolve({ id: draftDocId }) },
+                )
+            ).status,
+        ).toBe(403);
+        expect(
+            (
+                await documentByIdPatch(
+                    makeJsonRequest(`/api/documents/${draftDocId}`, "PATCH", {
+                        status: "FOR_REVIEW",
+                    }),
+                    { params: Promise.resolve({ id: draftDocId }) },
+                )
+            ).status,
+        ).toBe(403);
+        expect(
+            (
+                await uploadInitPost(
+                    makeJsonRequest("/api/documents/upload-init", "POST", {
+                        title: "Blocked Draft Upload",
+                        documentTypeId: commLetterTypeId,
+                        eventId: draftEvent.id,
+                        filename: "blocked.pdf",
+                        mimeType: "application/pdf",
+                        fileSizeBytes: 64,
+                    }),
+                )
+            ).status,
+        ).toBe(403);
+        expect(
+            (
+                await externalPost(
+                    makeJsonRequest("/api/documents/external", "POST", {
+                        title: "Blocked Draft Link",
+                        documentTypeId: commLetterTypeId,
+                        eventId: draftEvent.id,
+                        webViewLink: "https://drive.google.com/file/d/1BlockedDraftLink/view",
+                    }),
+                )
+            ).status,
+        ).toBe(403);
+
+        // If an event transitions to DRAFT between upload-init and upload-finalize, Officer B receives 403 and their file is cleaned up
+        const racingEvent = await createTestEvent(officerA.user.id, {
+            status: "PENDING_REVIEW",
+            title: `Race Draft ${randomUUID().slice(0, 6)}`,
+        });
+        const raceInitRes = await uploadInitPost(
+            makeJsonRequest("/api/documents/upload-init", "POST", {
+                title: "Officer B In-Flight Draft Test",
+                documentTypeId: commLetterTypeId,
+                eventId: racingEvent.id,
+                filename: "race-draft.pdf",
+                mimeType: "application/pdf",
+                fileSizeBytes: 64,
+            }),
+        );
+        expect(raceInitRes.status).toBe(200);
+        const raceInitJson = (await raceInitRes.json()) as {
+            data: { uploadUrl: string; uploadIntentToken: string; folderCacheId: string };
+        };
+        createdFolderCacheIds.push(raceInitJson.data.folderCacheId);
+
+        const racePutRes = await mockUploadPut(
+            makePutBinaryRequest(
+                raceInitJson.data.uploadUrl,
+                Buffer.from("%PDF-1.7\nRaceDraft"),
+                "application/pdf",
+            ),
+        );
+        expect(racePutRes.status).toBe(200);
+        const raceFileId = ((await racePutRes.json()) as { data: { id: string } }).data.id;
+
+        await conn.db
+            .update(events)
+            .set({ status: "DRAFT" })
+            .where(eq(events.id, racingEvent.id));
+
+        const raceFinRes = await uploadFinalizePost(
+            makeJsonRequest("/api/documents/upload-finalize", "POST", {
+                driveFileId: raceFileId,
+                uploadIntentToken: raceInitJson.data.uploadIntentToken,
+            }),
+        );
+        expect(raceFinRes.status).toBe(403);
+        expect(mockDrive.hasFile(raceFileId)).toBe(false);
+
+        // Creator (OFFICER), EXECUTIVE, and SUPER_ADMIN retain full access; Officer B total excludes draft doc
+        cookieJar.value = officerA.token;
+        const listARes = await documentsGet(
+            makeJsonRequest(`/api/documents?includeMeta=true&limit=100`, "GET"),
+        );
+        expect(listARes.status).toBe(200);
+        const listAJson = (await listARes.json()) as {
+            data: {
+                items: Array<{ id: string }>;
+                pagination: { total: number };
+                meta: { events: Array<{ id: string }> };
+            };
+        };
+        expect(listAJson.data.items.map((d) => d.id)).toContain(draftDocId);
+        expect(listAJson.data.meta.events.map((e) => e.id)).toContain(draftEvent.id);
+        expect(listAJson.data.pagination.total).toBe(listBJson.data.pagination.total + 1);
+
+        for (const privileged of [
+            { label: "creator", token: officerA.token },
+            { label: "executive", token: executive.token },
+            { label: "super_admin", token: superAdmin.token },
+        ]) {
+            cookieJar.value = privileged.token;
+            const filteredRes = await documentsGet(
+                makeJsonRequest(
+                    `/api/documents?eventId=${draftEvent.id}&includeMeta=true`,
+                    "GET",
+                ),
+            );
+            expect(filteredRes.status).toBe(200);
+            const filteredJson = (await filteredRes.json()) as {
+                data: {
+                    items: Array<{ id: string }>;
+                    meta: { eventMeta: { id: string } | null };
+                };
+            };
+            expect(filteredJson.data.items.map((d) => d.id)).toContain(draftDocId);
+            expect(filteredJson.data.meta.eventMeta?.id).toBe(draftEvent.id);
+
+            expect(
+                (
+                    await documentByIdGet(makeJsonRequest(`/api/documents/${draftDocId}`, "GET"), {
+                        params: Promise.resolve({ id: draftDocId }),
+                    })
+                ).status,
+            ).toBe(200);
+
+            expect(
+                (
+                    await documentByIdPatch(
+                        makeJsonRequest(`/api/documents/${draftDocId}`, "PATCH", {
+                            title: `Draft Title (${privileged.label})`,
+                        }),
+                        { params: Promise.resolve({ id: draftDocId }) },
+                    )
+                ).status,
+            ).toBe(200);
+
+            const extRes = await externalPost(
+                makeJsonRequest("/api/documents/external", "POST", {
+                    title: `Draft Ext (${privileged.label})`,
+                    documentTypeId: commLetterTypeId,
+                    eventId: draftEvent.id,
+                    webViewLink: `https://drive.google.com/file/d/1DraftExt_${privileged.label}/view`,
+                }),
+            );
+            expect(extRes.status).toBe(201);
+            createdDocumentIds.push(
+                ((await extRes.json()) as { data: { document: { id: string } } }).data.document.id,
+            );
+
+            const uploadRes = await runThreePhaseUpload(
+                privileged.token,
+                {
+                    title: `Draft Upload (${privileged.label})`,
+                    documentTypeId: commLetterTypeId,
+                    eventId: draftEvent.id,
+                    isProposalAttachment: true,
+                    filename: `draft-${privileged.label}.pdf`,
+                    mimeType: "application/pdf",
+                    fileSizeBytes: 64,
+                },
+                Buffer.from("%PDF-1.7\nDraftAccess"),
+            );
+            expect(uploadRes.status).toBe(201);
+        }
     });
 });

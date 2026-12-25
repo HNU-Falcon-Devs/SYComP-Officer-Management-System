@@ -11,8 +11,8 @@ export default async function DocumentsPage() {
     const env = getEnv();
 
     const [listResult, meta] = await Promise.all([
-        queryDocumentsList(db, { page: 1, limit: DOCUMENTS_DEFAULT_LIMIT }),
-        loadDocumentMetadataOptions(db),
+        queryDocumentsList(db, { page: 1, limit: DOCUMENTS_DEFAULT_LIMIT }, actor),
+        loadDocumentMetadataOptions(db, { actor }),
     ]);
 
     return (

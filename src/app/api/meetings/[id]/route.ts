@@ -44,7 +44,7 @@ export async function GET(
     try {
         const db = getDb();
         const session = await getServerSession(db);
-        await authorize(
+        const { actor } = await authorize(
             { actor: session?.user ?? null },
             "meeting:view",
             {},
@@ -61,7 +61,7 @@ export async function GET(
 
         const [checkpoints, docsResult] = await Promise.all([
             loadCheckpointsWithCounts(db, { meetingId }),
-            queryDocumentsList(db, { meetingId, page: 1, limit: 50 }),
+            queryDocumentsList(db, { meetingId, page: 1, limit: 50 }, actor),
         ]);
 
         return apiJson(

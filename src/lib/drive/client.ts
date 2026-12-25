@@ -12,6 +12,7 @@ export const UPLOAD_INTENT_TTL_MS = 15 * 60 * 1000;
 
 export interface UploadIntentPayload {
     actorId: string;
+    uploadNonce: string;
     academicTermId: string;
     documentTypeId: string;
     eventId: string | null;
@@ -81,6 +82,8 @@ export function verifyUploadIntentToken(
     if (
         !parsed ||
         typeof parsed.actorId !== "string" ||
+        typeof parsed.uploadNonce !== "string" ||
+        parsed.uploadNonce.trim().length === 0 ||
         typeof parsed.academicTermId !== "string" ||
         typeof parsed.documentTypeId !== "string" ||
         typeof parsed.parentDriveFolderId !== "string" ||

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { getEnv } from "@/config/env";
 import { getDb } from "@/db";
@@ -37,6 +38,7 @@ export async function POST(request: Request) {
             return apiError(targetCtx.status, targetCtx.code, targetCtx.message);
         }
 
+        const deps = createDrizzleAuthorizeDeps(db);
         const { actor } = await authorize(
             {
                 actor: session?.user ?? null,
@@ -50,8 +52,21 @@ export async function POST(request: Request) {
                 meetingStatus: targetCtx.meeting ? targetCtx.meeting.status : null,
                 academicTermId: targetCtx.academicTerm.id,
             },
-            createDrizzleAuthorizeDeps(db),
+            deps,
         );
+
+        if (targetCtx.event?.status === "DRAFT") {
+            await authorize(
+                { actor: session?.user ?? null },
+                "event:draft:view",
+                {
+                    ownerUserId: targetCtx.event.createdBy,
+                    eventId: targetCtx.event.id,
+                    academicTermId: targetCtx.academicTerm.id,
+                },
+                deps,
+            );
+        }
 
         const now = new Date();
         const rateLimit = await consumeRateLimit(db, {
@@ -119,8 +134,10 @@ export async function POST(request: Request) {
         });
 
         const originHeader = request.headers.get("origin");
+        const uploadNonce = randomUUID();
         const resumable = await provider.createResumableUploadSession({
             actorId: actor.id,
+            uploadNonce,
             parentFolderId: folder.driveFolderId,
             filename: fileCheck.sanitizedFilename,
             mimeType: fileCheck.canonicalMimeType,
@@ -132,6 +149,7 @@ export async function POST(request: Request) {
         const uploadIntentToken = signUploadIntentToken(
             {
                 actorId: actor.id,
+                uploadNonce,
                 academicTermId: targetCtx.academicTerm.id,
                 documentTypeId: docType.id,
                 eventId: targetCtx.event?.id ?? null,
