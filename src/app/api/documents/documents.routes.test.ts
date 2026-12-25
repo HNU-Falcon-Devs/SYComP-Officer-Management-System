@@ -18,8 +18,13 @@ import {
 import { seedDatabase } from "@/db/seed";
 import { hashPassword, normalizeDefaultPassword } from "@/lib/auth/password";
 import { createSession, SESSION_COOKIE_NAME } from "@/lib/auth/session";
-import { getMockDriveProvider, setDriveProviderOverrideForTest } from "@/lib/drive/adapter";
-import { ensureDriveFolderHierarchy } from "@/lib/drive/client";
+import {
+    DriveServiceError,
+    getMockDriveProvider,
+    setDriveProviderOverrideForTest,
+    type DriveProvider,
+} from "@/lib/drive/adapter";
+import { cleanupOrphanedDriveFile, ensureDriveFolderHierarchy } from "@/lib/drive/client";
 import { resolveDriveFolderPath } from "@/lib/drive/classifier";
 
 const cookieJar = vi.hoisted(() => ({
@@ -1102,6 +1107,286 @@ describe.skipIf(!directUrl)("M4A Google Drive & Documents routes (local Supabase
             .where(eq(documents.driveFileId, driveFileId));
         expect(rows).toHaveLength(1);
         expect(mockDrive.hasFile(driveFileId)).toBe(true);
+    });
+
+    it("guards Drive orphan cleanup against concurrent finalize failures and in-flight registration", async () => {
+        const officer = await createTestUser("OFFICER");
+        const executive = await createTestUser("EXECUTIVE");
+        const mockDrive = getMockDriveProvider();
+
+        const createDeferred = () => {
+            let resolve!: () => void;
+            const promise = new Promise<void>((res) => {
+                resolve = res;
+            });
+            return { promise, resolve };
+        };
+
+        const wrapDrive = (
+            base: DriveProvider,
+            overrides: Partial<Pick<DriveProvider, "getFileMetadata" | "setFilePermission" | "deleteFile">>,
+        ): DriveProvider => ({
+            mode: base.mode,
+            rootFolderId: base.rootFolderId,
+            verifyFolder: (folderId) => base.verifyFolder(folderId),
+            findOrCreateFolder: (name, parentFolderId) =>
+                base.findOrCreateFolder(name, parentFolderId),
+            createResumableUploadSession: (input) => base.createResumableUploadSession(input),
+            getFileMetadata: overrides.getFileMetadata ?? ((id) => base.getFileMetadata(id)),
+            readFileHeaderBytes: (id, byteCount) => base.readFileHeaderBytes(id, byteCount),
+            setFilePermission:
+                overrides.setFilePermission ?? ((id, perm) => base.setFilePermission(id, perm)),
+            deleteFile: overrides.deleteFile ?? ((id) => base.deleteFile(id)),
+        });
+
+        const initAndUploadPdf = async (title: string, filename: string, meetingId?: string) => {
+            cookieJar.value = officer.token;
+            const initRes = await uploadInitPost(
+                makeJsonRequest("/api/documents/upload-init", "POST", {
+                    title,
+                    documentTypeId: commLetterTypeId,
+                    ...(meetingId ? { meetingId } : {}),
+                    filename,
+                    mimeType: "application/pdf",
+                    fileSizeBytes: 64,
+                }),
+            );
+            expect(initRes.status).toBe(200);
+            const initJson = (await initRes.json()) as {
+                data: { uploadUrl: string; uploadIntentToken: string; folderCacheId: string };
+            };
+            createdFolderCacheIds.push(initJson.data.folderCacheId);
+
+            const putRes = await mockUploadPut(
+                makePutBinaryRequest(
+                    initJson.data.uploadUrl,
+                    Buffer.from(`%PDF-1.7\n${filename}`),
+                    "application/pdf",
+                ),
+            );
+            expect(putRes.status).toBe(200);
+            const driveFileId = ((await putRes.json()) as { data: { id: string } }).data.id;
+            return { driveFileId, uploadIntentToken: initJson.data.uploadIntentToken };
+        };
+
+        // Case A: duplicate finalize with failing setFilePermission armed while Request A is paused inside setFilePermission
+        const caseA = await initAndUploadPdf("Concurrent Perm Fail PDF", "case-a.pdf");
+        const reqAEnteredSetPerm = createDeferred();
+        const releaseReqASetPerm = createDeferred();
+        const reqBPassedGetMeta = createDeferred();
+        let metaCallsA = 0;
+        let setPermCallsA = 0;
+        let deleteCallsA = 0;
+
+        setDriveProviderOverrideForTest(
+            wrapDrive(mockDrive, {
+                getFileMetadata: async (id) => {
+                    metaCallsA += 1;
+                    if (metaCallsA === 2) {
+                        reqBPassedGetMeta.resolve();
+                    }
+                    return mockDrive.getFileMetadata(id);
+                },
+                setFilePermission: async (id, perm) => {
+                    setPermCallsA += 1;
+                    if (setPermCallsA === 1) {
+                        reqAEnteredSetPerm.resolve();
+                        await releaseReqASetPerm.promise;
+                        return mockDrive.setFilePermission(id, perm);
+                    }
+                    throw new DriveServiceError(
+                        502,
+                        "DRIVE_PERMISSION_FAILED",
+                        "Simulated concurrent Drive permission failure.",
+                    );
+                },
+                deleteFile: async (id) => {
+                    deleteCallsA += 1;
+                    return mockDrive.deleteFile(id);
+                },
+            }),
+        );
+        try {
+            const reqAPromise = uploadFinalizePost(
+                makeJsonRequest("/api/documents/upload-finalize", "POST", {
+                    driveFileId: caseA.driveFileId,
+                    uploadIntentToken: caseA.uploadIntentToken,
+                }),
+            );
+            await reqAEnteredSetPerm.promise;
+
+            const reqBPromise = uploadFinalizePost(
+                makeJsonRequest("/api/documents/upload-finalize", "POST", {
+                    driveFileId: caseA.driveFileId,
+                    uploadIntentToken: caseA.uploadIntentToken,
+                }),
+            );
+            await reqBPassedGetMeta.promise;
+            releaseReqASetPerm.resolve();
+
+            const [resA, resB] = await Promise.all([reqAPromise, reqBPromise]);
+            expect(resA.status).toBe(201);
+            const createdA = ((await resA.json()) as { data: { document: { id: string } } }).data
+                .document;
+            createdDocumentIds.push(createdA.id);
+            expect(resB.status).toBe(409);
+            expect(await resB.json()).toMatchObject({ error: { code: "DUPLICATE_DRIVE_FILE" } });
+            expect(setPermCallsA).toBe(1);
+            expect(deleteCallsA).toBe(0);
+            expect(
+                await conn.db
+                    .select({ id: documents.id })
+                    .from(documents)
+                    .where(eq(documents.driveFileId, caseA.driveFileId)),
+            ).toHaveLength(1);
+            expect(mockDrive.hasFile(caseA.driveFileId)).toBe(true);
+        } finally {
+            setDriveProviderOverrideForTest(mockDrive);
+        }
+
+        // Case B: Request B passes early duplicate check, Request A commits, meeting locks COMPLETED, Request B fails pre-lock
+        const [meeting] = await conn.db
+            .insert(meetings)
+            .values({
+                academicTermId: activeTermId,
+                title: `Concurrent Cleanup Meeting ${randomUUID().slice(0, 6)}`,
+                scheduledStartAt: new Date(),
+                status: "ONGOING",
+                createdBy: executive.user.id,
+            })
+            .returning();
+        const caseB = await initAndUploadPdf(
+            "Concurrent Pre-Lock Lockout PDF",
+            "case-b.pdf",
+            meeting.id,
+        );
+        const reqBEnteredGetMeta = createDeferred();
+        const releaseReqBGetMeta = createDeferred();
+        let metaCallsB = 0;
+        let deleteCallsB = 0;
+
+        setDriveProviderOverrideForTest(
+            wrapDrive(mockDrive, {
+                getFileMetadata: async (id) => {
+                    metaCallsB += 1;
+                    if (metaCallsB === 1) {
+                        reqBEnteredGetMeta.resolve();
+                        await releaseReqBGetMeta.promise;
+                    }
+                    return mockDrive.getFileMetadata(id);
+                },
+                deleteFile: async (id) => {
+                    deleteCallsB += 1;
+                    return mockDrive.deleteFile(id);
+                },
+            }),
+        );
+        try {
+            const reqBPromise = uploadFinalizePost(
+                makeJsonRequest("/api/documents/upload-finalize", "POST", {
+                    driveFileId: caseB.driveFileId,
+                    uploadIntentToken: caseB.uploadIntentToken,
+                }),
+            );
+            await reqBEnteredGetMeta.promise;
+
+            const resA = await uploadFinalizePost(
+                makeJsonRequest("/api/documents/upload-finalize", "POST", {
+                    driveFileId: caseB.driveFileId,
+                    uploadIntentToken: caseB.uploadIntentToken,
+                }),
+            );
+            expect(resA.status).toBe(201);
+            const createdB = ((await resA.json()) as { data: { document: { id: string } } }).data
+                .document;
+            createdDocumentIds.push(createdB.id);
+
+            await conn.db
+                .update(meetings)
+                .set({ status: "COMPLETED", completedAt: new Date() })
+                .where(eq(meetings.id, meeting.id));
+
+            releaseReqBGetMeta.resolve();
+            const resB = await reqBPromise;
+            expect(resB.status).toBe(409);
+            expect(await resB.json()).toMatchObject({ error: { code: "RESOURCE_LOCKED" } });
+            expect(deleteCallsB).toBe(0);
+            expect(
+                await conn.db
+                    .select({ id: documents.id })
+                    .from(documents)
+                    .where(eq(documents.driveFileId, caseB.driveFileId)),
+            ).toHaveLength(1);
+            expect(mockDrive.hasFile(caseB.driveFileId)).toBe(true);
+        } finally {
+            setDriveProviderOverrideForTest(mockDrive);
+        }
+
+        // Case C: cleanup invoked while registration is still in flight (0 committed rows yet) blocks until commit and skips delete
+        const caseC = await initAndUploadPdf("In-Flight Cleanup Guard PDF", "case-c.pdf");
+        const reqAEnteredSetPermC = createDeferred();
+        const releaseReqAC = createDeferred();
+        let deleteCallsC = 0;
+
+        const wrappedProviderC = wrapDrive(mockDrive, {
+            setFilePermission: async (id, perm) => {
+                reqAEnteredSetPermC.resolve();
+                await releaseReqAC.promise;
+                return mockDrive.setFilePermission(id, perm);
+            },
+            deleteFile: async (id) => {
+                deleteCallsC += 1;
+                return mockDrive.deleteFile(id);
+            },
+        });
+        setDriveProviderOverrideForTest(wrappedProviderC);
+        try {
+            const reqAPromise = uploadFinalizePost(
+                makeJsonRequest("/api/documents/upload-finalize", "POST", {
+                    driveFileId: caseC.driveFileId,
+                    uploadIntentToken: caseC.uploadIntentToken,
+                }),
+            );
+            await reqAEnteredSetPermC.promise;
+
+            expect(
+                await conn.db
+                    .select({ id: documents.id })
+                    .from(documents)
+                    .where(eq(documents.driveFileId, caseC.driveFileId)),
+            ).toHaveLength(0);
+
+            const cleanupPromise = cleanupOrphanedDriveFile(conn.db, wrappedProviderC, {
+                driveFileId: caseC.driveFileId,
+                actorId: officer.user.id,
+                ipAddress: null,
+                cause: "PRE_LOCK_CONCURRENT_FAILURE",
+            });
+
+            const raceResult = await Promise.race([
+                cleanupPromise.then(() => "done"),
+                new Promise<string>((resolve) => setTimeout(() => resolve("blocked"), 50)),
+            ]);
+            expect(raceResult).toBe("blocked");
+            expect(deleteCallsC).toBe(0);
+
+            releaseReqAC.resolve();
+            const [resA] = await Promise.all([reqAPromise, cleanupPromise]);
+            expect(resA.status).toBe(201);
+            const createdC = ((await resA.json()) as { data: { document: { id: string } } }).data
+                .document;
+            createdDocumentIds.push(createdC.id);
+            expect(deleteCallsC).toBe(0);
+            expect(
+                await conn.db
+                    .select({ id: documents.id })
+                    .from(documents)
+                    .where(eq(documents.driveFileId, caseC.driveFileId)),
+            ).toHaveLength(1);
+            expect(mockDrive.hasFile(caseC.driveFileId)).toBe(true);
+        } finally {
+            setDriveProviderOverrideForTest(mockDrive);
+        }
     });
 
     it("enforces session-bound upload verification before arming cleanup or setting permissions", async () => {

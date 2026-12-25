@@ -394,17 +394,9 @@ export function buildDocumentListConditions(
 ): SQL[] {
     const conditions: SQL[] = [];
     // Include isNull(documents.eventId) because events is LEFT JOINed (BR-EVT-01)
-    if (actor.systemRole === "OFFICER") {
-        const draftVisibility = or(
-            isNull(documents.eventId),
-            ne(events.status, "DRAFT"),
-            eq(events.createdBy, actor.id),
-        );
-        if (draftVisibility) {
-            conditions.push(draftVisibility);
-        }
-    } else if (actor.systemRole !== "EXECUTIVE" && actor.systemRole !== "SUPER_ADMIN") {
-        const draftVisibility = or(isNull(documents.eventId), ne(events.status, "DRAFT"));
+    const eventVisibility = buildEventDraftVisibilityCondition(actor);
+    if (eventVisibility) {
+        const draftVisibility = or(isNull(documents.eventId), eventVisibility);
         if (draftVisibility) {
             conditions.push(draftVisibility);
         }
