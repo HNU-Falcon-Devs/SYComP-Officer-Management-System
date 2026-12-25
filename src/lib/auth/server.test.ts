@@ -6,6 +6,7 @@ const {
     mockCookiesGet,
     mockGetDb,
     mockGetSessionFromToken,
+    mockIo,
     mockRevokeAllUserSessions,
     fakeDb,
 } = vi.hoisted(() => {
@@ -24,10 +25,15 @@ const {
         mockCookiesGet: vi.fn(),
         mockGetDb: vi.fn(),
         mockGetSessionFromToken: vi.fn(),
+        mockIo: vi.fn(async (): Promise<void> => undefined),
         mockRevokeAllUserSessions: vi.fn(),
         fakeDb: { __fakeDb: true },
     };
 });
+
+vi.mock("next/cache", () => ({
+    io: mockIo,
+}));
 
 vi.mock("next/headers", () => ({
     cookies: vi.fn(async () => ({
@@ -54,7 +60,7 @@ vi.mock("./session", async (importOriginal) => {
     };
 });
 
-import { requireServerAuth } from "./server";
+import { getServerSession, requireServerAuth } from "./server";
 
 function makeUser(overrides?: Partial<{ id: string; systemRole: SystemRole; accountStatus: AccountStatus }>) {
     return {
@@ -73,6 +79,46 @@ function makeUser(overrides?: Partial<{ id: string; systemRole: SystemRole; acco
         lastLoginAt: new Date("2026-08-02T00:00:00Z"),
     };
 }
+
+describe("getServerSession", () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        mockGetDb.mockReturnValue(fakeDb);
+        mockIo.mockReset();
+        mockIo.mockResolvedValue(undefined);
+    });
+
+    it("awaits io() before calling getSessionFromToken when a session cookie is present", async () => {
+        const user = makeUser({ id: "user-io", systemRole: "EXECUTIVE" });
+        mockCookiesGet.mockReturnValue({ value: "valid-session-token" });
+        mockGetSessionFromToken.mockResolvedValue({ sessionId: "sess-io", user });
+
+        let resolveIo!: () => void;
+        mockIo.mockReturnValueOnce(
+            new Promise<void>((resolve) => {
+                resolveIo = resolve;
+            }),
+        );
+
+        const pendingSession = getServerSession();
+        await vi.waitFor(() => expect(mockIo).toHaveBeenCalledTimes(1));
+        expect(mockGetSessionFromToken).not.toHaveBeenCalled();
+
+        resolveIo();
+        await expect(pendingSession).resolves.toEqual({ sessionId: "sess-io", user });
+        expect(mockGetSessionFromToken).toHaveBeenCalledTimes(1);
+    });
+
+    it("returns null without calling io() or getSessionFromToken when no session cookie is present", async () => {
+        mockCookiesGet.mockReturnValue(undefined);
+
+        const session = await getServerSession();
+
+        expect(session).toBeNull();
+        expect(mockIo).not.toHaveBeenCalled();
+        expect(mockGetSessionFromToken).not.toHaveBeenCalled();
+    });
+});
 
 describe("requireServerAuth", () => {
     beforeEach(() => {
