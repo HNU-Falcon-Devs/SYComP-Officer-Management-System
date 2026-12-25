@@ -1,6 +1,8 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
 import {
+    DRIVE_ACTOR_ID_PROP,
+    DRIVE_UPLOAD_NONCE_PROP,
     DriveServiceError,
     type DriveFileMetadata,
     type DriveProvider,
@@ -19,6 +21,7 @@ interface MockFolderRecord {
 interface MockUploadSession {
     sessionId: string;
     actorId: string;
+    uploadNonce: string;
     parentFolderId: string;
     filename: string;
     expectedMimeType: string;
@@ -37,6 +40,7 @@ interface MockFileRecord {
     trashed: boolean;
     headerBytes: Uint8Array;
     permissions: DrivePermissionPayload[];
+    appProperties: Record<string, string>;
 }
 
 export class MockDriveProvider implements DriveProvider {
@@ -126,6 +130,7 @@ export class MockDriveProvider implements DriveProvider {
         this.sessions.set(sessionId, {
             sessionId,
             actorId: input.actorId,
+            uploadNonce: input.uploadNonce,
             parentFolderId: input.parentFolderId,
             filename: input.filename,
             expectedMimeType: input.mimeType,
@@ -191,6 +196,10 @@ export class MockDriveProvider implements DriveProvider {
             trashed: false,
             headerBytes: payload.bytes.slice(0, 64),
             permissions: [],
+            appProperties: {
+                [DRIVE_UPLOAD_NONCE_PROP]: session.uploadNonce,
+                [DRIVE_ACTOR_ID_PROP]: session.actorId,
+            },
         });
 
         return {
@@ -208,6 +217,7 @@ export class MockDriveProvider implements DriveProvider {
         size: number;
         parents: string[];
         headerBytes: Uint8Array;
+        appProperties?: Record<string, string>;
     }): string {
         const id = input.id ?? `mock-file-${randomUUID()}`;
         this.files.set(id, {
@@ -220,6 +230,7 @@ export class MockDriveProvider implements DriveProvider {
             trashed: false,
             headerBytes: input.headerBytes.slice(0, 64),
             permissions: [],
+            appProperties: { ...(input.appProperties ?? {}) },
         });
         return id;
     }
@@ -237,6 +248,7 @@ export class MockDriveProvider implements DriveProvider {
             parents: [...file.parents],
             webViewLink: file.webViewLink,
             trashed: file.trashed,
+            appProperties: { ...file.appProperties },
         };
     }
 

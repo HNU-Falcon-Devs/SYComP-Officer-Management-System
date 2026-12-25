@@ -4,6 +4,9 @@ import { GoogleDriveProvider } from "./google.provider";
 import { MockDriveProvider, getMockDriveProvider } from "./mock.provider";
 import type { DrivePermissionPayload } from "./permissions";
 
+export const DRIVE_UPLOAD_NONCE_PROP = "sycompUploadNonce";
+export const DRIVE_ACTOR_ID_PROP = "sycompActorId";
+
 export interface DriveFileMetadata {
     id: string;
     name: string;
@@ -12,10 +15,12 @@ export interface DriveFileMetadata {
     parents: string[];
     webViewLink: string;
     trashed: boolean;
+    appProperties?: Record<string, string>;
 }
 
 export interface ResumableSessionInitInput {
     actorId: string;
+    uploadNonce: string;
     parentFolderId: string;
     filename: string;
     mimeType: string;

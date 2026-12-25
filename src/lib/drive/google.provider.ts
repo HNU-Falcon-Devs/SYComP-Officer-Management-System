@@ -1,5 +1,7 @@
 import "server-only";
 import {
+    DRIVE_ACTOR_ID_PROP,
+    DRIVE_UPLOAD_NONCE_PROP,
     DriveServiceError,
     type DriveFileMetadata,
     type DriveProvider,
@@ -211,6 +213,10 @@ export class GoogleDriveProvider implements DriveProvider {
                     name: input.filename,
                     parents: [input.parentFolderId],
                     mimeType: input.mimeType,
+                    appProperties: {
+                        [DRIVE_UPLOAD_NONCE_PROP]: input.uploadNonce,
+                        [DRIVE_ACTOR_ID_PROP]: input.actorId,
+                    },
                 }),
             },
         );
@@ -237,7 +243,7 @@ export class GoogleDriveProvider implements DriveProvider {
 
     async getFileMetadata(fileId: string): Promise<DriveFileMetadata | null> {
         const res = await this.driveFetch(
-            `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?fields=id,name,mimeType,size,parents,webViewLink,trashed&supportsAllDrives=true`,
+            `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?fields=id,name,mimeType,size,parents,webViewLink,trashed,appProperties&supportsAllDrives=true`,
             { method: "GET" },
         );
 
@@ -260,10 +266,20 @@ export class GoogleDriveProvider implements DriveProvider {
             parents?: string[];
             webViewLink?: string;
             trashed?: boolean;
+            appProperties?: Record<string, unknown>;
         };
 
         if (!data.id) {
             return null;
+        }
+
+        const appProperties: Record<string, string> = {};
+        if (data.appProperties && typeof data.appProperties === "object") {
+            for (const [key, value] of Object.entries(data.appProperties)) {
+                if (typeof value === "string") {
+                    appProperties[key] = value;
+                }
+            }
         }
 
         return {
@@ -275,6 +291,7 @@ export class GoogleDriveProvider implements DriveProvider {
             webViewLink:
                 data.webViewLink ?? `https://drive.google.com/file/d/${data.id}/view`,
             trashed: Boolean(data.trashed),
+            appProperties,
         };
     }
 

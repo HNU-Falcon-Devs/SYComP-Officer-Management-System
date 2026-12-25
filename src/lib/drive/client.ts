@@ -1,8 +1,8 @@
 import "server-only";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
-import { eq } from "drizzle-orm";
-import type { DbExecutor } from "@/db";
-import { driveFolderCache } from "@/db/schema";
+import { eq, sql } from "drizzle-orm";
+import type { Database, DbExecutor, DbTransaction } from "@/db";
+import { documents, driveFolderCache } from "@/db/schema";
 import { isPgUniqueViolation } from "@/lib/admin/settings";
 import { writeAuditLog } from "@/lib/audit";
 import type { DriveProvider } from "./adapter";
@@ -12,6 +12,7 @@ export const UPLOAD_INTENT_TTL_MS = 15 * 60 * 1000;
 
 export interface UploadIntentPayload {
     actorId: string;
+    uploadNonce: string;
     academicTermId: string;
     documentTypeId: string;
     eventId: string | null;
@@ -81,6 +82,8 @@ export function verifyUploadIntentToken(
     if (
         !parsed ||
         typeof parsed.actorId !== "string" ||
+        typeof parsed.uploadNonce !== "string" ||
+        parsed.uploadNonce.trim().length === 0 ||
         typeof parsed.academicTermId !== "string" ||
         typeof parsed.documentTypeId !== "string" ||
         typeof parsed.parentDriveFolderId !== "string" ||
@@ -232,8 +235,15 @@ export async function ensureDriveFolderHierarchy(
     };
 }
 
+export async function lockDriveFileFinalization(
+    tx: DbTransaction,
+    driveFileId: string,
+): Promise<void> {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`drive_file:${driveFileId}`}))`);
+}
+
 export async function cleanupOrphanedDriveFile(
-    executor: DbExecutor,
+    db: Database,
     provider: DriveProvider,
     input: {
         driveFileId: string;
@@ -242,13 +252,39 @@ export async function cleanupOrphanedDriveFile(
         cause: string;
     },
 ): Promise<void> {
+    let skipped = false;
+    let cleanupErrorMessage: string | null = null;
+
     try {
-        await provider.deleteFile(input.driveFileId);
-    } catch (cleanupError) {
-        const message =
-            cleanupError instanceof Error ? cleanupError.message : "Unknown cleanup failure";
+        await db.transaction(async (tx) => {
+            await lockDriveFileFinalization(tx, input.driveFileId);
+            const [existing] = await tx
+                .select({ id: documents.id })
+                .from(documents)
+                .where(eq(documents.driveFileId, input.driveFileId))
+                .limit(1);
+            if (existing) {
+                skipped = true;
+                return;
+            }
+            try {
+                await provider.deleteFile(input.driveFileId);
+            } catch (cleanupError) {
+                cleanupErrorMessage =
+                    cleanupError instanceof Error
+                        ? cleanupError.message
+                        : "Unknown cleanup failure";
+            }
+        });
+    } catch (txError) {
+        // Fail safe: skip Drive deletion when the lock or existence check fails
+        cleanupErrorMessage =
+            txError instanceof Error ? txError.message : "Failed to guard Drive orphan cleanup";
+    }
+
+    if (!skipped && cleanupErrorMessage !== null) {
         try {
-            await writeAuditLog(executor, {
+            await writeAuditLog(db, {
                 actorId: input.actorId,
                 action: "DOCUMENT_ORPHAN_CLEANUP_FAILED",
                 entityType: "document",
@@ -257,7 +293,7 @@ export async function cleanupOrphanedDriveFile(
                 afterState: {
                     driveFileId: input.driveFileId,
                     cause: input.cause,
-                    cleanupError: message,
+                    cleanupError: cleanupErrorMessage,
                 },
                 ipAddress: input.ipAddress,
             });

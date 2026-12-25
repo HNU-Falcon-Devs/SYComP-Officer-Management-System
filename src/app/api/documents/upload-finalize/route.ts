@@ -1,4 +1,4 @@
-import { eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { getEnv } from "@/config/env";
 import { getDb } from "@/db";
 import { documents } from "@/db/schema";
@@ -15,9 +15,19 @@ import {
     getServerSession,
 } from "@/lib/auth/server";
 import { runAuthorizedTransaction } from "@/lib/auth/tx-guards";
-import { DriveServiceError, getDriveProvider, type DriveProvider } from "@/lib/drive/adapter";
+import {
+    DRIVE_ACTOR_ID_PROP,
+    DRIVE_UPLOAD_NONCE_PROP,
+    DriveServiceError,
+    getDriveProvider,
+    type DriveProvider,
+} from "@/lib/drive/adapter";
 import { ALLOWED_UPLOAD_EXTENSION_MIMES, verifyFileMagicBytes } from "@/lib/drive/classifier";
-import { cleanupOrphanedDriveFile, verifyUploadIntentToken } from "@/lib/drive/client";
+import {
+    cleanupOrphanedDriveFile,
+    lockDriveFileFinalization,
+    verifyUploadIntentToken,
+} from "@/lib/drive/client";
 import { buildDrivePermissionPayload } from "@/lib/drive/permissions";
 import { loadDocumentByIdWithContext, resolveDocumentTargetContext } from "@/lib/drive/queries";
 import { uploadFinalizeSchema } from "@/lib/drive/validation";
@@ -116,6 +126,21 @@ export async function POST(request: Request) {
             );
         }
 
+        const fileUploadNonce = meta.appProperties?.[DRIVE_UPLOAD_NONCE_PROP];
+        const fileActorId = meta.appProperties?.[DRIVE_ACTOR_ID_PROP];
+        if (
+            !fileUploadNonce ||
+            !fileActorId ||
+            fileUploadNonce !== intent.uploadNonce ||
+            fileActorId !== sessionUserId
+        ) {
+            return apiError(
+                403,
+                "UPLOAD_INTENT_MISMATCH",
+                "Uploaded Drive file does not match this upload session.",
+            );
+        }
+
         cleanupActorId = sessionUserId;
         cleanupProvider = provider;
         cleanupDriveFileId = meta.id;
@@ -125,91 +150,14 @@ export async function POST(request: Request) {
             meetingId: intent.meetingId,
         });
         if (!targetCtx.ok) {
-            await cleanupOrphanedDriveFile(db, provider, {
-                driveFileId: meta.id,
-                actorId: sessionUserId,
-                ipAddress: ip,
-                cause: targetCtx.code,
-            });
-            cleanupDriveFileId = null;
-            return apiError(targetCtx.status, targetCtx.code, targetCtx.message);
-        }
-
-        const { actor } = await authorize(
-            {
-                actor: session?.user ?? null,
-            },
-            "document:upload",
-            {
-                termStatus: targetCtx.academicTerm.status,
-                eventId: targetCtx.event?.id,
-                eventStatus: targetCtx.event ? targetCtx.event.status : null,
-                meetingId: targetCtx.meeting?.id,
-                meetingStatus: targetCtx.meeting ? targetCtx.meeting.status : null,
-                academicTermId: targetCtx.academicTerm.id,
-            },
-            createDrizzleAuthorizeDeps(db),
-        );
-
-        if (!Number.isFinite(meta.size) || meta.size <= 0 || meta.size > env.MAX_UPLOAD_SIZE_BYTES) {
-            const status = meta.size > env.MAX_UPLOAD_SIZE_BYTES ? 413 : 400;
-            const code = meta.size > env.MAX_UPLOAD_SIZE_BYTES ? "FILE_TOO_LARGE" : "EMPTY_FILE";
-            await cleanupOrphanedDriveFile(db, provider, {
-                driveFileId: input.driveFileId,
-                actorId: actor.id,
-                ipAddress: ip,
-                cause: code,
-            });
-            cleanupDriveFileId = null;
-            return apiError(
-                status,
-                code,
-                code === "FILE_TOO_LARGE"
-                    ? "Uploaded file exceeds the maximum allowed size."
-                    : "Uploaded file is empty.",
-            );
-        }
-
-        const normalizedDriveMime = meta.mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
-        const allowedMimes = ALLOWED_UPLOAD_EXTENSION_MIMES[intent.expectedExtension];
-        if (!allowedMimes || !allowedMimes.includes(normalizedDriveMime)) {
-            await cleanupOrphanedDriveFile(db, provider, {
-                driveFileId: input.driveFileId,
-                actorId: actor.id,
-                ipAddress: ip,
-                cause: "INVALID_FILE_TYPE",
-            });
-            cleanupDriveFileId = null;
-            return apiError(
-                400,
-                "INVALID_FILE_TYPE",
-                "Uploaded Drive file MIME type does not match the allowed format.",
-            );
-        }
-
-        const headerBytes = await provider.readFileHeaderBytes(input.driveFileId, 64);
-        if (!headerBytes || !verifyFileMagicBytes(intent.expectedExtension, headerBytes)) {
-            await cleanupOrphanedDriveFile(db, provider, {
-                driveFileId: input.driveFileId,
-                actorId: actor.id,
-                ipAddress: ip,
-                cause: "INVALID_FILE_SIGNATURE",
-            });
-            cleanupDriveFileId = null;
-            return apiError(
-                400,
-                "INVALID_FILE_SIGNATURE",
-                "Uploaded file content signature does not match the declared file type.",
-            );
+            throw new DriveServiceError(targetCtx.status, targetCtx.code, targetCtx.message);
         }
 
         const permissionPayload = buildDrivePermissionPayload({
             shareMode: env.DRIVE_SHARE_MODE,
             universityEmailDomain: env.UNIVERSITY_EMAIL_DOMAIN,
         });
-        await provider.setFilePermission(input.driveFileId, permissionPayload);
 
-        const canonicalMimeType = allowedMimes[0];
         const insertedId = await runAuthorizedTransaction(
             db,
             {
@@ -226,24 +174,8 @@ export async function POST(request: Request) {
                     meetingStatus: intent.meetingId ? undefined : null,
                 },
             },
-            async (tx, { auth, term, event, meeting }) => {
-                if (!term) {
-                    throw new DriveServiceError(404, "NO_ACTIVE_TERM", "Academic term not found.");
-                }
-                if (intent.eventId && !event) {
-                    throw new DriveServiceError(404, "EVENT_NOT_FOUND", "Target event not found.");
-                }
-                if (intent.meetingId && !meeting) {
-                    throw new DriveServiceError(
-                        404,
-                        "MEETING_NOT_FOUND",
-                        "Target meeting not found.",
-                    );
-                }
-
-                await tx.execute(
-                    sql`SELECT pg_advisory_xact_lock(hashtext(${`drive_file:${meta.id}`}))`,
-                );
+            async (tx, { auth, actor: rawActor, term, event, meeting }) => {
+                await lockDriveFileFinalization(tx, meta.id);
 
                 const [duplicateCheck] = await tx
                     .select({ id: documents.id })
@@ -259,6 +191,80 @@ export async function POST(request: Request) {
                         "This Google Drive file has already been registered.",
                     );
                 }
+
+                if (!term) {
+                    throw new DriveServiceError(404, "NO_ACTIVE_TERM", "Academic term not found.");
+                }
+                if (intent.eventId && !event) {
+                    throw new DriveServiceError(404, "EVENT_NOT_FOUND", "Target event not found.");
+                }
+                if (event?.status === "DRAFT") {
+                    await authorize(
+                        { actor: rawActor },
+                        "event:draft:view",
+                        {
+                            ownerUserId: event.createdBy,
+                            eventId: event.id,
+                            academicTermId: event.academicTermId,
+                        },
+                        createDrizzleAuthorizeDeps(tx),
+                    );
+                }
+                if (intent.meetingId && !meeting) {
+                    throw new DriveServiceError(
+                        404,
+                        "MEETING_NOT_FOUND",
+                        "Target meeting not found.",
+                    );
+                }
+
+                if (
+                    !Number.isFinite(meta.size) ||
+                    meta.size <= 0 ||
+                    meta.size > env.MAX_UPLOAD_SIZE_BYTES
+                ) {
+                    const status = meta.size > env.MAX_UPLOAD_SIZE_BYTES ? 413 : 400;
+                    const code =
+                        meta.size > env.MAX_UPLOAD_SIZE_BYTES ? "FILE_TOO_LARGE" : "EMPTY_FILE";
+                    throw new DriveServiceError(
+                        status,
+                        code,
+                        code === "FILE_TOO_LARGE"
+                            ? "Uploaded file exceeds the maximum allowed size."
+                            : "Uploaded file is empty.",
+                    );
+                }
+
+                const normalizedDriveMime = meta.mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+                const allowedMimes = ALLOWED_UPLOAD_EXTENSION_MIMES[intent.expectedExtension];
+                if (!allowedMimes || !allowedMimes.includes(normalizedDriveMime)) {
+                    throw new DriveServiceError(
+                        400,
+                        "INVALID_FILE_TYPE",
+                        "Uploaded Drive file MIME type does not match the allowed format.",
+                    );
+                }
+
+                const headerBytes = await provider.readFileHeaderBytes(meta.id, 64);
+                if (!headerBytes) {
+                    cleanupDriveFileId = null;
+                    throw new DriveServiceError(
+                        404,
+                        "DRIVE_FILE_NOT_FOUND",
+                        "Uploaded file was not found in Google Drive.",
+                    );
+                }
+                if (!verifyFileMagicBytes(intent.expectedExtension, headerBytes)) {
+                    throw new DriveServiceError(
+                        400,
+                        "INVALID_FILE_SIGNATURE",
+                        "Uploaded file content signature does not match the declared file type.",
+                    );
+                }
+
+                await provider.setFilePermission(meta.id, permissionPayload);
+
+                const canonicalMimeType = allowedMimes[0];
 
                 const [inserted] = await tx
                     .insert(documents)

@@ -40,11 +40,12 @@ export async function GET(
     try {
         const db = getDb();
         const session = await getServerSession(db);
+        const deps = createDrizzleAuthorizeDeps(db);
         await authorize(
             { actor: session?.user ?? null },
             "document:view",
             {},
-            createDrizzleAuthorizeDeps(db),
+            deps,
         );
 
         const { id } = await context.params;
@@ -53,6 +54,19 @@ export async function GET(
         const loaded = await loadDocumentByIdWithContext(db, documentId);
         if (!loaded) {
             return apiError(404, "DOCUMENT_NOT_FOUND", "Document not found.");
+        }
+
+        if (loaded.eventStatus === "DRAFT") {
+            await authorize(
+                { actor: session?.user ?? null },
+                "event:draft:view",
+                {
+                    ownerUserId: loaded.eventCreatedBy,
+                    eventId: loaded.raw.eventId ?? undefined,
+                    academicTermId: loaded.raw.academicTermId,
+                },
+                deps,
+            );
         }
 
         return apiJson({ document: loaded.dto }, 200, { "Cache-Control": "no-store" });
@@ -123,6 +137,19 @@ export async function PATCH(
 
                 if (!existing) {
                     return { kind: "not_found" as const };
+                }
+
+                if (event?.status === "DRAFT") {
+                    await authorize(
+                        { actor: rawActor },
+                        "event:draft:view",
+                        {
+                            ownerUserId: event.createdBy,
+                            eventId: event.id,
+                            academicTermId: event.academicTermId,
+                        },
+                        createDrizzleAuthorizeDeps(tx),
+                    );
                 }
 
                 const nextStatus = input.status ?? existing.status;
