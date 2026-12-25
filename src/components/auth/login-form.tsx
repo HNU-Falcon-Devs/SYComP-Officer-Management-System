@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { AlertCircle, Eye, EyeOff, Loader2, LogIn } from "lucide-react";
 import { toast } from "sonner";
 import { ROUTES } from "@/config/routes";
+import { BrandMark } from "@/components/shells/brand-mark";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -65,6 +66,7 @@ export function LoginForm({ nextPath }: LoginFormProps) {
     return (
         <Card className="w-full max-w-md">
             <CardHeader>
+                <BrandMark className="mb-1 size-12" />
                 <h1 className="text-2xl font-semibold tracking-tight">Sign in to SYComP OMS</h1>
                 <CardDescription>
                     Use your Student ID number and password provisioned for the active semester.

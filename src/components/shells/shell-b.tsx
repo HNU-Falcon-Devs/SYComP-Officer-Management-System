@@ -339,6 +339,8 @@ export function ShellB({ actor, activeTerm, children }: ShellBProps) {
                 >
                     <Link
                         href={ROUTES.workspace.dashboard}
+                        aria-label={collapsed ? "SYComP OMS" : undefined}
+                        title={collapsed ? "SYComP OMS" : undefined}
                         className="flex items-center gap-2.5 font-semibold tracking-tight"
                     >
                         <BrandMark />
@@ -376,7 +378,12 @@ export function ShellB({ actor, activeTerm, children }: ShellBProps) {
                 </div>
             </aside>
 
-            <Sheet open={mobileOpen} onOpenChange={setMobileOpen} title="SYComP OMS">
+            <Sheet
+                open={mobileOpen}
+                onOpenChange={setMobileOpen}
+                title="SYComP OMS"
+                icon={<BrandMark />}
+            >
                 <SidebarNavList
                     role={actor.systemRole}
                     pathname={pathname}
