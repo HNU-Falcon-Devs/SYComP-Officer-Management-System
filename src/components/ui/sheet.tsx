@@ -8,10 +8,11 @@ interface SheetProps {
     open: boolean;
     onOpenChange: (open: boolean) => void;
     title: string;
+    icon?: ReactNode;
     children: ReactNode;
 }
 
-export function Sheet({ open, onOpenChange, title, children }: SheetProps) {
+export function Sheet({ open, onOpenChange, title, icon, children }: SheetProps) {
     useEffect(() => {
         if (!open) {
             return;
@@ -42,7 +43,10 @@ export function Sheet({ open, onOpenChange, title, children }: SheetProps) {
                 style={{ boxShadow: "var(--shadow-overlay-md)" }}
             >
                 <div className="flex h-14 items-center justify-between border-b border-border px-4">
-                    <span className="text-sm font-semibold tracking-tight">{title}</span>
+                    <div className="flex items-center gap-2.5">
+                        {icon}
+                        <span className="text-sm font-semibold tracking-tight">{title}</span>
+                    </div>
                     <Button
                         variant="ghost"
                         size="icon"
