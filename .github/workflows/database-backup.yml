@@ -1,0 +1,144 @@
+name: Weekly Database Backup
+
+on:
+  schedule:
+    # Weekly Sunday 03:00 UTC (11:00 PHT).
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  backup:
+    name: Encrypted pg_dump to Google Drive
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Dump, encrypt, verify, and upload backup
+        env:
+          BACKUP_DATABASE_URL: ${{ secrets.BACKUP_DATABASE_URL }}
+          BACKUP_ENCRYPTION_PASSPHRASE: ${{ secrets.BACKUP_ENCRYPTION_PASSPHRASE }}
+          GOOGLE_DRIVE_CLIENT_ID: ${{ secrets.GOOGLE_DRIVE_CLIENT_ID }}
+          GOOGLE_DRIVE_CLIENT_SECRET: ${{ secrets.GOOGLE_DRIVE_CLIENT_SECRET }}
+          GOOGLE_DRIVE_REFRESH_TOKEN: ${{ secrets.GOOGLE_DRIVE_REFRESH_TOKEN }}
+          BACKUP_DRIVE_FOLDER_ID: ${{ secrets.BACKUP_DRIVE_FOLDER_ID }}
+          BACKUP_PG_MAJOR: ${{ vars.BACKUP_PG_MAJOR || '17' }}
+          BACKUP_RETENTION_DAYS: ${{ vars.BACKUP_RETENTION_DAYS || '30' }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          REQUIRED_SECRETS=(
+            BACKUP_DATABASE_URL
+            BACKUP_ENCRYPTION_PASSPHRASE
+            GOOGLE_DRIVE_CLIENT_ID
+            GOOGLE_DRIVE_CLIENT_SECRET
+            GOOGLE_DRIVE_REFRESH_TOKEN
+            BACKUP_DRIVE_FOLDER_ID
+          )
+
+          MISSING=()
+          for NAME in "${REQUIRED_SECRETS[@]}"; do
+            if [[ -z "${!NAME:-}" ]]; then
+              MISSING+=("$NAME")
+            fi
+          done
+
+          if (( ${#MISSING[@]} > 0 )); then
+            MISSING_LIST="${MISSING[*]}"
+            if [[ "${EVENT_NAME:-}" == "workflow_dispatch" ]] || (( ${#MISSING[@]} < ${#REQUIRED_SECRETS[@]} )); then
+              echo "::error::Missing required backup secrets: ${MISSING_LIST}"
+              exit 1
+            fi
+            echo "::warning::No backup secrets configured (${MISSING_LIST}); skipping scheduled backup."
+            exit 0
+          fi
+
+          if (( ${#BACKUP_ENCRYPTION_PASSPHRASE} < 32 )); then
+            echo "::error::BACKUP_ENCRYPTION_PASSPHRASE must be at least 32 characters."
+            exit 1
+          fi
+
+          if [[ ! "$BACKUP_PG_MAJOR" =~ ^[0-9]+$ ]]; then
+            echo "::error::BACKUP_PG_MAJOR must be a numeric PostgreSQL major version."
+            exit 1
+          fi
+
+          if [[ ! "$BACKUP_RETENTION_DAYS" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::BACKUP_RETENTION_DAYS must be a positive integer."
+            exit 1
+          fi
+
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -e BACKUP_DATABASE_URL \
+            -v "$WORK_DIR:/backup" \
+            "postgres:${BACKUP_PG_MAJOR}-alpine" \
+            sh -c 'pg_dump "$BACKUP_DATABASE_URL" --schema=public --schema=drizzle --format=custom --compress=9 --no-owner --no-privileges --file=/backup/sycomp-oms.dump'
+
+          if [[ ! -s "$WORK_DIR/sycomp-oms.dump" ]]; then
+            echo "::error::pg_dump produced an empty or missing dump file."
+            exit 1
+          fi
+
+          BACKUP_FILENAME="sycomp-oms-backup-$(date -u +%Y%m%dT%H%M%SZ).dump.enc"
+
+          openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -salt \
+            -in "$WORK_DIR/sycomp-oms.dump" \
+            -out "$WORK_DIR/$BACKUP_FILENAME" \
+            -pass env:BACKUP_ENCRYPTION_PASSPHRASE
+
+          rm -f "$WORK_DIR/sycomp-oms.dump"
+
+          # Drain full decrypted stream in memory to avoid SIGPIPE under pipefail while checking PGDMP magic bytes.
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 \
+            -in "$WORK_DIR/$BACKUP_FILENAME" \
+            -pass env:BACKUP_ENCRYPTION_PASSPHRASE \
+            | node -e '
+              const chunks = [];
+              let total = 0;
+              process.stdin.on("data", (chunk) => {
+                if (total < 5) {
+                  const need = 5 - total;
+                  chunks.push(chunk.subarray(0, need));
+                  total += Math.min(chunk.length, need);
+                }
+              });
+              process.stdin.on("end", () => {
+                const header = Buffer.concat(chunks, total);
+                if (header.toString("ascii") !== "PGDMP") {
+                  console.error("::error::Decrypted backup verification failed: missing PGDMP header.");
+                  process.exit(1);
+                }
+              });
+              process.stdin.on("error", () => {
+                console.error("::error::Decrypted backup verification stream error.");
+                process.exit(1);
+              });
+            '
+
+          node scripts/upload-drive-backup.mjs "$WORK_DIR/$BACKUP_FILENAME"

@@ -1,0 +1,56 @@
+name: Supabase Keep-Alive
+
+on:
+  schedule:
+    # Max 5-day gap across 28/30/31-day months (under Supabase Free's 7-day pause).
+    - cron: "0 2 */5 * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  keepalive:
+    name: Ping Health Endpoint
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Ping GET /api/health
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${APP_URL:-}" ]]; then
+            if [[ "${EVENT_NAME:-}" == "workflow_dispatch" ]]; then
+              echo "::error::Repository variable APP_URL is not set."
+              exit 1
+            fi
+            echo "::warning::Repository variable APP_URL is not set; skipping scheduled keep-alive ping."
+            exit 0
+          fi
+
+          if [[ ! "$APP_URL" =~ ^https://[^/[:space:]]+(/[^[:space:]]*)?$ ]]; then
+            echo "::error::Repository variable APP_URL must start with https:// and contain a valid host without whitespace."
+            exit 1
+          fi
+
+          HEALTH_URL="${APP_URL%/}/api/health"
+          RESPONSE="$(curl -fsSL --max-time 30 --retry 2 --retry-delay 5 -H "Cache-Control: no-cache" "$HEALTH_URL")"
+
+          if ! printf '%s' "$RESPONSE" | jq -e '.data.status == "ok"' > /dev/null; then
+            echo "::error::Health check response did not report data.status == ok."
+            exit 1
+          fi
+
+          echo "Supabase keep-alive ping succeeded (status=ok)."
