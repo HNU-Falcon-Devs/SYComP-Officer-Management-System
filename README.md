@@ -63,7 +63,7 @@ Organizational Management System for the **Society of Young Computer Professiona
 
 ## GitHub Actions Free-Tier Ops Workflows
 
-Both scheduled ops workflows run strictly on `main` (and support manual `workflow_dispatch`). They warn and skip cleanly on scheduled runs until their repository variables/secrets are configured, and fail fast on manual dispatch if required values are missing.
+Both scheduled ops workflows run strictly on `main` (and support manual `workflow_dispatch`). Scheduled runs warn and skip **only when completely unconfigured** (`APP_URL` unset for keep-alive; all 6 required backup secrets unset for backup), and fail fast (`exit 1`) on partially configured backup secrets or on manual `workflow_dispatch` if required values are missing.
 
 ### 1. 5-Day Supabase Keep-Alive (`.github/workflows/supabase-keepalive.yml`)
 

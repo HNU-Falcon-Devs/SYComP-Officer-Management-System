@@ -46,7 +46,7 @@
 - [x] Build `/admin/terms` and `/api/admin/terms/*` (single-active-term atomic rollover, Officer Appointments CRUD, atomic `users.system_role` sync + session revocation on downgrade)
 - [x] Build `/admin/masterlist` and `/api/admin/masterlist/*` (CSV/XLSX pre-commit duplicate/discrepancy preview + 200-row batched transactional commit + `NEEDS_REVIEW` flagging)
 - [x] Build `/directory` (searchable active/historical Officers and General Members directory + `Super Admin` soft-disable/reactivation controls)
-- [x] **Gate:** `AC-01`, `AC-08`, `SEC-TEST-05`, and `SEC-TEST-07` pass
+- [ ] **Gate:** `AC-01`, `AC-08`, `SEC-TEST-05`, and `SEC-TEST-07` pass (automated/synthetic CI coverage; interactive/staging acceptance pending M5)
 
 ### M2B: Dual Shells, PWA & Member Portal `[Track B — @Syris-EkzD]` · `feat/b-shells-pwa-portal`
 
@@ -54,7 +54,7 @@
 - [x] Build Shell B (`src/components/shells/`): collapsible desktop sidebar, mobile `Sheet` drawer, Active Term pill, role tier badge, and quick `/scanner` header shortcut
 - [x] Configure `src/app/manifest.ts`, SYComP PWA icons (`192x192`, `512x512`, `maskable`), and Serwist (`src/app/sw.ts` with explicit `NetworkOnly` on `/api/*`, `no-cache` SW response headers, and offline detection banner)
 - [x] Build read-only Member Portal (`/portal`, `/portal/calendar`, `/portal/attendance`, `/portal/announcements`, `/portal/account`, `/api/portal/*`) and Officer `/account` self-service page
-- [x] **Gate:** `AC-02` (`403` member isolation), zero-emoji Lucide audit, and mobile responsive checks pass
+- [ ] **Gate:** `AC-02` (`403` member isolation), zero-emoji Lucide audit, and mobile responsive checks pass (automated/synthetic CI coverage for `AC-02` and zero-emoji Lucide checks; interactive mobile responsive verification pending M5)
 
 ### M3A: Dynamic Attendance & 2-Step QR Scanner `[Track A — @itsMarchus]` · `feat/a-attendance-scanner`
 
@@ -62,7 +62,7 @@
 - [x] Build `/api/attendance/lookup` (`< 300ms` non-mutating 5-state verification check) and `/api/attendance/confirm` (server-authoritative UTC log, duplicate guard, officer-attendance `403` guard, active-account guard)
 - [x] Build `/scanner` (`html5-qrcode` camera viewfinder, 5-state Verification Card, manual ID fallback, live recent scans feed, offline submit block)
 - [x] Build Executive manual attendance entry/override modal (mandatory `edit_reason` + audit log), formula-safe CSV export (`/api/attendance/export`), and `src/components/event-hub/attendance-tab.tsx`
-- [x] **Gate:** `AC-06`, `AC-07`, `SEC-TEST-04`, and `< 1.5s` end-to-end scan latency verified
+- [ ] **Gate:** `AC-06`, `AC-07`, `SEC-TEST-04`, and `< 1.5s` end-to-end scan latency verified (automated/synthetic CI coverage for `AC-06`, `AC-07`, and `SEC-TEST-04`; measured `< 1.5s` end-to-end scan latency pending M5 staging QA)
 
 ### M3B: Events, Committees, Tasks & Announcements `[Track B — @Syris-EkzD]` · `feat/b-events-tasks-announcements`
 
@@ -71,7 +71,7 @@
 - [x] Build `/events/[slug]` Single Tabbed Event Hub (`Overview`, `Committees`, `Tasks`, plus mounting slots for `<EventAttendanceTab />` and `<EventDocumentsTab />` passing `{ eventId, eventStatus, userRole }`)
 - [x] Build event-scoped Committees (single active Officer `Committee Head`, roster management) and `/tasks` (personal queue + committee/event deliverable board)
 - [x] Build `/announcements` (`DRAFT`/`PUBLISHED`/`ARCHIVED`, `ALL_MEMBERS` vs `OFFICERS_ONLY`), role-aware `/dashboard` cockpits (`Officer`, `Executive`, `Super Admin`), and reusable `SUPER_ADMIN` Break-Glass confirmation modal
-- [x] **Gate:** `AC-03`, `AC-04`, `AC-05`, `SEC-TEST-02`, `SEC-TEST-03`, `SEC-TEST-06`, and `SEC-TEST-08` pass
+- [ ] **Gate:** `AC-03`, `AC-04`, `AC-05`, `SEC-TEST-02`, `SEC-TEST-03`, `SEC-TEST-06`, and `SEC-TEST-08` pass (automated/synthetic CI coverage; interactive/staging acceptance pending M5)
 
 ### M4A: Google Drive Documents, Meetings & Audit UI `[Track A — @itsMarchus]` · `feat/a-drive-meetings-audit`
 
@@ -80,7 +80,7 @@
 - [x] Build `/documents`, `/admin/settings` (dynamic `document_types` manager), and `src/components/event-hub/documents-tab.tsx`
 - [x] Build isolated `/meetings` & `/meetings/[id]` (Executive scheduling, rich-text agenda/minutes, officer-only checkpoints, hard `403` for `MEMBER`)
 - [x] Build `/admin/audit-logs` (searchable immutable ledger with redacted before/after JSON diff viewer)
-- [x] **Gate:** `AC-09` and end-to-end 15 MB Direct-to-Drive upload + orphan-cleanup verified
+- [ ] **Gate:** `AC-09` and end-to-end 15 MB Direct-to-Drive upload + orphan-cleanup verified (mocked/synthetic CI coverage for `AC-09` upload, finalize, and orphan-cleanup; live end-to-end 15 MB Direct-to-Drive upload + orphan-cleanup pending M5 staging QA)
 
 ---
 
@@ -88,9 +88,9 @@
 
 ### M5: Integration, Free-Tier Ops & Handover `[Joint — @itsMarchus + @Syris-EkzD]` · `chore/release-v1`
 
-- [x] Wire `<EventAttendanceTab />` and `<EventDocumentsTab />` cleanly inside `/events/[slug]` and verify zero cross-tab regressions
+- [ ] Wire `<EventAttendanceTab />` and `<EventDocumentsTab />` cleanly inside `/events/[slug]` and verify zero cross-tab regressions (tabs wired in `/events/[slug]`; interactive cross-tab regression verification pending M5 staging QA)
 - [ ] Run full `AC-01`–`AC-09` and `SEC-TEST-01`–`08` regression suite on Vercel Preview (`sin1`) + Staging Supabase (`ap-southeast-1`)
 - [ ] Confirm Google Cloud OAuth Consent Screen is set to **"In Production"** so the SYComP Drive Refresh Token does not expire every 7 days
-- [x] Configure GitHub Actions: 5-day Supabase keep-alive ping (`GET /api/health`) and weekly encrypted `pg_dump` backup (`docs/06` Sec 12)
+- [ ] Configure GitHub Actions: 5-day Supabase keep-alive ping (`GET /api/health`) and weekly encrypted `pg_dump` backup (`docs/06` Sec 12) (workflow definitions and unit/mock tests added; live repository variables/secrets and hosted execution/recovery pending separately authorized launch setup)
 - [ ] Author final `docs/07-testing-and-qa.md`, `docs/08-deployment-and-handover.md`, and `docs/09-decision-log.md` synchronized with the shipped v1 codebase
 - [ ] **Gate:** Production launch checklist green and handover docs `00`–`09` complete
