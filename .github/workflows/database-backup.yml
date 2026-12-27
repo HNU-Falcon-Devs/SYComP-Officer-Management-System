@@ -31,7 +31,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
@@ -68,11 +68,11 @@ jobs:
 
           if (( ${#MISSING[@]} > 0 )); then
             MISSING_LIST="${MISSING[*]}"
-            if [[ "${EVENT_NAME:-}" == "workflow_dispatch" ]]; then
+            if [[ "${EVENT_NAME:-}" == "workflow_dispatch" ]] || (( ${#MISSING[@]} < ${#REQUIRED_SECRETS[@]} )); then
               echo "::error::Missing required backup secrets: ${MISSING_LIST}"
               exit 1
             fi
-            echo "::warning::Missing required backup secrets (${MISSING_LIST}); skipping scheduled backup."
+            echo "::warning::No backup secrets configured (${MISSING_LIST}); skipping scheduled backup."
             exit 0
           fi
 
