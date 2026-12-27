@@ -1,5 +1,7 @@
+import { eq } from "drizzle-orm";
 import { getEnv } from "@/config/env";
 import { getDb } from "@/db";
+import { events } from "@/db/schema";
 import { authorize, createDrizzleAuthorizeDeps } from "@/lib/auth/authorize";
 import { apiErrorResponse, apiJson, getServerSession } from "@/lib/auth/server";
 import { loadDocumentMetadataOptions, queryDocumentsList } from "@/lib/drive/queries";
@@ -9,21 +11,51 @@ export async function GET(request: Request) {
     try {
         const db = getDb();
         const session = await getServerSession(db);
-        await authorize(
+        const deps = createDrizzleAuthorizeDeps(db);
+        const { actor } = await authorize(
             { actor: session?.user ?? null },
             "document:view",
             {},
-            createDrizzleAuthorizeDeps(db),
+            deps,
         );
 
         const url = new URL(request.url);
         const query = documentsListQuerySchema.parse(parseDocumentsSearchParams(url.searchParams));
 
-        const { items, total } = await queryDocumentsList(db, query);
+        if (query.eventId) {
+            const [parent] = await db
+                .select({
+                    id: events.id,
+                    status: events.status,
+                    createdBy: events.createdBy,
+                    academicTermId: events.academicTermId,
+                })
+                .from(events)
+                .where(eq(events.id, query.eventId))
+                .limit(1);
+
+            if (parent?.status === "DRAFT") {
+                await authorize(
+                    { actor: session?.user ?? null },
+                    "event:draft:view",
+                    {
+                        ownerUserId: parent.createdBy,
+                        eventId: parent.id,
+                        academicTermId: parent.academicTermId,
+                    },
+                    deps,
+                );
+            }
+        }
+
+        const { items, total } = await queryDocumentsList(db, query, actor);
 
         if (query.includeMeta === "true") {
             const env = getEnv();
-            const meta = await loadDocumentMetadataOptions(db, query.eventId);
+            const meta = await loadDocumentMetadataOptions(db, {
+                actor,
+                eventId: query.eventId,
+            });
             return apiJson(
                 {
                     items,

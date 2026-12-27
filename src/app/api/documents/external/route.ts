@@ -37,6 +37,7 @@ export async function POST(request: Request) {
             return apiError(targetCtx.status, targetCtx.code, targetCtx.message);
         }
 
+        const deps = createDrizzleAuthorizeDeps(db);
         const { actor } = await authorize(
             {
                 actor: session?.user ?? null,
@@ -50,8 +51,21 @@ export async function POST(request: Request) {
                 meetingStatus: targetCtx.meeting ? targetCtx.meeting.status : null,
                 academicTermId: targetCtx.academicTerm.id,
             },
-            createDrizzleAuthorizeDeps(db),
+            deps,
         );
+
+        if (targetCtx.event?.status === "DRAFT") {
+            await authorize(
+                { actor: session?.user ?? null },
+                "event:draft:view",
+                {
+                    ownerUserId: targetCtx.event.createdBy,
+                    eventId: targetCtx.event.id,
+                    academicTermId: targetCtx.academicTerm.id,
+                },
+                deps,
+            );
+        }
 
         const now = new Date();
         const rateLimit = await consumeRateLimit(db, {
@@ -114,12 +128,24 @@ export async function POST(request: Request) {
                     meetingStatus: targetCtx.meeting ? undefined : null,
                 },
             },
-            async (tx, { auth, term, event, meeting }) => {
+            async (tx, { auth, actor: rawActor, term, event, meeting }) => {
                 if (!term) {
                     return { kind: "term_not_found" as const };
                 }
                 if (targetCtx.event && !event) {
                     return { kind: "event_not_found" as const };
+                }
+                if (event?.status === "DRAFT") {
+                    await authorize(
+                        { actor: rawActor },
+                        "event:draft:view",
+                        {
+                            ownerUserId: event.createdBy,
+                            eventId: event.id,
+                            academicTermId: event.academicTermId,
+                        },
+                        createDrizzleAuthorizeDeps(tx),
+                    );
                 }
                 if (targetCtx.meeting && !meeting) {
                     return { kind: "meeting_not_found" as const };

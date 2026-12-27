@@ -1,5 +1,20 @@
 import "server-only";
-import { and, asc, count, desc, eq, gte, ilike, inArray, lt, or, type SQL } from "drizzle-orm";
+import {
+    and,
+    asc,
+    count,
+    desc,
+    eq,
+    gte,
+    ilike,
+    inArray,
+    isNull,
+    lt,
+    ne,
+    or,
+    type SQL,
+} from "drizzle-orm";
+import type { SystemRole } from "@/config/permissions";
 import type { DbExecutor } from "@/db";
 import {
     academicTerms,
@@ -25,6 +40,11 @@ import type {
     DocumentTermOption,
 } from "./validation";
 
+export interface DocumentViewerActor {
+    id: string;
+    systemRole: SystemRole;
+}
+
 export type DocumentTargetContext =
     | {
           ok: true;
@@ -38,6 +58,7 @@ export type DocumentTargetContext =
               id: string;
               title: string;
               slug: string;
+              createdBy: string;
               status:
                   | "DRAFT"
                   | "PENDING_REVIEW"
@@ -65,6 +86,7 @@ export async function resolveDocumentTargetContext(
                 eventId: events.id,
                 eventTitle: events.title,
                 eventSlug: events.slug,
+                eventCreatedBy: events.createdBy,
                 eventStatus: events.status,
                 termId: academicTerms.id,
                 termCode: academicTerms.code,
@@ -97,6 +119,7 @@ export async function resolveDocumentTargetContext(
                 id: row.eventId,
                 title: row.eventTitle,
                 slug: row.eventSlug,
+                createdBy: row.eventCreatedBy,
                 status: row.eventStatus,
             },
             meeting: null,
@@ -300,6 +323,7 @@ export async function loadDocumentByIdWithContext(
     dto: DocumentDto;
     raw: typeof documents.$inferSelect;
     termStatus: "DRAFT" | "ACTIVE" | "CLOSED";
+    eventCreatedBy?: string;
     eventStatus?:
         | "DRAFT"
         | "PENDING_REVIEW"
@@ -321,6 +345,7 @@ export async function loadDocumentByIdWithContext(
             docTypeSegment: documentTypes.driveFolderSegment,
             eventTitle: events.title,
             eventSlug: events.slug,
+            eventCreatedBy: events.createdBy,
             eventStatus: events.status,
             meetingTitle: meetings.title,
             meetingStatus: meetings.status,
@@ -344,15 +369,38 @@ export async function loadDocumentByIdWithContext(
         dto: mapRawRowToDto(row, actorMap),
         raw: row.doc,
         termStatus: row.termStatus,
+        eventCreatedBy: row.eventCreatedBy ?? undefined,
         eventStatus: row.eventStatus ?? undefined,
         meetingStatus: row.meetingStatus ?? undefined,
     };
 }
 
+function buildEventDraftVisibilityCondition(
+    actor?: DocumentViewerActor,
+): SQL | undefined {
+    if (actor?.systemRole === "EXECUTIVE" || actor?.systemRole === "SUPER_ADMIN") {
+        return undefined;
+    }
+    if (actor?.systemRole === "OFFICER") {
+        return or(ne(events.status, "DRAFT"), eq(events.createdBy, actor.id));
+    }
+    // Fail closed when viewer context is absent or non-privileged
+    return ne(events.status, "DRAFT");
+}
+
 export function buildDocumentListConditions(
     filter: Partial<DocumentsListQuery>,
+    actor: DocumentViewerActor,
 ): SQL[] {
     const conditions: SQL[] = [];
+    // Include isNull(documents.eventId) because events is LEFT JOINed (BR-EVT-01)
+    const eventVisibility = buildEventDraftVisibilityCondition(actor);
+    if (eventVisibility) {
+        const draftVisibility = or(isNull(documents.eventId), eventVisibility);
+        if (draftVisibility) {
+            conditions.push(draftVisibility);
+        }
+    }
     if (filter.academicTermId) {
         conditions.push(eq(documents.academicTermId, filter.academicTermId));
     }
@@ -396,8 +444,9 @@ export function buildDocumentListConditions(
 export async function queryDocumentsList(
     executor: DbExecutor,
     filter: Partial<DocumentsListQuery> & { page: number; limit: number },
+    actor: DocumentViewerActor,
 ): Promise<{ items: DocumentDto[]; total: number }> {
-    const conditions = buildDocumentListConditions(filter);
+    const conditions = buildDocumentListConditions(filter, actor);
     const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
     const offset = (filter.page - 1) * filter.limit;
 
@@ -461,7 +510,10 @@ export async function loadActiveDocumentTypesForUpload(
 
 export async function loadDocumentMetadataOptions(
     executor: DbExecutor,
-    eventId?: string,
+    options?: {
+        actor?: DocumentViewerActor;
+        eventId?: string;
+    },
 ): Promise<{
     documentTypes: ActiveDocumentTypeOption[];
     terms: DocumentTermOption[];
@@ -469,6 +521,17 @@ export async function loadDocumentMetadataOptions(
     events: DocumentEventOption[];
     eventMeta: DocumentEventOption | null;
 }> {
+    const eventVisibility = buildEventDraftVisibilityCondition(options?.actor);
+    const activeTermEventsWhere = eventVisibility
+        ? and(eq(academicTerms.status, "ACTIVE"), eventVisibility)
+        : eq(academicTerms.status, "ACTIVE");
+    const targetEventWhere =
+        options?.eventId && eventVisibility
+            ? and(eq(events.id, options.eventId), eventVisibility)
+            : options?.eventId
+              ? eq(events.id, options.eventId)
+              : undefined;
+
     const [docTypeRows, termRows, eventRows, targetEventRows] = await Promise.all([
         loadActiveDocumentTypesForUpload(executor),
         executor
@@ -493,10 +556,10 @@ export async function loadDocumentMetadataOptions(
             })
             .from(events)
             .innerJoin(academicTerms, eq(events.academicTermId, academicTerms.id))
-            .where(eq(academicTerms.status, "ACTIVE"))
+            .where(activeTermEventsWhere)
             .orderBy(asc(events.title))
             .limit(100),
-        eventId
+        targetEventWhere
             ? executor
                   .select({
                       id: events.id,
@@ -510,7 +573,7 @@ export async function loadDocumentMetadataOptions(
                   })
                   .from(events)
                   .innerJoin(academicTerms, eq(events.academicTermId, academicTerms.id))
-                  .where(eq(events.id, eventId))
+                  .where(targetEventWhere)
                   .limit(1)
             : Promise.resolve([]),
     ]);

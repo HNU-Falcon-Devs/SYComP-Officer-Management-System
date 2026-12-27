@@ -37,8 +37,8 @@ export default async function MeetingDetailPage({ params }: MeetingDetailPagePro
             { meetingId: loaded.dto.id },
             { page: 1, limit: 25, includeActors: true },
         ),
-        queryDocumentsList(db, { meetingId: loaded.dto.id, page: 1, limit: 50 }),
-        loadDocumentMetadataOptions(db),
+        queryDocumentsList(db, { meetingId: loaded.dto.id, page: 1, limit: 50 }, actor),
+        loadDocumentMetadataOptions(db, { actor }),
         actor.systemRole === "OFFICER"
             ? hasActiveTermAppointment(db, actor.id, loaded.dto.academicTerm.id)
             : Promise.resolve(true),

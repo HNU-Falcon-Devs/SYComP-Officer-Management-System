@@ -1,5 +1,10 @@
+import { createHmac } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { DriveServiceError } from "./adapter";
+import {
+    DRIVE_ACTOR_ID_PROP,
+    DRIVE_UPLOAD_NONCE_PROP,
+    DriveServiceError,
+} from "./adapter";
 import {
     buildSafeDrivePreviewUrl,
     resolveDriveFolderPath,
@@ -171,6 +176,7 @@ describe("Google Drive classifier, validation, intent tokens, and provider", () 
         const token = signUploadIntentToken(
             {
                 actorId: "actor-1",
+                uploadNonce: "11111111-1111-4111-8111-111111111111",
                 academicTermId: "term-1",
                 documentTypeId: "type-1",
                 eventId: null,
@@ -192,8 +198,34 @@ describe("Google Drive classifier, validation, intent tokens, and provider", () 
         expect(valid.ok).toBe(true);
         if (valid.ok) {
             expect(valid.payload.actorId).toBe("actor-1");
+            expect(valid.payload.uploadNonce).toBe("11111111-1111-4111-8111-111111111111");
             expect(valid.payload.parentDriveFolderId).toBe("folder-1");
         }
+
+        // Tokens missing uploadNonce must be rejected even with a valid signature
+        const legacyPayload = Buffer.from(
+            JSON.stringify({
+                actorId: "actor-1",
+                academicTermId: "term-1",
+                documentTypeId: "type-1",
+                eventId: null,
+                meetingId: null,
+                isProposalAttachment: false,
+                title: "Legacy Document",
+                initialStatus: "DRAFT",
+                driveFolderCacheId: "cache-1",
+                parentDriveFolderId: "folder-1",
+                expectedFilename: "doc.pdf",
+                expectedExtension: ".pdf",
+                expectedMimeType: "application/pdf",
+                exp: now + 60_000,
+            }),
+            "utf8",
+        ).toString("base64url");
+        const legacySig = createHmac("sha256", secret).update(legacyPayload).digest("base64url");
+        expect(verifyUploadIntentToken(`${legacyPayload}.${legacySig}`, secret, now + 1000).ok).toBe(
+            false,
+        );
 
         expect(verifyUploadIntentToken(`${token}x`, secret, now + 1000).ok).toBe(false);
         expect(verifyUploadIntentToken(token, "wrong-secret-0000000000000000000000", now).ok).toBe(
@@ -228,29 +260,69 @@ describe("Google Drive classifier, validation, intent tokens, and provider", () 
     });
 
     it("executes GoogleDriveProvider OAuth2 refresh, resumable init, range check, and permissions via fetch", async () => {
-        const calls: Array<{ url: string; method: string; headers?: Record<string, string> }> = [];
+        const calls: Array<{
+            url: string;
+            method: string;
+            headers?: Record<string, string>;
+            body?: string;
+        }> = [];
         const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
             const url = String(input);
+            const parsed = new URL(url);
             const method = init?.method ?? "GET";
             const headersObj = Object.fromEntries(new Headers(init?.headers).entries());
-            calls.push({ url, method, headers: headersObj });
+            const body = typeof init?.body === "string" ? init.body : undefined;
+            calls.push({ url, method, headers: headersObj, body });
 
-            if (url.startsWith("https://oauth2.googleapis.com/token")) {
+            if (parsed.origin === "https://oauth2.googleapis.com" && parsed.pathname === "/token") {
                 return new Response(
                     JSON.stringify({ access_token: "ya29.test-token", expires_in: 3600 }),
                     { status: 200 },
                 );
             }
-            if (url.includes("/upload/drive/v3/files?uploadType=resumable")) {
+            if (
+                parsed.origin === "https://www.googleapis.com" &&
+                parsed.pathname === "/upload/drive/v3/files" &&
+                parsed.searchParams.get("uploadType") === "resumable"
+            ) {
                 return new Response(null, {
                     status: 200,
                     headers: { Location: "https://www.googleapis.com/upload/session-xyz" },
                 });
             }
-            if (url.includes("/drive/v3/files/file-abc?alt=media")) {
+            if (
+                parsed.origin === "https://www.googleapis.com" &&
+                parsed.pathname === "/drive/v3/files/file-abc" &&
+                parsed.searchParams.get("alt") === "media"
+            ) {
                 return new Response(Buffer.from("%PDF-1.7"), { status: 206 });
             }
-            if (url.includes("/drive/v3/files/file-abc/permissions")) {
+            if (
+                parsed.origin === "https://www.googleapis.com" &&
+                parsed.pathname === "/drive/v3/files/file-abc" &&
+                parsed.searchParams.get("fields")?.includes("appProperties")
+            ) {
+                return new Response(
+                    JSON.stringify({
+                        id: "file-abc",
+                        name: "letter.pdf",
+                        mimeType: "application/pdf",
+                        size: "2048",
+                        parents: ["folder-123"],
+                        webViewLink: "https://drive.google.com/file/d/file-abc/view",
+                        trashed: false,
+                        appProperties: {
+                            [DRIVE_UPLOAD_NONCE_PROP]: "nonce-123",
+                            [DRIVE_ACTOR_ID_PROP]: "u1",
+                        },
+                    }),
+                    { status: 200 },
+                );
+            }
+            if (
+                parsed.origin === "https://www.googleapis.com" &&
+                parsed.pathname === "/drive/v3/files/file-abc/permissions"
+            ) {
                 return new Response(JSON.stringify({ id: "perm-1" }), { status: 200 });
             }
             return new Response(JSON.stringify({ files: [{ id: "folder-123" }] }), { status: 200 });
@@ -269,6 +341,7 @@ describe("Google Drive classifier, validation, intent tokens, and provider", () 
 
         const resumable = await provider.createResumableUploadSession({
             actorId: "u1",
+            uploadNonce: "nonce-123",
             parentFolderId: "folder-123",
             filename: "letter.pdf",
             mimeType: "application/pdf",
@@ -277,6 +350,12 @@ describe("Google Drive classifier, validation, intent tokens, and provider", () 
             origin: "https://oms.sycomp.org",
         });
         expect(resumable.uploadUrl).toBe("https://www.googleapis.com/upload/session-xyz");
+
+        const meta = await provider.getFileMetadata("file-abc");
+        expect(meta?.appProperties).toEqual({
+            [DRIVE_UPLOAD_NONCE_PROP]: "nonce-123",
+            [DRIVE_ACTOR_ID_PROP]: "u1",
+        });
 
         const headerBytes = await provider.readFileHeaderBytes("file-abc", 8);
         expect(Buffer.from(headerBytes!).toString("utf8")).toBe("%PDF-1.7");
@@ -289,10 +368,26 @@ describe("Google Drive classifier, validation, intent tokens, and provider", () 
         });
 
         // OAuth token endpoint should only have been called once due to in-memory token cache
-        const oauthCalls = calls.filter((c) => c.url.includes("oauth2.googleapis.com"));
+        const oauthCalls = calls.filter((c) => {
+            const parsed = new URL(c.url);
+            return parsed.origin === "https://oauth2.googleapis.com" && parsed.pathname === "/token";
+        });
         expect(oauthCalls).toHaveLength(1);
-        const initCall = calls.find((c) => c.url.includes("uploadType=resumable"));
+        const initCall = calls.find((c) => {
+            const parsed = new URL(c.url);
+            return (
+                parsed.origin === "https://www.googleapis.com" &&
+                parsed.pathname === "/upload/drive/v3/files" &&
+                parsed.searchParams.get("uploadType") === "resumable"
+            );
+        });
         expect(initCall?.headers?.origin).toBe("https://oms.sycomp.org");
+        expect(JSON.parse(initCall?.body ?? "{}")).toMatchObject({
+            appProperties: {
+                [DRIVE_UPLOAD_NONCE_PROP]: "nonce-123",
+                [DRIVE_ACTOR_ID_PROP]: "u1",
+            },
+        });
     });
 
     it("preserves HTTP 409 conflict status on DriveServiceError without unsafe casts", () => {
