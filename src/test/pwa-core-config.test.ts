@@ -39,6 +39,11 @@ describe("PWA core configuration", () => {
         );
     });
 
+    it("keeps unused cacheComponents and partialPrefetching disabled in next.config.ts", () => {
+        expect(nextConfig.cacheComponents).not.toBe(true);
+        expect(nextConfig.partialPrefetching).not.toBe(true);
+    });
+
     it("resolves serwist.config.mjs with static-only globs, iife bundle format, and /offline.html transform", async () => {
         const { default: serwistConfig } = await import("../../serwist.config.mjs");
 
