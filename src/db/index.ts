@@ -14,10 +14,12 @@ export interface DbConnection {
 }
 
 export function createDb(connectionUrl: string, options?: { max?: number }): DbConnection {
-    // prepare: false prevents prepared-statement collisions behind Supavisor transaction pooler
+    // prepare: false avoids Supavisor collisions; timeouts drop stale sockets across serverless freezes
     const client = postgres(connectionUrl, {
         prepare: false,
         max: options?.max ?? 5,
+        idle_timeout: 20,
+        connect_timeout: 10,
     });
     const db = drizzle(client, { schema });
     return { db, client };

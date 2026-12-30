@@ -1,10 +1,8 @@
-import { Suspense } from "react";
 import { redirect } from "next/navigation";
 import { LoginForm } from "@/components/auth/login-form";
-import { Skeleton } from "@/components/ui/skeleton";
 import { getServerSession, resolvePostLoginRedirect, sanitizeNextPath } from "@/lib/auth/server";
 
-async function LoginGate({
+export default async function LoginPage({
     searchParams,
 }: {
     searchParams: Promise<{ next?: string }>;
@@ -19,16 +17,4 @@ async function LoginGate({
     }
 
     return <LoginForm nextPath={safeNext} />;
-}
-
-export default function LoginPage({
-    searchParams,
-}: {
-    searchParams: Promise<{ next?: string }>;
-}) {
-    return (
-        <Suspense fallback={<Skeleton className="h-96 w-full max-w-md rounded-lg" />}>
-            <LoginGate searchParams={searchParams} />
-        </Suspense>
-    );
 }

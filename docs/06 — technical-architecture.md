@@ -180,7 +180,7 @@ Because Vercel spawns ephemeral serverless instances, database connections must 
 
   
 
-- **Runtime Traffic (`DATABASE_URL`):** Connects through Supabase's **Supavisor Transaction Pooler** (port `6543`) using `postgres` (`postgres-js`) with `{ prepare: false, max: 5 }` to prevent prepared-statement collisions and connection exhaustion under burst QR scanning.
+- **Runtime Traffic (`DATABASE_URL`):** Connects through Supabase's **Supavisor Transaction Pooler** (port `6543`) using `postgres` (`postgres-js`) with `{ prepare: false, max: 5, idle_timeout: 20, connect_timeout: 10 }` to prevent prepared-statement collisions, limit connection exhaustion under burst QR scanning, and bound idle socket lifetime and TCP/handshake connection establishment across serverless freezes (distinct from end-to-end SQL statement/query timeouts).
     
 - **Schema Migrations (`DIRECT_DATABASE_URL`):** Connects directly (or via Session Pooler, port `5432`) strictly during `drizzle-kit migrate` in CI/CD or local development.
     

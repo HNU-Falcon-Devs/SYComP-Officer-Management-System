@@ -1,5 +1,4 @@
 import "server-only";
-import { io } from "next/cache";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { NextResponse } from "next/server";
@@ -121,7 +120,6 @@ export async function getServerSession(
         return null;
     }
 
-    await io();
     return getSessionFromToken(executor ?? getDb(), rawToken);
 }
 
