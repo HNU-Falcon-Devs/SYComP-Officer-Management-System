@@ -1,7 +1,7 @@
 import "server-only";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { after } from "next/server";
-import webpush from "web-push";
+import { sendNotification as sendWebPushNotification } from "web-push";
 import { getVapidConfig, type VapidConfig } from "@/config/env";
 import type { DbExecutor } from "@/db";
 import { pushSubscriptions, users } from "@/db/schema";
@@ -45,7 +45,7 @@ export interface PushDispatchSummary {
 }
 
 const defaultPushSender: PushSender = async (subscription, payloadJson, options) => {
-    await webpush.sendNotification(subscription, payloadJson, {
+    await sendWebPushNotification(subscription, payloadJson, {
         TTL: options.ttlSeconds,
         timeout: options.timeoutMs,
         vapidDetails: {

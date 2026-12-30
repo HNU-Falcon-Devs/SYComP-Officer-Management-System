@@ -88,6 +88,7 @@ export async function upsertPushSubscription(
     const deviceLabel = deriveDeviceLabel(safeUserAgent, input.deviceLabel);
 
     return db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('push_sub:' || ${actorId}))`);
         const [upserted] = await tx
             .insert(pushSubscriptions)
             .values({

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { sendNotification as sendWebPushNotification } from "web-push";
 import type { VapidConfig } from "@/config/env";
 import type { DbExecutor } from "@/db";
 import {
@@ -94,6 +95,10 @@ function makeFakeDb(
 }
 
 describe("Web Push dispatcher & scheduler", () => {
+    it("exports sendNotification as a named function from web-push", () => {
+        expect(typeof sendWebPushNotification).toBe("function");
+    });
+
     it("maps broadcast vs workflow TTLs accurately", () => {
         expect(getPushTtlSeconds("ANNOUNCEMENT_PUBLISHED")).toBe(PUSH_TTL_BROADCAST_SECONDS);
         expect(getPushTtlSeconds("EVENT_PUBLISHED")).toBe(PUSH_TTL_BROADCAST_SECONDS);
