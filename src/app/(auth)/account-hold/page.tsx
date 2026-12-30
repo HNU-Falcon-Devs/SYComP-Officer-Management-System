@@ -1,4 +1,3 @@
-import { Suspense } from "react";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { ArrowLeft, ShieldOff } from "lucide-react";
@@ -6,9 +5,8 @@ import { ROUTES } from "@/config/routes";
 import { getDefaultHomeForRole, getServerSession } from "@/lib/auth/server";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
-import { Skeleton } from "@/components/ui/skeleton";
 
-async function AccountHoldGate() {
+export default async function AccountHoldPage() {
     const session = await getServerSession();
 
     // Only redirect away if server DB confirms an ACTIVE session
@@ -40,13 +38,5 @@ async function AccountHoldGate() {
                 </Link>
             </CardContent>
         </Card>
-    );
-}
-
-export default function AccountHoldPage() {
-    return (
-        <Suspense fallback={<Skeleton className="h-72 w-full max-w-md rounded-lg" />}>
-            <AccountHoldGate />
-        </Suspense>
     );
 }
