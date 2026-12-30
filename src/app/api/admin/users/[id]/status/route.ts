@@ -15,6 +15,7 @@ import {
 } from "@/lib/auth/server";
 import { revokeAllUserSessions } from "@/lib/auth/session";
 import { runAuthorizedTransaction } from "@/lib/auth/tx-guards";
+import { deleteAllUserPushSubscriptions } from "@/lib/notifications/subscriptions";
 
 const uuidSchema = z.string().uuid("Invalid user ID.");
 
@@ -113,6 +114,7 @@ export async function PATCH(
 
                 if (input.accountStatus !== "ACTIVE") {
                     await revokeAllUserSessions(tx, targetUser.id, now);
+                    await deleteAllUserPushSubscriptions(tx, targetUser.id);
                 }
 
                 await writeAuditLog(tx, {

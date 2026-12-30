@@ -14,6 +14,7 @@ import {
     getClientIp,
 } from "@/lib/auth/server";
 import { revokeAllUserSessions } from "@/lib/auth/session";
+import { deleteAllUserPushSubscriptions } from "@/lib/notifications/subscriptions";
 import { consumeRateLimit } from "@/lib/security/rate-limit";
 
 const resetConfirmSchema = z.object({
@@ -129,6 +130,7 @@ export async function POST(request: Request) {
                 .where(eq(users.id, freshUser.id));
 
             await revokeAllUserSessions(tx, freshUser.id, now);
+            await deleteAllUserPushSubscriptions(tx, freshUser.id);
 
             await writeAuditLog(tx, {
                 actorId: freshUser.id,

@@ -5,6 +5,7 @@ import type { DbExecutor } from "@/db";
 import { officerAppointments, users } from "@/db/schema";
 import { AuthorizationError } from "@/lib/auth/authorize";
 import { revokeAllUserSessions } from "@/lib/auth/session";
+import { deleteAllUserPushSubscriptions } from "@/lib/notifications/subscriptions";
 
 const ROLE_RANK: Record<SystemRole, number> = {
     MEMBER: 0,
@@ -106,6 +107,7 @@ export async function recomputeUserSystemRole(
 
     if (downgraded) {
         await revokeAllUserSessions(tx, userId, now);
+        await deleteAllUserPushSubscriptions(tx, userId);
     }
 
     return {
