@@ -35,6 +35,8 @@ describe("createDb", () => {
         expect(mockPostgres).toHaveBeenCalledTimes(1);
         expect(mockPostgres).toHaveBeenCalledWith(testUrl, {
             prepare: false,
+            max_pipeline: 1,
+            fetch_types: false,
             max: 5,
             idle_timeout: 20,
             connect_timeout: 10,
@@ -50,6 +52,8 @@ describe("createDb", () => {
         expect(mockPostgres).toHaveBeenCalledTimes(1);
         expect(mockPostgres).toHaveBeenCalledWith(testUrl, {
             prepare: false,
+            max_pipeline: 1,
+            fetch_types: false,
             max: 1,
             idle_timeout: 20,
             connect_timeout: 10,

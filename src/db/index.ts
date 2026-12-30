@@ -14,9 +14,11 @@ export interface DbConnection {
 }
 
 export function createDb(connectionUrl: string, options?: { max?: number }): DbConnection {
-    // prepare: false avoids Supavisor collisions; timeouts drop stale sockets across serverless freezes
+    // Disable prepared statements/pipelining/pg_type fetch for Supavisor; drop stale sockets
     const client = postgres(connectionUrl, {
         prepare: false,
+        max_pipeline: 1,
+        fetch_types: false,
         max: options?.max ?? 5,
         idle_timeout: 20,
         connect_timeout: 10,
