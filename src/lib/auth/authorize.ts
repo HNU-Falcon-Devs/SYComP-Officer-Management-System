@@ -330,7 +330,10 @@ export async function authorize(
 
     // Stage 5: Contextual & Resource-Level Check (BR-SYS-03 Step 3)
     if (
-        (permission === "account:self:update" || permission === "attendance:self:view") &&
+        (permission === "account:self:update" ||
+            permission === "attendance:self:view" ||
+            permission === "notification:self:view" ||
+            permission === "notification:self:manage") &&
         (!resource.targetUserId || resource.targetUserId !== actor.id)
     ) {
         throw new AuthorizationError(

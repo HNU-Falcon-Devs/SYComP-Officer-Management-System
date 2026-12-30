@@ -15,7 +15,9 @@ import {
     eventCommittees,
     events,
     meetings,
+    notifications,
     officerAppointments,
+    pushSubscriptions,
     taskAssignees,
     tasks,
     userSessions,
@@ -38,7 +40,7 @@ import {
 } from "@/lib/auth/session";
 import { consumeRateLimit } from "@/lib/security/rate-limit";
 
-const ALL_21_TABLES = [
+const ALL_23_TABLES = [
     "academic_terms",
     "announcements",
     "attendance_checkpoints",
@@ -53,7 +55,9 @@ const ALL_21_TABLES = [
     "events",
     "masterlist_imports",
     "meetings",
+    "notifications",
     "officer_appointments",
+    "push_subscriptions",
     "rate_limit_buckets",
     "task_assignees",
     "tasks",
@@ -166,7 +170,7 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
         return Object.assign(ordered, { raw });
     }
 
-    it("enables RLS with zero anon/authenticated policies on all 21 tables", async () => {
+    it("enables RLS with zero anon/authenticated policies on all 23 tables", async () => {
         const tables = await conn.client<{ tablename: string; rowsecurity: boolean }[]>`
             SELECT tablename, rowsecurity
             FROM pg_tables
@@ -175,7 +179,7 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
         `;
 
         const tableMap = new Map(tables.map((t) => [t.tablename, t.rowsecurity]));
-        for (const name of ALL_21_TABLES) {
+        for (const name of ALL_23_TABLES) {
             expect(tableMap.get(name), `Missing or RLS-disabled table: ${name}`).toBe(true);
         }
 
@@ -185,6 +189,176 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
             WHERE schemaname = 'public'
         `;
         expect(policies).toHaveLength(0);
+    });
+
+    it("enforces notifications action_url CHECK, partial dedupe_key uniqueness, push endpoint uniqueness, and PostgREST RLS isolation", async () => {
+        await conn.db
+            .transaction(async (tx) => {
+                const pwHash = await hashPassword("TestPass1234!");
+                const [u1, u2] = await tx
+                    .insert(users)
+                    .values([
+                        {
+                            studentIdNumber: `NTF-1-${randomUUID().slice(0, 6)}`,
+                            firstName: "Notif",
+                            lastName: "One",
+                            fullName: "Notif One",
+                            passwordHash: pwHash,
+                        },
+                        {
+                            studentIdNumber: `NTF-2-${randomUUID().slice(0, 6)}`,
+                            firstName: "Notif",
+                            lastName: "Two",
+                            fullName: "Notif Two",
+                            passwordHash: pwHash,
+                        },
+                    ])
+                    .returning();
+
+                const entityId = randomUUID();
+                for (const validUrl of ["/", "/portal/announcements", "/events/demo?tab=overview"]) {
+                    await tx.insert(notifications).values({
+                        userId: u1.id,
+                        category: "EVENT_PUBLISHED",
+                        visibility: "ALL_MEMBERS",
+                        title: "Valid",
+                        body: "Valid relative URL",
+                        actionUrl: validUrl,
+                        entityType: "event",
+                        entityId,
+                        dedupeKey: null,
+                    });
+                }
+
+                // Multiple NULL dedupe_key rows allowed; invalid action_url rejected
+                for (const invalidUrl of ["//evil.com", "/\\evil.com", "https://evil.com", ""]) {
+                    await tx.execute(sql`SAVEPOINT sp_action_url`);
+                    await expect(
+                        tx.insert(notifications).values({
+                            userId: u1.id,
+                            category: "EVENT_PUBLISHED",
+                            visibility: "ALL_MEMBERS",
+                            title: "Bad",
+                            body: "Invalid URL",
+                            actionUrl: invalidUrl,
+                            entityType: "event",
+                            entityId,
+                        }),
+                    ).rejects.toThrow();
+                    await tx.execute(sql`ROLLBACK TO SAVEPOINT sp_action_url`);
+                }
+
+                // Non-null dedupe_key unique per user, allowed across users
+                const sharedKey = `event:${entityId}:published`;
+                await tx.insert(notifications).values([
+                    {
+                        userId: u1.id,
+                        category: "EVENT_PUBLISHED",
+                        visibility: "ALL_MEMBERS",
+                        title: "Event",
+                        body: "Published",
+                        actionUrl: "/portal/calendar",
+                        entityType: "event",
+                        entityId,
+                        dedupeKey: sharedKey,
+                    },
+                    {
+                        userId: u2.id,
+                        category: "EVENT_PUBLISHED",
+                        visibility: "ALL_MEMBERS",
+                        title: "Event",
+                        body: "Published",
+                        actionUrl: "/portal/calendar",
+                        entityType: "event",
+                        entityId,
+                        dedupeKey: sharedKey,
+                    },
+                ]);
+
+                await tx.execute(sql`SAVEPOINT sp_dedupe`);
+                await expect(
+                    tx.insert(notifications).values({
+                        userId: u1.id,
+                        category: "EVENT_PUBLISHED",
+                        visibility: "ALL_MEMBERS",
+                        title: "Dup",
+                        body: "Duplicate dedupe key",
+                        actionUrl: "/portal/calendar",
+                        entityType: "event",
+                        entityId,
+                        dedupeKey: sharedKey,
+                    }),
+                ).rejects.toThrow();
+                await tx.execute(sql`ROLLBACK TO SAVEPOINT sp_dedupe`);
+
+                // push_subscriptions endpoint UNIQUE and hard-delete allowed
+                const endpoint = `https://fcm.googleapis.com/fcm/send/${randomUUID()}`;
+                const [sub] = await tx
+                    .insert(pushSubscriptions)
+                    .values({
+                        userId: u1.id,
+                        endpoint,
+                        p256dhKey: Buffer.alloc(65, 2).toString("base64url"),
+                        authSecret: Buffer.alloc(16, 3).toString("base64url"),
+                    })
+                    .returning();
+
+                await tx.execute(sql`SAVEPOINT sp_endpoint`);
+                await expect(
+                    tx.insert(pushSubscriptions).values({
+                        userId: u2.id,
+                        endpoint,
+                        p256dhKey: Buffer.alloc(65, 4).toString("base64url"),
+                        authSecret: Buffer.alloc(16, 5).toString("base64url"),
+                    }),
+                ).rejects.toThrow();
+                await tx.execute(sql`ROLLBACK TO SAVEPOINT sp_endpoint`);
+
+                // PostgREST anon/authenticated roles see 0 rows and cannot insert
+                for (const role of ["anon", "authenticated"] as const) {
+                    await tx.execute(sql.raw(`SET LOCAL ROLE ${role}`));
+                    expect(await tx.select().from(notifications).where(eq(notifications.userId, u1.id))).toHaveLength(0);
+                    expect(await tx.select().from(pushSubscriptions).where(eq(pushSubscriptions.id, sub.id))).toHaveLength(0);
+                    await tx.execute(sql`SAVEPOINT sp_ntf_rls`);
+                    await expect(
+                        tx.insert(notifications).values({
+                            userId: u1.id,
+                            category: "EVENT_PUBLISHED",
+                            visibility: "ALL_MEMBERS",
+                            title: "Blocked",
+                            body: "Blocked",
+                            actionUrl: "/",
+                            entityType: "event",
+                            entityId,
+                        }),
+                    ).rejects.toThrow();
+                    await tx.execute(sql`ROLLBACK TO SAVEPOINT sp_ntf_rls`);
+                    await tx.execute(sql`SAVEPOINT sp_push_rls`);
+                    await expect(
+                        tx.insert(pushSubscriptions).values({
+                            userId: u1.id,
+                            endpoint: `https://fcm.googleapis.com/fcm/send/blocked-${role}`,
+                            p256dhKey: Buffer.alloc(65, 2).toString("base64url"),
+                            authSecret: Buffer.alloc(16, 3).toString("base64url"),
+                        }),
+                    ).rejects.toThrow();
+                    await tx.execute(sql`ROLLBACK TO SAVEPOINT sp_push_rls`);
+                    await tx.execute(sql`RESET ROLE`);
+                }
+
+                const deletedSubs = await tx
+                    .delete(pushSubscriptions)
+                    .where(eq(pushSubscriptions.id, sub.id))
+                    .returning({ id: pushSubscriptions.id });
+                expect(deletedSubs).toHaveLength(1);
+
+                tx.rollback();
+            })
+            .catch((err) => {
+                if (!(err instanceof Error && err.message === "Rollback")) {
+                    throw err;
+                }
+            });
     });
 
     it("denies PostgREST anon and authenticated roles from reading/writing tables", async () => {
@@ -1039,14 +1213,12 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
         const hashMigrationFile = (tag: string) =>
             createHash("sha256").update(readFileSync(join(drizzleDir, `${tag}.sql`), "utf8")).digest("hex");
 
-        const expectedBaselineLedgerEntries = journal.entries.slice(0, 2).map((entry) => ({
+        const expectedAllLedgerEntries = journal.entries.map((entry) => ({
             hash: hashMigrationFile(entry.tag),
             created_at: String(entry.when),
         }));
-        const expected0002LedgerEntry = {
-            hash: hashMigrationFile(journal.entries[2].tag),
-            created_at: String(journal.entries[2].when),
-        };
+        const expectedBaselineLedgerEntries = expectedAllLedgerEntries.slice(0, 2);
+        const expectedPostBaselineLedgerEntries = expectedAllLedgerEntries.slice(2);
         const expectedWp05Constraints = [
             "events_completed_published_meta_chk",
             "events_publication_content_chk",
@@ -1127,7 +1299,7 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
                         hash,
                         created_at,
                     })),
-                ).toEqual([...expectedBaselineLedgerEntries, expected0002LedgerEntry]);
+                ).toEqual(expectedAllLedgerEntries);
                 const pwHash = await hashPassword("TestPass1234!");
                 const [exec] = await testConn.db
                     .insert(users)
@@ -1362,12 +1534,14 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
                     await migrate(testConn.db, { migrationsFolder: "./drizzle" });
 
                     const upgradedLedger = await readMigrationLedger(testConn.client);
-                    expect(upgradedLedger).toHaveLength(3);
+                    expect(upgradedLedger).toHaveLength(expectedAllLedgerEntries.length);
                     expect(upgradedLedger.slice(0, 2)).toEqual(baselineLedger);
-                    expect({
-                        hash: upgradedLedger[2].hash,
-                        created_at: upgradedLedger[2].created_at,
-                    }).toEqual(expected0002LedgerEntry);
+                    expect(
+                        upgradedLedger.slice(2).map(({ hash, created_at }) => ({
+                            hash,
+                            created_at,
+                        })),
+                    ).toEqual(expectedPostBaselineLedgerEntries);
                     expect(await readWp05EventConstraints(testConn.client)).toEqual(expectedWp05Constraints);
 
                     const afterRows = await testConn.db.select().from(events).orderBy(asc(events.id));
@@ -1513,12 +1687,14 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
 
                         expect(await readWp05EventConstraints(testConn.client)).toEqual(expectedWp05Constraints);
                         const retriedLedger = await readMigrationLedger(testConn.client);
-                        expect(retriedLedger).toHaveLength(3);
+                        expect(retriedLedger).toHaveLength(expectedAllLedgerEntries.length);
                         expect(retriedLedger.slice(0, 2)).toEqual(baselineLedger);
-                        expect({
-                            hash: retriedLedger[2].hash,
-                            created_at: retriedLedger[2].created_at,
-                        }).toEqual(expected0002LedgerEntry);
+                        expect(
+                            retriedLedger.slice(2).map(({ hash, created_at }) => ({
+                                hash,
+                                created_at,
+                            })),
+                        ).toEqual(expectedPostBaselineLedgerEntries);
                         expect(await testConn.db.select().from(events).orderBy(asc(events.id))).toEqual(
                             remediatedRows,
                         );

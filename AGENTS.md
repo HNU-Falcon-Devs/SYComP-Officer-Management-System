@@ -17,7 +17,7 @@ SYComP Organizational Management System (SYComP OMS) is a full-stack Next.js (Ap
 - Scope & Non-Goals: `docs/00-project-charter.md`
 - Requirements & Acceptance Criteria (`AC-01`–`AC-09`): `docs/01-requirements-specification.md`
 - Workflows & Business Rules (`BR-*`): `docs/02-organizational-workflow-and-policies.md`, `docs/02b-business-rules-and-workflows.md`
-- 21-Table Schema & Constraints: `docs/03-domain-model-and-data-dictionary.md`
+- 23-Table Schema & Constraints: `docs/03-domain-model-and-data-dictionary.md`
 - 3-Layer RBAC, Break-Glass & `SEC-TEST-01`–`08`: `docs/04-roles-permissions-and-security.md`
 - UI Tokens, Dual Shells, PWA & 2-Step QR Scanner: `docs/05-ui-ux-and-information-architecture.md`
 - Tech Stack, Drizzle, `scrypt`, Drive Resumable Upload & Email Adapter: `docs/06-technical-architecture.md`
@@ -30,7 +30,7 @@ Before editing any file, run `git branch --show-current` to confirm your active 
 - Never commit directly to `main`.
 
 ### Path Ownership
-- **Locked Shared Core (`@itsMarchus` ONLY):** `src/db/schema/*`, `drizzle/*`, `src/lib/auth/*`, `src/lib/audit.ts`, `src/lib/security/*`, `src/lib/email/*`, `src/config/*`, `src/app/globals.css`, `package.json`, `pnpm-lock.yaml`, `docs/*`, `AGENTS.md`, `.agents/*`, `.github/*`
+- **Locked Shared Core (`@itsMarchus` ONLY):** `src/db/schema/*`, `drizzle/*`, `src/lib/auth/*`, `src/lib/audit.ts`, `src/lib/security/*`, `src/lib/email/*`, `src/lib/notifications/*`, `src/app/api/notifications/*`, `src/config/*`, `src/app/globals.css`, `package.json`, `pnpm-lock.yaml`, `docs/*`, `AGENTS.md`, `.agents/*`, `.github/*`
 - **Track A (`@itsMarchus`):** `src/app/(auth)/`, `src/app/api/auth/`, `src/app/(workspace)/admin/`, `src/app/api/admin/`, `src/app/(workspace)/directory/`, `src/app/(workspace)/scanner/`, `src/app/api/attendance/`, `src/components/scanner/`, `src/app/(workspace)/documents/`, `src/app/api/documents/`, `src/lib/drive/`, `src/app/(workspace)/meetings/`, `src/app/api/meetings/`, `src/components/event-hub/attendance-tab.tsx`, `src/components/event-hub/documents-tab.tsx`
 - **Track B (`@Syris-EkzD`):** `src/app/manifest.ts`, `src/app/sw.ts`, `src/app/(portal)/`, `src/app/api/portal/`, `src/components/shells/`, `src/components/ui/`, `src/app/(workspace)/dashboard/`, `src/app/(workspace)/account/`, `src/app/(workspace)/events/`, `src/app/api/events/`, `src/components/event-hub/` (excluding `attendance-tab.tsx` & `documents-tab.tsx`), `src/components/editor/`, `src/app/(workspace)/tasks/`, `src/app/api/tasks/`, `src/app/(workspace)/announcements/`, `src/app/api/announcements/`
 
@@ -42,8 +42,8 @@ Before editing any file, run `git branch --show-current` to confirm your active 
 
 ## Non-Negotiable Engineering Invariants
 1. **Server-Side Security:** Every API route handler, Server Action, and protected Server Component loader must call `authorize()` (`src/lib/auth/authorize.ts`). Never branch RBAC on `officer_appointments.position_title`.
-2. **No Hard Deletes & No Client Supabase SDK:** Never hard-delete historical records (`users`, `academic_terms`, `officer_appointments`, `events`, `meetings`, `attendance_records`). All DB access runs server-side via Drizzle (`postgres-js`).
-3. **Auth & Secrets:** Hash passwords with Node.js `crypto.scrypt` and OTPs with `HMAC-SHA256`. Never expose `password_hash`, `token_hash`, or env secrets in API DTOs or `audit_logs`.
+2. **No Hard Deletes & No Client Supabase SDK:** Never hard-delete historical records (`users`, `academic_terms`, `officer_appointments`, `events`, `meetings`, `attendance_records`). Ephemeral `push_subscriptions` device credentials may be hard-deleted on opt-out, account hold/downgrade cleanup, device-cap eviction, or push expiry. All DB access runs server-side via Drizzle (`postgres-js`).
+3. **Auth & Secrets:** Hash passwords with Node.js `crypto.scrypt` and OTPs with `HMAC-SHA256`. Keep `src/lib/email/*` strictly scoped to Auth OTPs only (`/api/auth/email/request-otp` and `/api/auth/password/reset-request`). Never expose `password_hash`, `token_hash`, `p256dh_key`, `auth_secret`, `VAPID_*` keys, or env secrets in API DTOs, logs, or `audit_logs`.
 4. **Attendance Rules:** Checkpoints are configured/toggled strictly by `EXECUTIVE` (or `SUPER_ADMIN` with `break_glass: true` + `reason >= 10 chars`). Never queue offline QR confirmations in the Service Worker.
 5. **UI & `impeccable` Skill Precedence:** Activate `.agents/skills/impeccable/SKILL.md` ONLY when creating or editing UI under `src/app/` or `src/components/`. `impeccable` governs visual craft and spacing, while `docs/05` strictly overrides on SYComP violet/charcoal Light & Dark tokens, Shadcn/ui primitives, Dual-Shell layout, 2-step QR Verification Card, and **zero emojis** (`lucide-react` icons only).
 6. **Out-of-Scope Guard:** Do NOT build an in-app student attendance dispute queue, peer-to-peer chat, social feeds, LMS features, or online payments.

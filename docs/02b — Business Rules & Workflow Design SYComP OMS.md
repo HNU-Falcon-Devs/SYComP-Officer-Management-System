@@ -227,6 +227,13 @@ Draft --> Published --> Archived
     - `ALL_MEMBERS`: Visible on both the Officer Workspace and the read-only Member Portal once `Published`.
         
     - `OFFICERS_ONLY`: Visible exclusively to active `Officers`, `Executives`, and `Super Admin`.
+
+### 3.8 Notifications & Opt-In Web Push (`BR-NTF`)
+
+- **`BR-NTF-01` (Authoritative Inbox, Best-Effort Push):** In-app `notifications` rows are written atomically inside the triggering domain transaction (with optional `(user_id, dedupe_key)` idempotency). Web Push delivery executes strictly post-commit and never blocks or rolls back domain mutations.
+- **`BR-NTF-02` (Live Eligibility & Visibility):** Recipients are re-verified against `users.account_status = 'ACTIVE'` and audience role scope at creation and again at push dispatch. Feed queries, mark-read mutations, and push dispatches enforce live visibility (`MEMBER` users only access `ALL_MEMBERS` rows).
+- **`BR-NTF-03` (Ephemeral Device Credentials):** `push_subscriptions` store opt-in device endpoints (strict HTTPS SSRF allowlist), capped at 10 active devices per user (oldest `updated_at` evicted), re-bound on shared browsers, and hard-deleted upon opt-out, account hold/downgrade cleanup, `404`/`410 Gone`, or 5 consecutive delivery failures.
+- **`BR-NTF-04` (Auth-OTP-Only Email):** Transactional email (`src/lib/email/`) is restricted strictly to Auth OTP verification and password reset requests; notification broadcasts never send emails.
         
 
 ## 4. Edge-Case Resolution Matrix

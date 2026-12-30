@@ -123,9 +123,8 @@ SYComP OMS is engineered as an installable **Progressive Web App (PWA)** to deli
 - **Offline & Connectivity UX Contract:**
     
     - Service worker caches static assets and app shell for instant cold launches.
-        
     - Displays a crisp top connectivity bar (`WifiOff` icon: _"You are offline. Live updates and attendance scanning require an internet connection."_) whenever `navigator.onLine === false`.
-        
+    - **Opt-In Web Push Alerts:** Users opt in explicitly per device inside `/portal/account` or `/account` (never auto-prompted on first load). Clicking a push notification navigates strictly to its validated same-origin relative `actionUrl`. Notification bells, inbox items, and device toggles follow the zero-emoji `lucide-react` standard.
     - **Strict Integrity Rule:** QR attendance confirmation never queues fake "Confirmed" writes offline in v1; server-side duplicate checks (`BR-ATT-03`), `ACTIVE` account verification (`BR-ATT-07`), and Executive officer-attendance enforcement (`BR-ATT-05`) must execute live against the backend.
         
 
@@ -210,7 +209,7 @@ SYComP OMS
 │   ├── /portal/calendar                (Month/List toggle of PUBLISHED & COMPLETED events -> detail drawer)
 │   ├── /portal/attendance              (Personal attendance history grouped by term & event checkpoints)
 │   ├── /portal/announcements           (Chronological ALL_MEMBERS published announcements feed + reader modal)
-│   └── /portal/account                 (University email OTP binding, password update, PWA install info)
+│   └── /portal/account                 (University email OTP binding, password update, PWA install & Web Push opt-in)
 │
 └── Officer / Executive / Super Admin Workspace (Shell B)
     ├── /dashboard                      (Role-tailored operational overview)
@@ -224,7 +223,7 @@ SYComP OMS
     ├── /documents                      (Centralized document registry, dynamic type filter, upload & Drive links)
     ├── /announcements                  (Draft/Published/Archived manager; ALL_MEMBERS vs OFFICERS_ONLY scoping)
     ├── /directory                      (Searchable Active & Historical Officers + General Members directory)
-    ├── /account                        (Officer self-service email binding & password settings)
+    ├── /account                        (Officer self-service email binding, password settings & Web Push opt-in)
     └── /admin
         ├── /admin/terms                (Academic Term lifecycle, atomic rollover wizard, officer appointments)
         ├── /admin/masterlist           (CSV/XLSX upload -> discrepancy preview -> commit + import history)

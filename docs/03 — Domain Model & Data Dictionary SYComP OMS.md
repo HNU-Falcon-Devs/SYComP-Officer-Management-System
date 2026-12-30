@@ -17,7 +17,7 @@
     
 - **Timestamps:** All temporal fields are stored in UTC (`TIMESTAMP WITH TIME ZONE` / `TIMESTAMPTZ`). Standard mutable tables include `created_at` and `updated_at`. Append-only tables (`audit_logs`, `event_proposal_reviews`, `masterlist_imports`) and insert/delete-only join tables (`event_committee_members`, `task_assignees`) omit `updated_at`.
     
-- **Non-Destructive Lifecycle (`BR-SYS-02`):** Core historical tables (`users`, `academic_terms`, `officer_appointments`, `events`, `meetings`, `attendance_records`) prohibit hard deletes at the application and foreign-key levels (`ON DELETE RESTRICT`).
+- **Non-Destructive Lifecycle (`BR-SYS-02`):** Core historical tables (`users`, `academic_terms`, `officer_appointments`, `events`, `meetings`, `attendance_records`) prohibit hard deletes at the application and foreign-key levels (`ON DELETE RESTRICT`). Ephemeral device-credential rows in `push_subscriptions` are explicitly permitted to hard-delete on opt-out, lifecycle cleanup, device-cap eviction, `404`/`410 Gone`, or 5 consecutive delivery failures.
     
 - **Strict Relational Ownership (No Weak Polymorphism):** Rather than using untyped `entity_type + entity_id` pairs on `attendance_checkpoints`, the model uses mutually exclusive nullable foreign keys (`event_id` XOR `meeting_id`) enforced via database `CHECK` constraints so referential integrity is guaranteed natively.
     
@@ -26,7 +26,7 @@
 
 ## 3. Domain Aggregates Overview
 
-The domain is organized into **6 cohesive aggregates** spanning **19 core domain entities**, plus **2 security/session infrastructure tables** (Section 5.7) for **21 PostgreSQL tables** total:
+The domain is organized into **6 cohesive aggregates** spanning **19 core domain entities**, plus **4 security/session/notification infrastructure tables** (Section 5.7) for **23 PostgreSQL tables** total:
 
 |                                   |                                                                                                |                                                                                                     |
 | --------------------------------- | ---------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
@@ -69,6 +69,8 @@ erDiagram
     users ||--o{ announcements : "publishes"
     users ||--o{ audit_logs : "performs"
     users ||--o{ user_sessions : "authenticates_via"
+    users ||--o{ notifications : "receives"
+    users ||--o{ push_subscriptions : "registers"
 
     events ||--o{ event_proposal_reviews : "has_reviews"
     events ||--o{ event_committees : "defines"
@@ -621,7 +623,7 @@ Append-only governance and accountability ledger (`FR-AUD-02`, `BR-SYS-04`).
 
 - **Indexes:** `INDEX(entity_type, entity_id, created_at DESC)`, `INDEX(actor_id, created_at DESC)`, `INDEX(action, created_at DESC)`.
 
-### 5.7 Security & Session Infrastructure Tables
+### 5.7 Security, Session & Notification Infrastructure Tables
 
 #### Table 20: `user_sessions`
 
@@ -655,6 +657,50 @@ PostgreSQL-backed distributed rate-limiting counters for login and OTP throttlin
 
 * **Indexes:** `INDEX(window_expires_at)` (for periodic expired-bucket pruning).
 
+#### Table 22: `notifications`
+
+Authoritative per-user in-app notification inbox persisted inside the triggering domain transaction (`FR-NTF-01`, `BR-NTF-01`).
+
+| **Field** | **Logical Type** | **Null** | **Default** | **Constraints & Description** |
+| :--- | :--- | :--- | :--- | :--- |
+| `id` | `UUID` | No | Generated | Primary Key. |
+| `user_id` | `UUID` | No | — | FK -> `users.id` (`ON DELETE RESTRICT`). Recipient account. |
+| `academic_term_id` | `UUID` | Yes | `NULL` | FK -> `academic_terms.id` (`ON DELETE RESTRICT`). Optional term scope. |
+| `category` | `ENUM` | No | — | `ANNOUNCEMENT_PUBLISHED`, `EVENT_PUBLISHED`, `PROPOSAL_SUBMITTED`, `PROPOSAL_REVIEWED`, `TASK_ASSIGNED`, `TASK_UPDATED`. |
+| `visibility` | `ENUM` | No | — | `ALL_MEMBERS`, `OFFICERS_ONLY`. Re-checked against live `users.system_role` on read and push dispatch. |
+| `title` | `VARCHAR(160)` | No | — | Plain-text summary title (sanitized). |
+| `body` | `VARCHAR(320)` | No | — | Plain-text summary body (HTML stripped). |
+| `action_url` | `VARCHAR(255)` | No | — | Same-origin relative route (`CHECK (action_url ~ '^/([^/\\]|$)')`). |
+| `entity_type` | `VARCHAR(60)` | No | — | Triggering entity type (e.g., `announcement`, `event`, `task`). |
+| `entity_id` | `UUID` | No | — | Triggering entity UUID. |
+| `actor_id` | `UUID` | Yes | `NULL` | FK -> `users.id` (`ON DELETE RESTRICT`). Triggering actor. |
+| `dedupe_key` | `VARCHAR(160)` | Yes | `NULL` | Optional per-user idempotency key. |
+| `read_at` | `TIMESTAMPTZ` | Yes | `NULL` | Read timestamp (`NULL` = unread). |
+| `created_at` | `TIMESTAMPTZ` | No | `NOW()` | Creation timestamp. |
+
+* **Constraints & Indexes:** `CHECK (action_url ~ '^/([^/\\]|$)')`, `INDEX(user_id, created_at DESC, id DESC)`, partial `INDEX(user_id, created_at DESC) WHERE read_at IS NULL`, partial `UNIQUE(user_id, dedupe_key) WHERE dedupe_key IS NOT NULL`.
+
+#### Table 23: `push_subscriptions`
+
+Opt-in ephemeral browser/device Web Push credentials (`FR-NTF-02`, `BR-NTF-03`). Hard-deletes are explicitly permitted on opt-out, lifecycle cleanup, device-cap eviction (10 per user), `404`/`410 Gone`, or 5 consecutive delivery failures.
+
+| **Field** | **Logical Type** | **Null** | **Default** | **Constraints & Description** |
+| :--- | :--- | :--- | :--- | :--- |
+| `id` | `UUID` | No | Generated | Primary Key. |
+| `user_id` | `UUID` | No | — | FK -> `users.id` (`ON DELETE RESTRICT`). Current owning account (re-bound on shared browsers). |
+| `endpoint` | `TEXT` | No | — | **UNIQUE.** HTTPS push service URL validated against SSRF host allowlist. Never returned raw in API DTOs or logs. |
+| `p256dh_key` | `TEXT` | No | — | Base64url-encoded 65-byte client P-256 public key (server-only). |
+| `auth_secret` | `TEXT` | No | — | Base64url-encoded 16-byte Web Push auth secret (server-only). |
+| `user_agent` | `VARCHAR(255)` | Yes | `NULL` | Truncated User-Agent string used to derive `device_label`. |
+| `device_label` | `VARCHAR(80)` | Yes | `NULL` | Non-PII browser/OS summary (e.g., `Chrome on Android`). |
+| `failure_count` | `SMALLINT` | No | `0` | Consecutive transient push delivery failures (pruned at `>= 5`). |
+| `last_success_at` | `TIMESTAMPTZ` | Yes | `NULL` | Last successful push delivery timestamp. |
+| `last_failure_at` | `TIMESTAMPTZ` | Yes | `NULL` | Last failed push delivery timestamp. |
+| `created_at` | `TIMESTAMPTZ` | No | `NOW()` | Creation timestamp. |
+| `updated_at` | `TIMESTAMPTZ` | No | `NOW()` | Last registration/refresh/delivery update timestamp. |
+
+* **Indexes:** `UNIQUE(endpoint)`, `INDEX(user_id)`.
+
 ## 6. Cross-Entity Relational Invariants (Enforced in Service + DB)
 
 1. **Committee-Task Alignment:** Enforced natively in PostgreSQL via `UNIQUE(id, event_id)` on `event_committees`, `CHECK (committee_id IS NULL OR event_id IS NOT NULL)` on `tasks`, and composite `FOREIGN KEY (committee_id, event_id) REFERENCES event_committees(id, event_id)`.
@@ -671,6 +717,6 @@ PostgreSQL-backed distributed rate-limiting counters for login and OTP throttlin
         
     - When `events.status = 'REJECTED'`, `meetings.status = 'CANCELLED'`, or `academic_terms.status = 'CLOSED'` on `officer_appointments`, records are permanently non-overridable (even against `SUPER_ADMIN` break-glass). On `CLOSED` terms, all other term-scoped operational and governance mutations are likewise frozen except allowlisted `attendance:override`.
         
-5. **Zero Credential Leakage in Audits:** The audit logger strips `password_hash` and `token_hash` fields before serializing `before_state` / `after_state` JSON payloads.
+5. **Zero Credential Leakage in Audits:** The audit logger strips credential and key fields (`password`, `token`, `secret`, `hash`, `cookie`, `p256dh`, `vapid`, `private_key`) before serializing `before_state` / `after_state` JSON payloads.
     
 6. **Single Active Academic Term:** Enforced at the database level via partial unique index `UNIQUE(status) WHERE status = 'ACTIVE'` on `academic_terms`, preventing race conditions during term rollover.

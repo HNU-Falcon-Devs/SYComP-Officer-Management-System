@@ -71,7 +71,7 @@ SYComP OMS decouples **Organizational Titles** (stored as historical metadata) f
 * **Tasks & Deliverables:** Task creation, assignment to officers/committees, due dates, and completion states.
 * **Role-Governed Attendance Management:** Digital attendance recording for meetings and events, enforcing separate recording authority for general members (`Officer`+) vs. officers (`Executive` only), with offline verification and audited Executive direct-edit corrections (no in-app student dispute queue in v1).
 * **Documents & Cloud Storage Integration:** Direct file upload with automated folder classification and viewing via Google Drive API, paired with metadata and approval status tracking.
-* **Announcements & Read-Only Member Portal:** Official organizational announcements, event calendar, and personal attendance views for general computing students.
+* **Announcements, In-App Notifications & Read-Only Member Portal:** Official organizational announcements, event calendar, personal attendance views, an authoritative in-app notification inbox, and opt-in PWA Web Push alerts for general computing students and officers (transactional email remains strictly scoped to Auth OTPs).
 * **Governance & Audit Logs:** Role-based access control (RBAC) and activity trails for critical actions and record corrections.
 
 ---
@@ -117,7 +117,7 @@ To prevent scope creep and ensure timely delivery of core functionality, SYComP 
 
 ### Assumptions
 * Official computing student masterlists (Student ID and Full Name) are obtainable at the start of each semester/academic year.
-* Students have access to an institutional university email address for account recovery and announcement notifications.
+* Students have access to an institutional university email address for OTP-based account recovery; organizational announcements and workflow updates are delivered via in-app notifications and opt-in PWA Web Push.
 * Organizational leadership adopts SYComP OMS as the authoritative record for event proposals, committees, attendance, and document tracking.
 
 ---

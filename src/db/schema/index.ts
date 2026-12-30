@@ -6,3 +6,4 @@ export * from "./documents";
 export * from "./tasks";
 export * from "./attendance";
 export * from "./governance";
+export * from "./notifications";
