@@ -22,6 +22,7 @@ vi.mock("next-themes", () => ({
 import type { SessionActorDto } from "@/lib/auth/dto";
 import type { NotificationDto, PushSubscriptionStatusDto } from "@/lib/notifications/types";
 import {
+    createNotificationFeedFetcher,
     formatNotificationTimestamp,
     formatUnreadBadge,
     NotificationCenter,
@@ -345,5 +346,197 @@ describe("notifications UI SSR safety and states", () => {
             const content = readFileSync(path.resolve(process.cwd(), file), "utf8");
             expect(emojiRe.test(content), `Found emoji in ${file}`).toBe(false);
         }
+    });
+});
+
+function createDeferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+    });
+    return { promise, resolve, reject };
+}
+
+function makeFeedResponse(
+    items: NotificationDto[],
+    unreadCount: number,
+    nextCursor: string | null,
+): Response {
+    return new Response(
+        JSON.stringify({
+            data: { items, unreadCount, nextCursor },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+    );
+}
+
+function createFeedHarness(fetchImpl: typeof fetch) {
+    const state = {
+        items: [SAMPLE_NOTIFICATIONS[0]],
+        nextCursor: "cursor-1" as string | null,
+        unreadCount: 1,
+        loading: false,
+        loadingMore: false,
+        error: null as string | null,
+    };
+
+    const fetcher = createNotificationFeedFetcher(
+        {
+            setItems: (updater) => {
+                state.items = updater(state.items);
+            },
+            setNextCursor: (next) => {
+                state.nextCursor = next;
+            },
+            setUnreadCount: (count) => {
+                state.unreadCount = count;
+            },
+            setLoading: (loading) => {
+                state.loading = loading;
+            },
+            setLoadingMore: (loadingMore) => {
+                state.loadingMore = loadingMore;
+            },
+            setError: (error) => {
+                state.error = error;
+            },
+        },
+        fetchImpl,
+    );
+
+    return { state, fetcher };
+}
+
+describe("notification feed fetcher concurrency and pagination", () => {
+    it("clears loadingMore and ignores stale append when superseded by a visible refresh", async () => {
+        const appendDeferred = createDeferred<Response>();
+        const refreshDeferred = createDeferred<Response>();
+        const fetchMock = vi
+            .fn<typeof fetch>()
+            .mockReturnValueOnce(appendDeferred.promise)
+            .mockReturnValueOnce(refreshDeferred.promise);
+        const { state, fetcher } = createFeedHarness(fetchMock);
+
+        const appendPromise = fetcher({
+            targetFilter: "all",
+            cursor: "cursor-1",
+            append: true,
+        });
+        expect(state.loadingMore).toBe(true);
+        expect(state.loading).toBe(false);
+
+        const refreshPromise = fetcher({ targetFilter: "all" });
+        expect(state.loadingMore).toBe(false);
+        expect(state.loading).toBe(true);
+
+        const freshItem: NotificationDto = {
+            ...SAMPLE_NOTIFICATIONS[1],
+            id: "n-fresh",
+            title: "Fresh update",
+        };
+        refreshDeferred.resolve(makeFeedResponse([freshItem], 3, "cursor-fresh"));
+        await refreshPromise;
+
+        expect(state.loading).toBe(false);
+        expect(state.loadingMore).toBe(false);
+        expect(state.unreadCount).toBe(3);
+        expect(state.nextCursor).toBe("cursor-fresh");
+        expect(state.items.map((item) => item.id)).toEqual(["n-fresh"]);
+
+        appendDeferred.resolve(makeFeedResponse([SAMPLE_NOTIFICATIONS[1]], 1, "cursor-stale"));
+        await appendPromise;
+
+        expect(state.loading).toBe(false);
+        expect(state.loadingMore).toBe(false);
+        expect(state.unreadCount).toBe(3);
+        expect(state.nextCursor).toBe("cursor-fresh");
+        expect(state.items.map((item) => item.id)).toEqual(["n-fresh"]);
+    });
+
+    it("clears loading and loadingMore when superseded by a silent refresh", async () => {
+        const appendDeferred = createDeferred<Response>();
+        const silentDeferred = createDeferred<Response>();
+        const fetchMock = vi
+            .fn<typeof fetch>()
+            .mockReturnValueOnce(appendDeferred.promise)
+            .mockReturnValueOnce(silentDeferred.promise);
+        const { state, fetcher } = createFeedHarness(fetchMock);
+
+        const appendPromise = fetcher({
+            targetFilter: "all",
+            cursor: "cursor-1",
+            append: true,
+        });
+        expect(state.loadingMore).toBe(true);
+
+        const silentPromise = fetcher({ targetFilter: "all", silent: true });
+        expect(state.loading).toBe(false);
+        expect(state.loadingMore).toBe(false);
+
+        silentDeferred.resolve(makeFeedResponse([], 5, null));
+        await silentPromise;
+
+        expect(state.loading).toBe(false);
+        expect(state.loadingMore).toBe(false);
+        expect(state.unreadCount).toBe(5);
+        expect(state.items.map((item) => item.id)).toEqual(["n-1"]);
+
+        appendDeferred.resolve(makeFeedResponse([SAMPLE_NOTIFICATIONS[1]], 1, "cursor-stale"));
+        await appendPromise;
+
+        expect(state.loading).toBe(false);
+        expect(state.loadingMore).toBe(false);
+        expect(state.unreadCount).toBe(5);
+        expect(state.nextCursor).toBe("cursor-1");
+        expect(state.items.map((item) => item.id)).toEqual(["n-1"]);
+    });
+
+    it("appends deduplicated items and clears loadingMore on normal pagination", async () => {
+        const fetchMock = vi
+            .fn<typeof fetch>()
+            .mockResolvedValueOnce(
+                makeFeedResponse([SAMPLE_NOTIFICATIONS[0], SAMPLE_NOTIFICATIONS[1]], 2, "cursor-2"),
+            );
+        const { state, fetcher } = createFeedHarness(fetchMock);
+
+        await fetcher({ targetFilter: "all", cursor: "cursor-1", append: true });
+
+        expect(state.loadingMore).toBe(false);
+        expect(state.loading).toBe(false);
+        expect(state.error).toBeNull();
+        expect(state.unreadCount).toBe(2);
+        expect(state.nextCursor).toBe("cursor-2");
+        expect(state.items.map((item) => item.id)).toEqual(["n-1", "n-2"]);
+    });
+
+    it("ignores rejection from a superseded request without corrupting active state", async () => {
+        const staleDeferred = createDeferred<Response>();
+        const activeDeferred = createDeferred<Response>();
+        const fetchMock = vi
+            .fn<typeof fetch>()
+            .mockReturnValueOnce(staleDeferred.promise)
+            .mockReturnValueOnce(activeDeferred.promise);
+        const { state, fetcher } = createFeedHarness(fetchMock);
+
+        const stalePromise = fetcher({ targetFilter: "all", cursor: "cursor-1", append: true });
+        const activePromise = fetcher({ targetFilter: "unread" });
+
+        staleDeferred.reject(new Error("Network reset"));
+        await stalePromise;
+
+        expect(state.error).toBeNull();
+        expect(state.loading).toBe(true);
+        expect(state.loadingMore).toBe(false);
+
+        activeDeferred.resolve(makeFeedResponse([SAMPLE_NOTIFICATIONS[0]], 1, null));
+        await activePromise;
+
+        expect(state.error).toBeNull();
+        expect(state.loading).toBe(false);
+        expect(state.loadingMore).toBe(false);
+        expect(state.nextCursor).toBeNull();
+        expect(state.items.map((item) => item.id)).toEqual(["n-1"]);
     });
 });

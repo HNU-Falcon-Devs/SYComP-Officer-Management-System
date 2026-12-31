@@ -294,11 +294,104 @@ export function NotificationPanelView({
     );
 }
 
+export interface NotificationFeedStateCallbacks {
+    setItems: (updater: (prev: NotificationDto[]) => NotificationDto[]) => void;
+    setNextCursor: (next: string | null) => void;
+    setUnreadCount: (count: number) => void;
+    setLoading: (loading: boolean) => void;
+    setLoadingMore: (loadingMore: boolean) => void;
+    setError: (error: string | null) => void;
+}
+
+export interface NotificationFeedRequestOptions {
+    targetFilter: NotificationFeedFilter;
+    cursor?: string;
+    silent?: boolean;
+    append?: boolean;
+}
+
+export function createNotificationFeedFetcher(
+    callbacks: NotificationFeedStateCallbacks,
+    fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
+) {
+    let seqCounter = 0;
+
+    return async (options: NotificationFeedRequestOptions): Promise<void> => {
+        const seq = ++seqCounter;
+        if (options.append) {
+            callbacks.setLoading(false);
+            callbacks.setLoadingMore(true);
+        } else if (options.silent) {
+            callbacks.setLoading(false);
+            callbacks.setLoadingMore(false);
+        } else {
+            callbacks.setLoadingMore(false);
+            callbacks.setLoading(true);
+            callbacks.setError(null);
+        }
+
+        try {
+            const params = new URLSearchParams({
+                filter: options.targetFilter,
+                limit: options.silent ? "1" : "20",
+            });
+            if (options.cursor) {
+                params.set("cursor", options.cursor);
+            }
+            const response = await fetchImpl(
+                `${ROUTES.api.notifications.root}?${params.toString()}`,
+                {
+                    method: "GET",
+                    credentials: "same-origin",
+                    cache: "no-store",
+                },
+            );
+            if (!response.ok) {
+                throw new Error("Could not load notifications.");
+            }
+            const payload = (await response.json()) as {
+                data?: NotificationFeedResponseDto;
+            };
+            if (seq !== seqCounter) {
+                return;
+            }
+            const data = payload.data;
+            if (!data) {
+                throw new Error("Invalid notifications response.");
+            }
+
+            callbacks.setUnreadCount(data.unreadCount);
+            if (options.silent) {
+                return;
+            }
+
+            callbacks.setNextCursor(data.nextCursor);
+            callbacks.setItems((prev) => {
+                if (!options.append) {
+                    return data.items;
+                }
+                const seen = new Set(prev.map((entry) => entry.id));
+                return [...prev, ...data.items.filter((entry) => !seen.has(entry.id))];
+            });
+            callbacks.setError(null);
+        } catch {
+            if (seq !== seqCounter || options.silent) {
+                return;
+            }
+            callbacks.setError("Could not load notifications. Check your connection and try again.");
+        } finally {
+            if (seq === seqCounter) {
+                callbacks.setLoading(false);
+                callbacks.setLoadingMore(false);
+            }
+        }
+    };
+}
+
 export function NotificationCenter({ settingsHref }: { settingsHref: string }) {
     const router = useRouter();
     const wrapperRef = useRef<HTMLDivElement | null>(null);
     const triggerRef = useRef<HTMLButtonElement | null>(null);
-    const fetchSeqRef = useRef(0);
     const openRef = useRef(false);
     const filterRef = useRef<NotificationFeedFilter>("all");
 
@@ -320,78 +413,15 @@ export function NotificationCenter({ settingsHref }: { settingsHref: string }) {
         filterRef.current = filter;
     }, [filter]);
 
-    const fetchFeed = useCallback(
-        async (options: {
-            targetFilter: NotificationFeedFilter;
-            cursor?: string;
-            silent?: boolean;
-            append?: boolean;
-        }) => {
-            const seq = ++fetchSeqRef.current;
-            if (options.append) {
-                setLoadingMore(true);
-            } else if (!options.silent) {
-                setLoading(true);
-                setError(null);
-            }
-
-            try {
-                const params = new URLSearchParams({
-                    filter: options.targetFilter,
-                    limit: options.silent ? "1" : "20",
-                });
-                if (options.cursor) {
-                    params.set("cursor", options.cursor);
-                }
-                const response = await fetch(`${ROUTES.api.notifications.root}?${params.toString()}`, {
-                    method: "GET",
-                    credentials: "same-origin",
-                    cache: "no-store",
-                });
-                if (!response.ok) {
-                    throw new Error("Could not load notifications.");
-                }
-                const payload = (await response.json()) as {
-                    data?: NotificationFeedResponseDto;
-                };
-                if (seq !== fetchSeqRef.current) {
-                    return;
-                }
-                const data = payload.data;
-                if (!data) {
-                    throw new Error("Invalid notifications response.");
-                }
-
-                setUnreadCount(data.unreadCount);
-                if (options.silent) {
-                    return;
-                }
-
-                setNextCursor(data.nextCursor);
-                setItems((prev) => {
-                    if (!options.append) {
-                        return data.items;
-                    }
-                    const seen = new Set(prev.map((entry) => entry.id));
-                    return [...prev, ...data.items.filter((entry) => !seen.has(entry.id))];
-                });
-                setError(null);
-            } catch {
-                if (seq !== fetchSeqRef.current || options.silent) {
-                    return;
-                }
-                setError("Could not load notifications. Check your connection and try again.");
-            } finally {
-                if (seq === fetchSeqRef.current) {
-                    if (options.append) {
-                        setLoadingMore(false);
-                    } else if (!options.silent) {
-                        setLoading(false);
-                    }
-                }
-            }
-        },
-        [],
+    const [fetchFeed] = useState(() =>
+        createNotificationFeedFetcher({
+            setItems,
+            setNextCursor,
+            setUnreadCount,
+            setLoading,
+            setLoadingMore,
+            setError,
+        }),
     );
 
     const refreshCurrent = useCallback(() => {

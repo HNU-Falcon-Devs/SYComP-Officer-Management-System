@@ -2088,7 +2088,6 @@ describe.skipIf(!directUrl)("M3B Events, Lifecycle, Event Hub & Committees route
         cookieJar.value = officerSession.token;
         const createRes = await eventsPost(
             makeJsonRequest("/api/events", "POST", {
-                academicTermId: activeTermId,
                 title: `Notify Summit ${suffix}`,
                 descriptionHtml: "<p>Annual student summit proposal.</p>",
                 startAt: "2026-12-20T08:00:00+08:00",
@@ -2131,6 +2130,40 @@ describe.skipIf(!directUrl)("M3B Events, Lifecycle, Event Hub & Committees route
         });
         expect(afterSubmit.some((n) => n.userId === officer.id)).toBe(false);
         expect(afterSubmit.some((n) => n.userId === member.id)).toBe(false);
+
+        // Immediate create-and-submit notifies EXECUTIVES_ONLY identically to SUBMIT.
+        const immediateTitle = `Immediate Summit ${suffix}`;
+        const immediateCreateRes = await eventsPost(
+            makeJsonRequest("/api/events", "POST", {
+                title: immediateTitle,
+                descriptionHtml: "<p>Immediate submission proposal.</p>",
+                startAt: "2026-12-21T08:00:00+08:00",
+                endAt: "2026-12-21T17:00:00+08:00",
+                submitImmediately: true,
+            }),
+        );
+        expect(immediateCreateRes.status).toBe(201);
+        const immediateEvent = (
+            (await immediateCreateRes.json()) as {
+                data: { event: { id: string; slug: string; status: string } };
+            }
+        ).data.event;
+        expect(immediateEvent.status).toBe("PENDING_REVIEW");
+        createdEventIds.push(immediateEvent.id);
+
+        const afterImmediateSubmit = await conn.db
+            .select()
+            .from(notifications)
+            .where(eq(notifications.entityId, immediateEvent.id));
+        expect(afterImmediateSubmit.find((n) => n.userId === executive.id)).toMatchObject({
+            category: "PROPOSAL_SUBMITTED",
+            visibility: "OFFICERS_ONLY",
+            title: "Event proposal submitted",
+            body: immediateTitle,
+            actionUrl: `/events/${immediateEvent.slug}?tab=overview`,
+        });
+        expect(afterImmediateSubmit.some((n) => n.userId === officer.id)).toBe(false);
+        expect(afterImmediateSubmit.some((n) => n.userId === member.id)).toBe(false);
 
         // Non-DRAFT comment notifies creator without leaking comment text.
         cookieJar.value = execSession.token;
