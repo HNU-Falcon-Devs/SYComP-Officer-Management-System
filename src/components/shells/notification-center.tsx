@@ -444,7 +444,7 @@ export function createNotificationFeedController(
             callbacks.setError(null);
             if (mode === "append") {
                 paginated = true;
-            } else if (mode === "replace") {
+            } else {
                 paginated = false;
             }
         } catch {
@@ -453,7 +453,7 @@ export function createNotificationFeedController(
             }
             callbacks.setError("Could not load notifications. Check your connection and try again.");
         } finally {
-            if (reqListSeq === listSeq && mode !== "background") {
+            if (reqListSeq === listSeq) {
                 visibleListInFlight = false;
                 callbacks.setLoading(false);
                 callbacks.setLoadingMore(false);
@@ -516,7 +516,10 @@ export function createNotificationFeedController(
                     callbacks.setItems(() => []);
                     callbacks.setNextCursor(null);
                 } else {
-                    void fetchFeed({ targetFilter: "unread", mode: "background" });
+                    void fetchFeed({
+                        targetFilter: "unread",
+                        mode: visibleListInFlight ? "replace" : "background",
+                    });
                 }
             } else {
                 callbacks.setItems((prev) =>

@@ -1366,8 +1366,8 @@ describe.skipIf(!directUrl)("announcement governance on disposable PostgreSQL", 
         expect(
             (
                 await patch(id, "EDIT", executive, {
-                    title: "Updated open townhall",
-                    bodyHtml: "<p>Approved public summary.</p>",
+                    title: "Updated open townhall: vector<int>",
+                    bodyHtml: "<p>Approved <strong>public</strong> summary.</p>",
                     audience: "ALL_MEMBERS",
                 })
             ).status,
@@ -1379,7 +1379,7 @@ describe.skipIf(!directUrl)("announcement governance on disposable PostgreSQL", 
         });
         const memberNotice = memberAfterRewiden.items.find((n) => n.entityId === id);
         expect(memberNotice).toMatchObject({
-            title: "Updated open townhall",
+            title: "Updated open townhall: vector<int>",
             body: "Approved public summary.",
             visibility: "ALL_MEMBERS",
         });
@@ -1392,7 +1392,7 @@ describe.skipIf(!directUrl)("announcement governance on disposable PostgreSQL", 
         expect(persistedRows.filter((n) => n.userId === member.user.id)).toHaveLength(1);
         expect(persistedRows.filter((n) => n.userId === officer.user.id)).toHaveLength(1);
         expect(persistedRows.find((n) => n.userId === officer.user.id)).toMatchObject({
-            title: "Updated open townhall",
+            title: "Updated open townhall: vector<int>",
             body: "Approved public summary.",
             visibility: "ALL_MEMBERS",
         });

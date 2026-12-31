@@ -1,7 +1,7 @@
 import { and, count, eq } from "drizzle-orm";
 import type { Permission } from "@/config/permissions";
 import { getDb } from "@/db";
-import { attendanceCheckpoints, eventProposalReviews, events } from "@/db/schema";
+import { attendanceCheckpoints, eventProposalReviews, events, notifications } from "@/db/schema";
 import { writeAuditLog } from "@/lib/audit";
 import { authorize, AuthorizationError, createDrizzleAuthorizeDeps } from "@/lib/auth/authorize";
 import {
@@ -319,6 +319,20 @@ export async function POST(
                     input.action === "REJECT" ||
                     input.action === "UNPUBLISH"
                 ) {
+                    if (input.action === "UNPUBLISH") {
+                        // Hide withdrawn publication alerts from members while keeping officer history.
+                        await tx
+                            .update(notifications)
+                            .set({ visibility: "OFFICERS_ONLY" })
+                            .where(
+                                and(
+                                    eq(notifications.entityType, "event"),
+                                    eq(notifications.entityId, existing.id),
+                                    eq(notifications.category, "EVENT_PUBLISHED"),
+                                    eq(notifications.visibility, "ALL_MEMBERS"),
+                                ),
+                            );
+                    }
                     const eligible = await resolveEligibleRecipients(tx, {
                         audience: "OFFICERS_ONLY",
                         targetUserIds: [existing.createdBy],

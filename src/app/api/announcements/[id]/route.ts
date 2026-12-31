@@ -17,7 +17,10 @@ import { schedulePushDispatch } from "@/lib/notifications/push";
 import { resolveEligibleRecipients, visibilityForAudience } from "@/lib/notifications/recipients";
 import { createNotificationsInTx } from "@/lib/notifications/service";
 import type { PendingPushBatch } from "@/lib/notifications/types";
-import { htmlToPlainTextSummary } from "@/lib/notifications/validation";
+import {
+    htmlToPlainTextSummary,
+    normalizePlainTextSummary,
+} from "@/lib/notifications/validation";
 import {
     announcementAuditState,
     announcementDto,
@@ -272,7 +275,7 @@ export async function PATCH(request: Request, context: Context) {
                             .set({
                                 visibility: "ALL_MEMBERS",
                                 title:
-                                    htmlToPlainTextSummary(result.title, 160) ||
+                                    normalizePlainTextSummary(result.title, 160) ||
                                     "ANNOUNCEMENT_PUBLISHED",
                                 body: htmlToPlainTextSummary(result.bodyHtml, 320),
                             })
@@ -293,7 +296,7 @@ export async function PATCH(request: Request, context: Context) {
                         category: "ANNOUNCEMENT_PUBLISHED",
                         visibility: visibilityForAudience(targetAudience),
                         title: result.title,
-                        body: result.bodyHtml,
+                        bodyHtml: result.bodyHtml,
                         entityType: "announcement",
                         entityId: result.id,
                         actorId: lockedActor.id,

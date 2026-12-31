@@ -106,7 +106,7 @@ export function ShellA({ actor, children }: ShellAProps) {
 
             <nav
                 aria-label="Mobile portal tabs"
-                className="fixed inset-x-0 bottom-0 z-40 border-t border-border bg-card pb-[env(safe-area-inset-bottom)] md:hidden"
+                className="fixed inset-x-0 bottom-0 z-20 border-t border-border bg-card pb-[env(safe-area-inset-bottom)] md:hidden"
             >
                 <div className="grid grid-cols-5">
                     {PORTAL_TABS.map((item) => {

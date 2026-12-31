@@ -258,13 +258,15 @@ describe("notifications UI SSR safety and states", () => {
             'aria-label="Notifications"',
         );
         expect(renderToStaticMarkup(<NotificationPreferences />)).toContain("Push Notifications");
-        expect(
-            renderToStaticMarkup(
-                <ShellA actor={SAMPLE_MEMBER}>
-                    <p>Portal</p>
-                </ShellA>,
-            ),
-        ).toContain('aria-label="Notifications"');
+        const shellAHtml = renderToStaticMarkup(
+            <ShellA actor={SAMPLE_MEMBER}>
+                <p>Portal</p>
+            </ShellA>,
+        );
+        expect(shellAHtml).toContain('aria-label="Notifications"');
+        expect(shellAHtml).toContain('aria-label="Mobile portal tabs"');
+        expect(shellAHtml).toMatch(/aria-label="Mobile portal tabs"[^>]*\bz-20\b/);
+        expect(shellAHtml).not.toMatch(/aria-label="Mobile portal tabs"[^>]*\bz-40\b/);
         expect(
             renderToStaticMarkup(
                 <ShellB actor={SAMPLE_OFFICER} activeTerm={{ code: "AY26-1", name: "1st Sem" }}>
@@ -770,6 +772,84 @@ describe("notification feed controller concurrency, background refresh, and mark
         expect(state.unreadCount).toBe(0);
         expect(state.items).toEqual([]);
         expect(state.nextCursor).toBeNull();
+    });
+
+    it("settles loading and loadingMore when markAllRead returns nonzero unread during in-flight replace or append", async () => {
+        // Case 1: foreground replace (All -> Unread) in flight when PATCH returns unreadCount > 0.
+        const patchDeferred1 = createDeferred<Response>();
+        const staleGetDeferred1 = createDeferred<Response>();
+        const refreshDeferred1 = createDeferred<Response>();
+        const fetchMock1 = vi
+            .fn<typeof fetch>()
+            .mockReturnValueOnce(patchDeferred1.promise)
+            .mockReturnValueOnce(staleGetDeferred1.promise)
+            .mockReturnValueOnce(refreshDeferred1.promise);
+        const harness1 = createFeedHarness(fetchMock1);
+        harness1.controller.setFilterState("all");
+
+        const markPromise1 = harness1.controller.markAllRead(2);
+        harness1.controller.setFilterState("unread");
+        const staleGetPromise1 = harness1.controller.fetchFeed({
+            targetFilter: "unread",
+            mode: "replace",
+        });
+        expect(harness1.state.loading).toBe(true);
+
+        patchDeferred1.resolve(makeMarkReadResponse(1));
+        await markPromise1;
+
+        const arrivedItem: NotificationDto = {
+            ...SAMPLE_NOTIFICATIONS[1],
+            id: "n-arrived",
+            title: "Just arrived",
+            readAt: null,
+        };
+        refreshDeferred1.resolve(makeFeedResponse([arrivedItem], 1, null));
+        staleGetDeferred1.resolve(makeFeedResponse([], 0, null));
+        await Promise.all([staleGetPromise1, Promise.resolve()]);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        expect(harness1.state.loading).toBe(false);
+        expect(harness1.state.loadingMore).toBe(false);
+        expect(harness1.state.unreadCount).toBe(1);
+        expect(harness1.state.items.map((item) => item.id)).toEqual(["n-arrived"]);
+        expect(harness1.state.nextCursor).toBeNull();
+
+        // Case 2: foreground append (Load more) in flight on Unread when PATCH returns unreadCount > 0.
+        const patchDeferred2 = createDeferred<Response>();
+        const staleAppendDeferred2 = createDeferred<Response>();
+        const refreshDeferred2 = createDeferred<Response>();
+        const fetchMock2 = vi
+            .fn<typeof fetch>()
+            .mockReturnValueOnce(patchDeferred2.promise)
+            .mockReturnValueOnce(staleAppendDeferred2.promise)
+            .mockReturnValueOnce(refreshDeferred2.promise);
+        const harness2 = createFeedHarness(fetchMock2);
+        harness2.controller.setFilterState("unread");
+
+        const markPromise2 = harness2.controller.markAllRead(2);
+        const staleAppendPromise2 = harness2.controller.fetchFeed({
+            targetFilter: "unread",
+            cursor: "cursor-1",
+            mode: "append",
+        });
+        expect(harness2.state.loadingMore).toBe(true);
+
+        patchDeferred2.resolve(makeMarkReadResponse(1));
+        await markPromise2;
+        expect(harness2.state.loadingMore).toBe(false);
+        expect(harness2.state.loading).toBe(true);
+
+        refreshDeferred2.resolve(makeFeedResponse([arrivedItem], 1, "cursor-new"));
+        staleAppendDeferred2.resolve(makeFeedResponse([SAMPLE_NOTIFICATIONS[0]], 2, "cursor-old"));
+        await Promise.all([staleAppendPromise2, Promise.resolve()]);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        expect(harness2.state.loading).toBe(false);
+        expect(harness2.state.loadingMore).toBe(false);
+        expect(harness2.state.unreadCount).toBe(1);
+        expect(harness2.state.items.map((item) => item.id)).toEqual(["n-arrived"]);
+        expect(harness2.state.nextCursor).toBe("cursor-new");
     });
 
     it("does not poll on a background interval in notification-center.tsx", () => {

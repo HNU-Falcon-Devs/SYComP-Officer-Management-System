@@ -2272,5 +2272,66 @@ describe.skipIf(!directUrl)("M3B Events, Lifecycle, Event Hub & Committees route
             actionUrl: `/events/${event.slug}`,
         });
         expect(publishedNotifs.some((n) => n.userId === executive.id)).toBe(false);
+
+        // UNPUBLISH hides prior EVENT_PUBLISHED alerts from members without deleting officer history.
+        expect(
+            (
+                await eventTransitionPost(
+                    makeJsonRequest(`/api/events/${event.id}/transition`, "POST", {
+                        action: "UNPUBLISH",
+                        feedbackNote: "Schedule needs adjustment before re-release.",
+                    }),
+                    { params: Promise.resolve({ id: event.id }) },
+                )
+            ).status,
+        ).toBe(200);
+
+        const afterUnpublishNotifs = await conn.db
+            .select()
+            .from(notifications)
+            .where(
+                and(
+                    eq(notifications.entityId, event.id),
+                    eq(notifications.category, "EVENT_PUBLISHED"),
+                ),
+            );
+        expect(afterUnpublishNotifs.find((n) => n.userId === member.id)?.visibility).toBe(
+            "OFFICERS_ONLY",
+        );
+        expect(afterUnpublishNotifs.find((n) => n.userId === officer.id)?.visibility).toBe(
+            "OFFICERS_ONLY",
+        );
+
+        // Re-publishing emits a fresh ALL_MEMBERS EVENT_PUBLISHED alert while keeping withdrawn row hidden.
+        const republishedSummary = `Updated campus summit summary ${suffix}`;
+        expect(
+            (
+                await eventTransitionPost(
+                    makeJsonRequest(`/api/events/${event.id}/transition`, "POST", {
+                        action: "PUBLISH",
+                        venue: "HNU Gymnasium",
+                        publicSummary: republishedSummary,
+                    }),
+                    { params: Promise.resolve({ id: event.id }) },
+                )
+            ).status,
+        ).toBe(200);
+
+        const afterRepublishMember = await conn.db
+            .select()
+            .from(notifications)
+            .where(
+                and(
+                    eq(notifications.entityId, event.id),
+                    eq(notifications.category, "EVENT_PUBLISHED"),
+                    eq(notifications.userId, member.id),
+                ),
+            );
+        expect(afterRepublishMember).toHaveLength(2);
+        expect(afterRepublishMember.filter((n) => n.visibility === "OFFICERS_ONLY")).toHaveLength(1);
+        expect(afterRepublishMember.filter((n) => n.visibility === "ALL_MEMBERS")).toHaveLength(1);
+        expect(afterRepublishMember.find((n) => n.visibility === "ALL_MEMBERS")?.body).toBe(
+            republishedSummary,
+        );
     });
 });
