@@ -390,6 +390,163 @@ describe("Google Drive classifier, validation, intent tokens, and provider", () 
         });
     });
 
+    it("logs sanitized upstream Google Drive API and OAuth errors without exposing secrets", async () => {
+        const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+        const secretClient = "super-secret-client-value";
+        const secretRefresh = "super-secret-refresh-token";
+        const secretAccess = "ya29.secret-access-token";
+        const longRawMessage = `Rate limit exceeded:\n   ${"x".repeat(220)} TAIL_SHOULD_TRUNCATE`;
+        const expectedTruncated = longRawMessage.replace(/\s+/g, " ").trim().slice(0, 200);
+        expect(expectedTruncated).toHaveLength(200);
+        expect(expectedTruncated).not.toContain("TAIL_SHOULD_TRUNCATE");
+
+        try {
+            let driveAttempt = 0;
+            const driveFailFetch = vi.fn(async (input: RequestInfo | URL) => {
+                const parsed = new URL(String(input));
+                if (parsed.origin === "https://oauth2.googleapis.com") {
+                    return new Response(
+                        JSON.stringify({ access_token: secretAccess, expires_in: 3600 }),
+                        { status: 200 },
+                    );
+                }
+                driveAttempt += 1;
+                if (driveAttempt === 1) {
+                    return new Response(
+                        JSON.stringify({
+                            error: {
+                                code: 403,
+                                status: "PERMISSION_DENIED",
+                                message: "Google Drive API has not been used\nEnable it first.",
+                                errors: [
+                                    {
+                                        reason: "accessNotConfigured",
+                                        message: "Google Drive API has not been used\nEnable it first.",
+                                    },
+                                ],
+                            },
+                        }),
+                        { status: 403 },
+                    );
+                }
+                if (driveAttempt === 2) {
+                    return new Response(
+                        "<html><body>502 Bad Gateway raw-upstream-html</body></html>",
+                        { status: 502, headers: { "Content-Type": "text/html" } },
+                    );
+                }
+                return new Response(
+                    JSON.stringify({
+                        error: {
+                            code: 429,
+                            status: "RESOURCE_EXHAUSTED",
+                            message: longRawMessage,
+                            errors: [
+                                {
+                                    reason: "rateLimitExceeded",
+                                    message: longRawMessage,
+                                },
+                            ],
+                        },
+                    }),
+                    { status: 429 },
+                );
+            }) as unknown as typeof fetch;
+
+            const driveProvider = new GoogleDriveProvider({
+                clientId: "cid",
+                clientSecret: secretClient,
+                refreshToken: secretRefresh,
+                rootFolderId: "root-12345678",
+                fetchFn: driveFailFetch,
+            });
+
+            await expect(
+                driveProvider.findOrCreateFolder("Proposals", "root-12345678"),
+            ).rejects.toMatchObject({
+                status: 502,
+                code: "DRIVE_API_ERROR",
+                message: "Failed to query Google Drive folders.",
+            });
+
+            await expect(
+                driveProvider.findOrCreateFolder("Proposals", "root-12345678"),
+            ).rejects.toMatchObject({
+                status: 502,
+                code: "DRIVE_API_ERROR",
+                message: "Failed to query Google Drive folders.",
+            });
+
+            await expect(
+                driveProvider.findOrCreateFolder("Proposals", "root-12345678"),
+            ).rejects.toMatchObject({
+                status: 502,
+                code: "DRIVE_API_ERROR",
+                message: "Failed to query Google Drive folders.",
+            });
+
+            const oauthFailFetch = vi.fn(
+                async () =>
+                    new Response(
+                        JSON.stringify({
+                            error: "invalid_grant",
+                            error_description: "Token has been expired or revoked.",
+                        }),
+                        { status: 400 },
+                    ),
+            ) as unknown as typeof fetch;
+
+            const oauthProvider = new GoogleDriveProvider({
+                clientId: "cid",
+                clientSecret: secretClient,
+                refreshToken: secretRefresh,
+                rootFolderId: "root-12345678",
+                fetchFn: oauthFailFetch,
+            });
+
+            await expect(
+                oauthProvider.findOrCreateFolder("Proposals", "root-12345678"),
+            ).rejects.toMatchObject({
+                status: 502,
+                code: "DRIVE_AUTH_FAILED",
+                message: "Failed to refresh Google Drive access token.",
+            });
+
+            expect(errorSpy).toHaveBeenCalledTimes(4);
+            expect(errorSpy).toHaveBeenNthCalledWith(1, "[google-drive] Upstream API error", {
+                operation: "search_folder",
+                status: 403,
+                reason: "accessNotConfigured",
+                message: "Google Drive API has not been used Enable it first.",
+            });
+            expect(errorSpy).toHaveBeenNthCalledWith(2, "[google-drive] Upstream API error", {
+                operation: "search_folder",
+                status: 502,
+            });
+            expect(errorSpy).toHaveBeenNthCalledWith(3, "[google-drive] Upstream API error", {
+                operation: "search_folder",
+                status: 429,
+                reason: "rateLimitExceeded",
+                message: expectedTruncated,
+            });
+            expect(errorSpy).toHaveBeenNthCalledWith(4, "[google-drive] Upstream API error", {
+                operation: "oauth_token_refresh",
+                status: 400,
+                reason: "invalid_grant",
+                message: "Token has been expired or revoked.",
+            });
+
+            const serialized = JSON.stringify(errorSpy.mock.calls);
+            expect(serialized).not.toContain(secretClient);
+            expect(serialized).not.toContain(secretRefresh);
+            expect(serialized).not.toContain(secretAccess);
+            expect(serialized).not.toContain("raw-upstream-html");
+            expect(serialized).not.toContain("TAIL_SHOULD_TRUNCATE");
+        } finally {
+            errorSpy.mockRestore();
+        }
+    });
+
     it("preserves HTTP 409 conflict status on DriveServiceError without unsafe casts", () => {
         const err = new DriveServiceError(409, "DUPLICATE_DRIVE_FILE", "Already finalized.");
         expect(err.status).toBe(409);

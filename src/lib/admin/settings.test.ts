@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-    buildSystemSettingsSummary,
     createDocumentTypeSchema,
     formatDrivePathPreview,
     isPgUniqueViolation,
@@ -8,6 +7,7 @@ import {
     slugifyDocumentTypeName,
     updateDocumentTypeSchema,
 } from "./settings";
+import { buildSystemSettingsSummary, isResendSandboxSender } from "./system-settings";
 
 describe("settings & document_types helpers", () => {
     it("normalizes slugs and rejects unsafe Drive folder segments", () => {
@@ -96,6 +96,7 @@ describe("settings & document_types helpers", () => {
         const serialized = JSON.stringify(summary);
 
         expect(summary.runtime.universityEmailDomain).toBe("hnu.edu.ph");
+        expect(summary.runtime.emailSenderSandbox).toBe(false);
         expect(summary.integrations).toEqual({
             databaseConnected: true,
             driveConfigured: true,
@@ -120,6 +121,7 @@ describe("settings & document_types helpers", () => {
         }
 
         const emptySummary = buildSystemSettingsSummary({});
+        expect(emptySummary.runtime.emailSenderSandbox).toBe(false);
         expect(emptySummary.integrations).toEqual({
             databaseConnected: true,
             driveConfigured: false,
@@ -128,8 +130,59 @@ describe("settings & document_types helpers", () => {
             uploadIntentSecretConfigured: false,
         });
 
+        const sandboxSummary = buildSystemSettingsSummary({
+            EMAIL_PROVIDER: "resend",
+            EMAIL_FROM: "SYComP OMS <onboarding@resend.dev>",
+            RESEND_API_KEY: "re_test_key",
+            GOOGLE_DRIVE_CLIENT_ID: "your-google-oauth-client-id.apps.googleusercontent.com",
+            GOOGLE_DRIVE_CLIENT_SECRET: "real-secret-value",
+            GOOGLE_DRIVE_REFRESH_TOKEN: "real-refresh-token",
+            GOOGLE_DRIVE_ROOT_FOLDER_ID: "1AbCdEfGhIjK_987654321",
+        });
+        expect(sandboxSummary.runtime.emailSenderSandbox).toBe(true);
+        expect(sandboxSummary.integrations.driveConfigured).toBe(false);
+
+        const consoleSandbox = buildSystemSettingsSummary({
+            EMAIL_PROVIDER: "console",
+            EMAIL_FROM: "SYComP OMS <onboarding@resend.dev>",
+            GOOGLE_DRIVE_CLIENT_ID: "real-client-id",
+            GOOGLE_DRIVE_CLIENT_SECRET: "real-secret-value",
+            GOOGLE_DRIVE_REFRESH_TOKEN: "real-refresh-token",
+            GOOGLE_DRIVE_ROOT_FOLDER_ID: "https://drive.google.com/drive/folders/1AbCdEfGhIjK",
+        });
+        expect(consoleSandbox.runtime.emailSenderSandbox).toBe(false);
+        expect(consoleSandbox.integrations.driveConfigured).toBe(false);
+
         expect(formatDrivePathPreview("AY 2026-2027 - 1st Sem", "Financial Reports")).toBe(
             "AY 2026-2027 - 1st Sem / Financial Reports / General",
         );
+    });
+
+    it("detects Resend sandbox sender strictly from the mailbox domain", () => {
+        for (const sender of [
+            "onboarding@resend.dev",
+            "SYComP OMS <onboarding@resend.dev>",
+            "SYComP OMS <no-reply@mail.resend.dev>",
+            "SYComP OMS <ONBOARDING@RESEND.DEV>",
+            "onboarding@resend.dev.",
+        ]) {
+            expect(isResendSandboxSender("resend", sender)).toBe(true);
+        }
+
+        for (const sender of [
+            "sender@resend.dev.example.com",
+            "SYComP OMS <sender@resend.dev.example.com>",
+            '"alerts@resend.dev" <no-reply@hnu.edu.ph>',
+            "sender@notresend.dev",
+            "sender@my-resend.dev",
+            "SYComP OMS <no-reply@hnu.edu.ph>",
+            "@resend.dev",
+            "resend.dev",
+        ]) {
+            expect(isResendSandboxSender("resend", sender)).toBe(false);
+        }
+
+        expect(isResendSandboxSender("console", "onboarding@resend.dev")).toBe(false);
+        expect(isResendSandboxSender("smtp", "SYComP OMS <onboarding@resend.dev>")).toBe(false);
     });
 });

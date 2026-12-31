@@ -1,7 +1,8 @@
 import { asc, count, desc, eq } from "drizzle-orm";
 import { getDb } from "@/db";
 import { academicTerms, documents, documentTypes, driveFolderCache, users } from "@/db/schema";
-import { buildSystemSettingsSummary, type DocumentTypeDto } from "@/lib/admin/settings";
+import type { DocumentTypeDto } from "@/lib/admin/settings";
+import { buildSystemSettingsSummary } from "@/lib/admin/system-settings";
 import { requireServerAuth } from "@/lib/auth/server";
 import { SettingsManager } from "@/components/admin/settings-manager";
 

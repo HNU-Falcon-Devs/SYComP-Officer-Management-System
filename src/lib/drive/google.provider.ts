@@ -23,6 +23,51 @@ export interface GoogleDriveProviderConfig {
     fetchFn?: typeof fetch;
 }
 
+function sanitizeLogText(value: unknown): string | undefined {
+    if (typeof value !== "string") return undefined;
+    const normalized = value.replace(/\s+/g, " ").trim().slice(0, 200);
+    return normalized || undefined;
+}
+
+async function parseSanitizedDriveError(
+    res: Response,
+): Promise<{ status: number; reason?: string; message?: string }> {
+    const details: { status: number; reason?: string; message?: string } = { status: res.status };
+    let rawText = "";
+    try {
+        rawText = await res.text();
+    } catch {
+        return details;
+    }
+
+    if (!rawText) return details;
+    try {
+        const parsed = JSON.parse(rawText) as {
+            error?:
+                | string
+                | {
+                      status?: unknown;
+                      message?: unknown;
+                      errors?: Array<{ reason?: unknown; message?: unknown }>;
+                  };
+            error_description?: unknown;
+        };
+        if (typeof parsed.error === "string") {
+            details.reason = sanitizeLogText(parsed.error);
+            details.message = sanitizeLogText(parsed.error_description);
+        } else if (parsed.error && typeof parsed.error === "object") {
+            const firstErr = parsed.error.errors?.[0];
+            details.reason =
+                sanitizeLogText(firstErr?.reason) ?? sanitizeLogText(parsed.error.status);
+            details.message =
+                sanitizeLogText(firstErr?.message) ?? sanitizeLogText(parsed.error.message);
+        }
+    } catch {
+        // Omit non-JSON bodies to avoid logging unexpected upstream payloads.
+    }
+    return details;
+}
+
 function escapeDriveQueryLiteral(value: string): string {
     return value.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
 }
@@ -46,6 +91,11 @@ export class GoogleDriveProvider implements DriveProvider {
         this.fetchFn = config.fetchFn ?? fetch;
     }
 
+    private async logUpstreamFailure(operation: string, res: Response): Promise<void> {
+        const details = await parseSanitizedDriveError(res);
+        console.error("[google-drive] Upstream API error", { operation, ...details });
+    }
+
     private async getAccessToken(): Promise<string> {
         const now = Date.now();
         if (this.cachedAccessToken && now < this.tokenExpiresAtMs) {
@@ -66,6 +116,7 @@ export class GoogleDriveProvider implements DriveProvider {
         });
 
         if (!res.ok) {
+            await this.logUpstreamFailure("oauth_token_refresh", res);
             throw new DriveServiceError(
                 502,
                 "DRIVE_AUTH_FAILED",
@@ -109,6 +160,7 @@ export class GoogleDriveProvider implements DriveProvider {
             return false;
         }
         if (!res.ok) {
+            await this.logUpstreamFailure("verify_folder", res);
             throw new DriveServiceError(
                 502,
                 "DRIVE_API_ERROR",
@@ -146,6 +198,7 @@ export class GoogleDriveProvider implements DriveProvider {
         );
 
         if (!searchRes.ok) {
+            await this.logUpstreamFailure("search_folder", searchRes);
             throw new DriveServiceError(
                 502,
                 "DRIVE_API_ERROR",
@@ -173,6 +226,7 @@ export class GoogleDriveProvider implements DriveProvider {
         );
 
         if (!createRes.ok) {
+            await this.logUpstreamFailure("create_folder", createRes);
             throw new DriveServiceError(
                 502,
                 "DRIVE_FOLDER_CREATE_FAILED",
@@ -222,6 +276,7 @@ export class GoogleDriveProvider implements DriveProvider {
         );
 
         if (!res.ok) {
+            await this.logUpstreamFailure("init_resumable_upload", res);
             throw new DriveServiceError(
                 502,
                 "DRIVE_UPLOAD_INIT_FAILED",
@@ -251,6 +306,7 @@ export class GoogleDriveProvider implements DriveProvider {
             return null;
         }
         if (!res.ok) {
+            await this.logUpstreamFailure("get_file_metadata", res);
             throw new DriveServiceError(
                 502,
                 "DRIVE_API_ERROR",
@@ -309,6 +365,7 @@ export class GoogleDriveProvider implements DriveProvider {
             return null;
         }
         if (!res.ok) {
+            await this.logUpstreamFailure("read_file_header", res);
             throw new DriveServiceError(
                 502,
                 "DRIVE_API_ERROR",
@@ -331,6 +388,7 @@ export class GoogleDriveProvider implements DriveProvider {
         );
 
         if (!res.ok) {
+            await this.logUpstreamFailure("set_file_permission", res);
             throw new DriveServiceError(
                 502,
                 "DRIVE_PERMISSION_FAILED",
@@ -349,6 +407,7 @@ export class GoogleDriveProvider implements DriveProvider {
             return;
         }
         if (!res.ok) {
+            await this.logUpstreamFailure("delete_file", res);
             throw new DriveServiceError(
                 502,
                 "DRIVE_DELETE_FAILED",

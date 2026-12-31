@@ -111,6 +111,7 @@ export interface SystemSettingsSummary {
         universityEmailDomain: string | null;
         emailProvider: "console" | "resend" | "smtp";
         emailFrom: string;
+        emailSenderSandbox: boolean;
         driveShareMode: "domain" | "unlisted";
         maxUploadSizeBytes: number;
     };
@@ -120,67 +121,6 @@ export interface SystemSettingsSummary {
         emailTransportConfigured: boolean;
         otpSecretConfigured: boolean;
         uploadIntentSecretConfigured: boolean;
-    };
-}
-
-function nonEmpty(value: string | undefined): string | null {
-    const trimmed = value?.trim();
-    return trimmed ? trimmed : null;
-}
-
-export function buildSystemSettingsSummary(
-    source: Record<string, string | undefined> = process.env,
-): SystemSettingsSummary {
-    const rawProvider = source.EMAIL_PROVIDER?.trim().toLowerCase();
-    const emailProvider: "console" | "resend" | "smtp" =
-        rawProvider === "resend" || rawProvider === "smtp" ? rawProvider : "console";
-
-    const rawShareMode = source.DRIVE_SHARE_MODE?.trim().toLowerCase();
-    const driveShareMode: "domain" | "unlisted" =
-        rawShareMode === "unlisted" ? "unlisted" : "domain";
-
-    const parsedBytes = Number(source.MAX_UPLOAD_SIZE_BYTES);
-    const maxUploadSizeBytes =
-        Number.isFinite(parsedBytes) && parsedBytes > 0 ? Math.trunc(parsedBytes) : 15_728_640;
-
-    const driveConfigured = Boolean(
-        nonEmpty(source.GOOGLE_DRIVE_CLIENT_ID) &&
-            nonEmpty(source.GOOGLE_DRIVE_CLIENT_SECRET) &&
-            nonEmpty(source.GOOGLE_DRIVE_REFRESH_TOKEN) &&
-            nonEmpty(source.GOOGLE_DRIVE_ROOT_FOLDER_ID),
-    );
-
-    const emailTransportConfigured =
-        emailProvider === "console"
-            ? true
-            : emailProvider === "resend"
-              ? Boolean(nonEmpty(source.RESEND_API_KEY))
-              : Boolean(
-                    nonEmpty(source.SMTP_HOST) &&
-                        nonEmpty(source.SMTP_PORT) &&
-                        nonEmpty(source.SMTP_USER) &&
-                        nonEmpty(source.SMTP_PASS),
-                );
-
-    const otpSecret = nonEmpty(source.OTP_HMAC_SECRET);
-    const uploadSecret = nonEmpty(source.UPLOAD_INTENT_SECRET);
-
-    return {
-        runtime: {
-            appUrl: nonEmpty(source.APP_URL) ?? "http://localhost:3000",
-            universityEmailDomain: nonEmpty(source.UNIVERSITY_EMAIL_DOMAIN)?.toLowerCase() ?? null,
-            emailProvider,
-            emailFrom: nonEmpty(source.EMAIL_FROM) ?? "SYComP OMS <no-reply@sycomp.local>",
-            driveShareMode,
-            maxUploadSizeBytes,
-        },
-        integrations: {
-            databaseConnected: true,
-            driveConfigured,
-            emailTransportConfigured,
-            otpSecretConfigured: Boolean(otpSecret && otpSecret.length >= 32),
-            uploadIntentSecretConfigured: Boolean(uploadSecret && uploadSecret.length >= 32),
-        },
     };
 }
 

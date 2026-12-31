@@ -49,8 +49,23 @@ export function resolveSeedAdminPassword(
     return normalizeDefaultPassword("Adviser", "ADMIN-0001");
 }
 
-export async function seedDatabase(connectionUrl: string): Promise<void> {
+export function shouldSeedDemoAccounts(
+    env: Record<string, string | undefined> = process.env,
+): boolean {
+    return (
+        env.NODE_ENV !== "production" &&
+        env.SEED_INCLUDE_DEMO?.trim().toLowerCase() === "true"
+    );
+}
+
+export async function seedDatabase(
+    connectionUrl: string,
+    options?: { includeDemo?: boolean },
+): Promise<void> {
     const adminPassword = resolveSeedAdminPassword();
+    const includeDemo =
+        process.env.NODE_ENV !== "production" &&
+        (options?.includeDemo ?? shouldSeedDemoAccounts());
     const { db, client } = createDb(connectionUrl, { max: 1 });
     const now = new Date();
 
@@ -122,7 +137,7 @@ export async function seedDatabase(connectionUrl: string): Promise<void> {
                     .onConflictDoNothing({ target: documentTypes.slug });
             }
 
-            if (process.env.NODE_ENV !== "production" && activeTerm) {
+            if (includeDemo && activeTerm) {
                 const sampleUsers = [
                     {
                         studentIdNumber: "2024-00001",
