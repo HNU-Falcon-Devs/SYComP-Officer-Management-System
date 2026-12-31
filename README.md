@@ -32,7 +32,7 @@ Organizational Management System for the **Society of Young Computer Professiona
     cp .env.example .env.local
     ```
 
-    Fill in the required keys in `.env.local`. Startup configuration is validated with fail-fast Zod schemas in [`src/config/env.ts`](src/config/env.ts). For database-backed tests, configure a disposable PostgreSQL instance in `.env.test.local` (never a shared dev or production database). Never commit `.env*` files or real secrets.
+    Fill in the required keys in `.env.local`. Startup configuration is validated with fail-fast Zod schemas in [`src/config/env.ts`](src/config/env.ts). When configuring live Google Drive credentials, `GOOGLE_DRIVE_ROOT_FOLDER_ID` must be a raw Google Drive folder ID (or `root`), not a full Google Drive URL or query string. For database-backed tests, configure a disposable PostgreSQL instance in `.env.test.local` (never a shared dev or production database). Never commit `.env*` files or real secrets.
 
 3. Apply migrations and seed development data:
 
@@ -40,6 +40,14 @@ Organizational Management System for the **Society of Young Computer Professiona
     pnpm db:migrate
     pnpm db:seed
     ```
+
+    By default, `pnpm db:seed` runs a baseline-only seed (`ADMIN-0001`, the active academic term, and default document types) and omits sample demo accounts. To also seed sample demo accounts into a disposable local development database, opt in explicitly:
+
+    ```bash
+    SEED_INCLUDE_DEMO=true pnpm db:seed
+    ```
+
+    `SEED_INCLUDE_DEMO` is ignored when `NODE_ENV=production`. Production seeding also requires `SEED_ADMIN_PASSWORD` (at least 10 characters).
 
 4. Start the development server:
 
@@ -59,7 +67,7 @@ Organizational Management System for the **Society of Young Computer Professiona
 | `pnpm build`        | Build the Next.js app and Serwist service worker (`scripts/build-sw.mjs`) |
 | `pnpm db:generate`  | Generate Drizzle migrations (`chore/core-*` only)                         |
 | `pnpm db:migrate`   | Apply Drizzle migrations via `DIRECT_DATABASE_URL`                        |
-| `pnpm db:seed`      | Seed initial data via `src/db/seed.ts`                                    |
+| `pnpm db:seed`      | Seed baseline data via `src/db/seed.ts` (opt in locally with `SEED_INCLUDE_DEMO=true`) |
 
 ## GitHub Actions Free-Tier Ops Workflows
 
