@@ -116,19 +116,39 @@ describe("notification validation, SSRF allowlist, sanitization, and RBAC", () =
         );
 
         const id = "11111111-1111-4111-8111-111111111111";
-        const createdAtRaw = "2026-12-30T10:00:00.123456Z";
+        const createdAtRaw = "2026-12-30T23:59:59.999999Z";
         const cursor = encodeNotificationCursor({ createdAt: createdAtRaw, id });
         expect(decodeNotificationCursor(cursor)).toEqual({
             createdAt: new Date(createdAtRaw),
             createdAtRaw,
             id,
         });
+        const leapCursor = encodeNotificationCursor({ createdAt: "2024-02-29T23:59:59.999999Z", id });
+        expect(decodeNotificationCursor(leapCursor)).toEqual({
+            createdAt: new Date("2024-02-29T23:59:59.999999Z"),
+            createdAtRaw: "2024-02-29T23:59:59.999999Z",
+            id,
+        });
+        for (const badTimestamp of [
+            "2026-02-31T00:00:00Z",
+            "2026-02-29T00:00:00Z",
+            "2026-04-31T12:00:00.123456Z",
+            "0000-01-01T00:00:00Z",
+            "2026-02-28T24:00:00Z",
+        ]) {
+            const badCursor = Buffer.from(JSON.stringify({ t: badTimestamp, id }), "utf8").toString(
+                "base64url",
+            );
+            expect(decodeNotificationCursor(badCursor), badTimestamp).toBeNull();
+        }
         expect(decodeNotificationCursor("not-a-valid-cursor")).toBeNull();
     });
 
-    it("redacts push/vapid/private_key fields in audit state while keeping authoredBy", () => {
+    it("redacts push/vapid/private_key/endpoint fields in audit state while keeping authoredBy", () => {
         const redacted = redactAuditState({
             authoredBy: "user-123",
+            endpoint: "https://fcm.googleapis.com/fcm/send/raw-endpoint",
+            pushEndpoint: "https://updates.push.services.mozilla.com/wpush/v2/raw",
             p256dh: "secret-p256dh",
             p256dhKey: "secret-p256dh-key",
             vapidPublicKey: "pub",

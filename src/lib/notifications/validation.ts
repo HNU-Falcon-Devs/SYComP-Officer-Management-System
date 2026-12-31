@@ -184,10 +184,14 @@ export function decodeNotificationCursor(
             return null;
         }
         const timestamp = Date.parse(parsed.t);
-        if (Number.isNaN(timestamp)) {
+        if (Number.isNaN(timestamp) || parsed.t.startsWith("0000-")) {
             return null;
         }
-        return { createdAt: new Date(timestamp), createdAtRaw: parsed.t, id: parsed.id };
+        const createdAt = new Date(timestamp);
+        if (createdAt.toISOString().slice(0, 19) !== parsed.t.slice(0, 19)) {
+            return null;
+        }
+        return { createdAt, createdAtRaw: parsed.t, id: parsed.id };
     } catch {
         return null;
     }

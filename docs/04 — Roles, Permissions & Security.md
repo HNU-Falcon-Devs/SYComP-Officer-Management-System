@@ -416,7 +416,7 @@ Every high-impact mutation writes an immutable `audit_logs` record inside the sa
 * **Strict SSRF Endpoint Allowlist:** `POST /api/notifications/subscriptions` requires `https://`, rejects IP literals, userinfo, non-443 ports, empty paths, and length `> 2048`, and accepts only `fcm.googleapis.com`, `updates.push.services.mozilla.com`, `web.push.apple.com`, `*.push.apple.com`, `*.notify.windows.com`, and `*.push.samsungosp.com`.
 * **Key & Payload Hygiene:** `p256dh` must decode to 65 bytes and `auth` to 16 bytes (base64url). API status responses expose only `sha256(endpoint)` (`endpointHash`) and non-PII `device_label`; push payloads contain plain-text summaries and relative `action_url` (`^/([^/\\]|$)`) only.
 * **TTL & Pruning:** Broadcast notifications (`ANNOUNCEMENT_PUBLISHED`, `EVENT_PUBLISHED`) use 7-day TTL (`604800`s); workflow notifications (`PROPOSAL_*`, `TASK_*`) use 3-day TTL (`259200`s). Dispatches run post-commit with concurrency `<= 15` and `5000`ms timeout, immediately deleting `404`/`410 Gone` subscriptions and pruning subscriptions at `>= 5` consecutive failures. Logs emit aggregate counts only.
-* **Credential Redaction:** A centralized audit serializer strips any keys matching `/password|token|secret|hash|cookie|p256dh|vapid|private_?key/i` prior to storing `before_state` or `after_state` (preserving `authoredBy`).
+* **Credential Redaction:** A centralized audit serializer strips any keys matching `/password|token|secret|hash|cookie|p256dh|vapid|private_?key|endpoint/i` prior to storing `before_state` or `after_state` (preserving `authoredBy`).
 
 
 

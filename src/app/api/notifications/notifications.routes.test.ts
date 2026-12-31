@@ -324,6 +324,22 @@ describe.skipIf(!directUrl)("Notifications & Web Push routes (PostgreSQL integra
         expect(page2.data.items[0].id).not.toBe(page1.data.items[0].id);
         expect(page2.data.nextCursor).toBeNull();
 
+        // Invalid calendar timestamps in cursor fail validation (400) before hitting PostgreSQL
+        for (const badTimestamp of ["2026-02-31T00:00:00Z", "0000-01-01T00:00:00Z"]) {
+            const badCursor = Buffer.from(
+                JSON.stringify({ t: badTimestamp, id: randomUUID() }),
+                "utf8",
+            ).toString("base64url");
+            const badCursorRes = await notificationsGet(
+                makeRequest(`/api/notifications?cursor=${encodeURIComponent(badCursor)}`, "GET"),
+            );
+            expect(badCursorRes.status, badTimestamp).toBe(400);
+            expect(badCursorRes.headers.get("cache-control")).toBe("no-store");
+            expect(await badCursorRes.json()).toMatchObject({
+                error: { code: "VALIDATION_ERROR" },
+            });
+        }
+
         // Downgrade officer -> MEMBER: live visibility blocks reading, marking read, and push delivery
         await conn.db
             .update(users)
@@ -361,6 +377,84 @@ describe.skipIf(!directUrl)("Notifications & Web Push routes (PostgreSQL integra
             .from(notifications)
             .where(eq(notifications.id, firstBatch.officerId));
         expect(stillUnread.readAt).toBeNull();
+    });
+
+    it("filters unread notifications and returns 429 RATE_LIMITED with Retry-After", async () => {
+        const member = await createTestUser("MEMBER");
+        const entityId = randomUUID();
+        const created = await conn.db.transaction(async (tx) => {
+            const first = await createNotificationsInTx(tx, {
+                category: "ANNOUNCEMENT_PUBLISHED",
+                visibility: "ALL_MEMBERS",
+                title: "First Unread",
+                body: "Will be marked read",
+                entityType: "announcement",
+                entityId,
+                dedupeKey: `unread-test:${entityId}:1`,
+                recipients: [{ userId: member.user.id, actionUrl: "/portal/announcements" }],
+            });
+            const second = await createNotificationsInTx(tx, {
+                category: "EVENT_PUBLISHED",
+                visibility: "ALL_MEMBERS",
+                title: "Second Unread",
+                body: "Stays unread",
+                entityType: "event",
+                entityId,
+                dedupeKey: `unread-test:${entityId}:2`,
+                recipients: [{ userId: member.user.id, actionUrl: "/portal/calendar" }],
+            });
+            return {
+                firstId: first.items[0].notificationId,
+                secondId: second.items[0].notificationId,
+            };
+        });
+
+        cookieJar.value = member.token;
+        const markOneRes = await notificationsReadPatch(
+            makeRequest("/api/notifications/read", "PATCH", {
+                mode: "single",
+                notificationId: created.firstId,
+            }),
+        );
+        expect(markOneRes.status).toBe(200);
+
+        const unreadRes = await notificationsGet(
+            makeRequest("/api/notifications?filter=unread", "GET"),
+        );
+        expect(unreadRes.status).toBe(200);
+        expect(unreadRes.headers.get("cache-control")).toBe("no-store");
+        const unreadBody = (await unreadRes.json()) as {
+            data: { items: Array<{ id: string }>; unreadCount: number };
+        };
+        expect(unreadBody.data.items.map((item) => item.id)).toEqual([created.secondId]);
+        expect(unreadBody.data.unreadCount).toBe(1);
+
+        await conn.db
+            .insert(rateLimitBuckets)
+            .values({
+                key: `notifications:read:user:${member.user.id}`,
+                count: 60,
+                windowExpiresAt: new Date(Date.now() + 60_000),
+                updatedAt: new Date(),
+            })
+            .onConflictDoUpdate({
+                target: rateLimitBuckets.key,
+                set: {
+                    count: 60,
+                    windowExpiresAt: new Date(Date.now() + 60_000),
+                    updatedAt: new Date(),
+                },
+            });
+
+        const limitedRes = await notificationsReadPatch(
+            makeRequest("/api/notifications/read", "PATCH", { mode: "all" }),
+        );
+        expect(limitedRes.status).toBe(429);
+        expect(limitedRes.headers.get("cache-control")).toBe("no-store");
+        expect(Number(limitedRes.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
+        expect(await limitedRes.json()).toMatchObject({
+            error: { code: "RATE_LIMITED" },
+        });
     });
 
     it("handles >200-row chunked notification inserts inside a transaction", async () => {
@@ -454,11 +548,26 @@ describe.skipIf(!directUrl)("Notifications & Web Push routes (PostgreSQL integra
         expect(JSON.stringify(regA)).not.toContain(VALID_P256DH);
         expect(JSON.stringify(regA)).not.toContain(VALID_AUTH);
 
-        // Mark lastSuccessAt on A, then verify User B re-binding resets owner & clears lastSuccessAt
+        // Backdate createdAt and lastSuccessAt on A; same-user refresh preserves createdAt,
+        // while User B re-binding resets owner, createdAt, and lastSuccessAt.
+        const oldTimestamp = new Date("2026-12-01T00:00:00Z");
         await conn.db
             .update(pushSubscriptions)
-            .set({ lastSuccessAt: new Date("2026-12-01T00:00:00Z") })
+            .set({ createdAt: oldTimestamp, lastSuccessAt: oldTimestamp })
             .where(eq(pushSubscriptions.id, regA.data.subscription.id));
+
+        await subscriptionsPost(
+            makeRequest("/api/notifications/subscriptions", "POST", {
+                endpoint: sharedEndpoint,
+                keys: { p256dh: VALID_P256DH, auth: VALID_AUTH },
+            }),
+        );
+        const [refreshedByA] = await conn.db
+            .select()
+            .from(pushSubscriptions)
+            .where(eq(pushSubscriptions.endpoint, sharedEndpoint));
+        expect(refreshedByA.createdAt.toISOString()).toBe(oldTimestamp.toISOString());
+        expect(refreshedByA.lastSuccessAt?.toISOString()).toBe(oldTimestamp.toISOString());
 
         cookieJar.value = userB.token;
         await subscriptionsPost(
@@ -473,6 +582,7 @@ describe.skipIf(!directUrl)("Notifications & Web Push routes (PostgreSQL integra
             .where(eq(pushSubscriptions.endpoint, sharedEndpoint));
         expect(rebound.userId).toBe(userB.user.id);
         expect(rebound.lastSuccessAt).toBeNull();
+        expect(rebound.createdAt.getTime()).toBeGreaterThan(oldTimestamp.getTime());
 
         // Cross-user IDOR on DELETE
         cookieJar.value = userA.token;
@@ -638,5 +748,100 @@ describe.skipIf(!directUrl)("Notifications & Web Push routes (PostgreSQL integra
             makeRequest("/api/notifications/subscriptions", "DELETE", { allDevices: true }),
         );
         expect(await delB.json()).toMatchObject({ data: { deletedCount: 1 } });
+    });
+
+    it("preserves a refreshed subscription during an overlapping failure-prune race", async () => {
+        const racedUser = await createTestUser("MEMBER");
+        const racedEndpoint = `https://fcm.googleapis.com/fcm/send/race-${randomUUID()}`;
+
+        const { subscription } = await upsertPushSubscription(
+            conn.db,
+            racedUser.user.id,
+            {
+                endpoint: racedEndpoint,
+                keys: { p256dh: VALID_P256DH, auth: VALID_AUTH },
+            },
+            "Chrome/120 Linux",
+        );
+        await conn.db
+            .update(pushSubscriptions)
+            .set({ failureCount: 4 })
+            .where(eq(pushSubscriptions.id, subscription.id));
+
+        let refreshedDuringDelete = false;
+        const racingDb = new Proxy(conn.db, {
+            get(target, prop, receiver) {
+                if (prop === "delete") {
+                    return (table: Parameters<typeof target.delete>[0]) => {
+                        const deleteQuery = target.delete(table);
+                        return {
+                            where: (whereClause: Parameters<typeof deleteQuery.where>[0]) => {
+                                const whereQuery = deleteQuery.where(whereClause);
+                                return {
+                                    returning: async (fields?: Record<string, unknown>) => {
+                                        if (!refreshedDuringDelete) {
+                                            refreshedDuringDelete = true;
+                                            await upsertPushSubscription(
+                                                conn.db,
+                                                racedUser.user.id,
+                                                {
+                                                    endpoint: racedEndpoint,
+                                                    keys: { p256dh: VALID_P256DH, auth: VALID_AUTH },
+                                                },
+                                                "Chrome/120 Linux",
+                                            );
+                                        }
+                                        return fields
+                                            ? whereQuery.returning(fields as never)
+                                            : whereQuery.returning();
+                                    },
+                                };
+                            },
+                        };
+                    };
+                }
+                const value = Reflect.get(target, prop, receiver);
+                return typeof value === "function" ? value.bind(target) : value;
+            },
+        });
+
+        const summary = await dispatchPushBatch(
+            racingDb,
+            {
+                items: [
+                    {
+                        notificationId: randomUUID(),
+                        userId: racedUser.user.id,
+                        category: "EVENT_PUBLISHED",
+                        visibility: "ALL_MEMBERS",
+                        title: "Race Test",
+                        body: "Overlapping refresh prevents stale prune",
+                        actionUrl: "/portal/calendar",
+                        entityType: "event",
+                        entityId: randomUUID(),
+                        createdAt: new Date().toISOString(),
+                    },
+                ],
+            },
+            {
+                vapidConfig: TEST_VAPID,
+                logger: () => {},
+                sender: async () => {
+                    throw Object.assign(new Error("Temporary failure"), { statusCode: 503 });
+                },
+            },
+        );
+
+        expect(refreshedDuringDelete).toBe(true);
+        expect(summary).toMatchObject({
+            attempted: 1,
+            failedTransient: 1,
+            prunedMaxFailures: 0,
+        });
+        const [surviving] = await conn.db
+            .select({ id: pushSubscriptions.id, failureCount: pushSubscriptions.failureCount })
+            .from(pushSubscriptions)
+            .where(eq(pushSubscriptions.id, subscription.id));
+        expect(surviving).toEqual({ id: subscription.id, failureCount: 0 });
     });
 });
