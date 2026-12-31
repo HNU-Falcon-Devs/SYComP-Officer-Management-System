@@ -580,12 +580,12 @@ export function SettingsManager({
                                     {systemSettings.runtime.appUrl}
                                 </dd>
                             </div>
-                            <div className="flex flex-col gap-1.5 px-5 py-3">
-                                <div className="flex flex-wrap items-center justify-between gap-2">
-                                    <dt className="text-muted-foreground">
-                                        Email Provider &amp; Sender
-                                    </dt>
-                                    <dd className="flex flex-wrap items-center gap-2 font-mono text-xs font-medium">
+                            <div className="flex flex-wrap items-start justify-between gap-2 px-5 py-3">
+                                <dt className="text-muted-foreground">
+                                    Email Provider &amp; Sender
+                                </dt>
+                                <dd className="flex flex-col items-start gap-1.5 sm:items-end">
+                                    <div className="flex flex-wrap items-center gap-2 font-mono text-xs font-medium">
                                         <span>
                                             {systemSettings.runtime.emailProvider} &middot;{" "}
                                             {systemSettings.runtime.emailFrom}
@@ -600,18 +600,18 @@ export function SettingsManager({
                                                 Sandbox Sender
                                             </Badge>
                                         ) : null}
-                                    </dd>
-                                </div>
-                                {systemSettings.runtime.emailSenderSandbox ? (
-                                    <p className="text-xs text-muted-foreground">
-                                        Resend sandbox senders only deliver to the Resend account
-                                        owner. Verify a production domain and update{" "}
-                                        <span className="font-mono text-foreground">
-                                            EMAIL_FROM
-                                        </span>
-                                        .
-                                    </p>
-                                ) : null}
+                                    </div>
+                                    {systemSettings.runtime.emailSenderSandbox ? (
+                                        <p className="text-xs text-muted-foreground sm:text-right">
+                                            Resend sandbox senders only deliver to the Resend
+                                            account owner. Verify a production domain and update{" "}
+                                            <span className="font-mono text-foreground">
+                                                EMAIL_FROM
+                                            </span>
+                                            .
+                                        </p>
+                                    ) : null}
+                                </dd>
                             </div>
                             <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3">
                                 <dt className="text-muted-foreground">Drive Share Mode</dt>
