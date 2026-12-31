@@ -21,12 +21,8 @@ import {
 } from "@/lib/auth/server";
 import { runAuthorizedTransaction } from "@/lib/auth/tx-guards";
 import { schedulePushDispatch } from "@/lib/notifications/push";
-import {
-    resolveEligibleRecipients,
-    resolveNotificationActionUrl,
-} from "@/lib/notifications/recipients";
-import { createNotificationsInTx } from "@/lib/notifications/service";
 import type { PendingPushBatch } from "@/lib/notifications/types";
+import { notifyTaskAssignedInTx } from "./_lib/notifications";
 import {
     loadEventTaskProgressSummary,
     loadTaskDetailById,
@@ -330,31 +326,14 @@ export async function POST(request: Request) {
                         breakGlass: isBreakGlass,
                     });
 
-                    let pendingPush: PendingPushBatch = { items: [] };
-                    if (assigneeCheck.uniqueIds.length > 0) {
-                        const eligible = await resolveEligibleRecipients(tx, {
-                            audience: "OFFICERS_ONLY",
-                            targetUserIds: assigneeCheck.uniqueIds,
-                            excludeActorId: actor.id,
-                        });
-                        pendingPush = await createNotificationsInTx(tx, {
-                            academicTermId,
-                            category: "TASK_ASSIGNED",
-                            visibility: "OFFICERS_ONLY",
-                            title: "New task assigned",
-                            body: event ? `"${input.title}" in ${event.title}` : input.title,
-                            entityType: "task",
-                            entityId: inserted.id,
-                            actorId: actor.id,
-                            recipients: eligible.map((recipient) => ({
-                                userId: recipient.userId,
-                                actionUrl: resolveNotificationActionUrl(recipient.systemRole, {
-                                    kind: "task",
-                                    eventSlug: event?.slug ?? null,
-                                }),
-                            })),
-                        });
-                    }
+                    const pendingPush = await notifyTaskAssignedInTx(tx, {
+                        academicTermId,
+                        taskId: inserted.id,
+                        taskTitle: input.title,
+                        event,
+                        assigneeIds: assigneeCheck.uniqueIds,
+                        actorId: actor.id,
+                    });
 
                     return { kind: "created", id: inserted.id, pendingPush };
                 },

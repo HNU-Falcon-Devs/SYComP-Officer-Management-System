@@ -15,12 +15,8 @@ import {
 } from "@/lib/auth/server";
 import { runAuthorizedTransaction } from "@/lib/auth/tx-guards";
 import { schedulePushDispatch } from "@/lib/notifications/push";
-import {
-    resolveEligibleRecipients,
-    resolveNotificationActionUrl,
-} from "@/lib/notifications/recipients";
-import { createNotificationsInTx } from "@/lib/notifications/service";
 import type { PendingPushBatch, PendingPushItem } from "@/lib/notifications/types";
+import { notifyTaskAssignedInTx, notifyTaskRecipientsInTx } from "../_lib/notifications";
 import {
     loadEventTaskProgressSummary,
     loadTaskDetailById,
@@ -462,27 +458,13 @@ export async function PATCH(
                             ? validatedAssignees.filter((uid) => !prevAssigneeIds.includes(uid))
                             : [];
                     if (addedAssigneeIds.length > 0) {
-                        const eligible = await resolveEligibleRecipients(tx, {
-                            audience: "OFFICERS_ONLY",
-                            targetUserIds: addedAssigneeIds,
-                            excludeActorId: actor.id,
-                        });
-                        const assignedBatch = await createNotificationsInTx(tx, {
+                        const assignedBatch = await notifyTaskAssignedInTx(tx, {
                             academicTermId: existing.academicTermId,
-                            category: "TASK_ASSIGNED",
-                            visibility: "OFFICERS_ONLY",
-                            title: "New task assigned",
-                            body: event ? `"${nextTitle}" in ${event.title}` : nextTitle,
-                            entityType: "task",
-                            entityId: existing.id,
+                            taskId: existing.id,
+                            taskTitle: nextTitle,
+                            event,
+                            assigneeIds: addedAssigneeIds,
                             actorId: actor.id,
-                            recipients: eligible.map((recipient) => ({
-                                userId: recipient.userId,
-                                actionUrl: resolveNotificationActionUrl(recipient.systemRole, {
-                                    kind: "task",
-                                    eventSlug: event?.slug ?? null,
-                                }),
-                            })),
                         });
                         pendingItems.push(...assignedBatch.items);
                     }
@@ -491,38 +473,22 @@ export async function PATCH(
                         const committeeHeadId = nextCommitteeId
                             ? lockedCommittees.find((c) => c.id === nextCommitteeId)?.headUserId
                             : undefined;
-                        const eligible = committeeHeadId
-                            ? await resolveEligibleRecipients(tx, {
-                                  audience: "OFFICERS_ONLY",
-                                  targetUserIds: [committeeHeadId],
-                                  excludeActorId: actor.id,
-                              })
-                            : nextCommitteeId
-                              ? []
-                              : await resolveEligibleRecipients(tx, {
-                                    audience: "EXECUTIVES_ONLY",
-                                    excludeActorId: actor.id,
-                                });
-                        const reviewBatch = await createNotificationsInTx(tx, {
-                            academicTermId: existing.academicTermId,
-                            category: "TASK_UPDATED",
-                            visibility: "OFFICERS_ONLY",
-                            title: "Task ready for review",
-                            body: event
-                                ? `"${nextTitle}" in ${event.title} is ready for review.`
-                                : `"${nextTitle}" is ready for review.`,
-                            entityType: "task",
-                            entityId: existing.id,
-                            actorId: actor.id,
-                            recipients: eligible.map((recipient) => ({
-                                userId: recipient.userId,
-                                actionUrl: resolveNotificationActionUrl(recipient.systemRole, {
-                                    kind: "task",
-                                    eventSlug: event?.slug ?? null,
-                                }),
-                            })),
-                        });
-                        pendingItems.push(...reviewBatch.items);
+                        if (committeeHeadId || !nextCommitteeId) {
+                            const reviewBatch = await notifyTaskRecipientsInTx(tx, {
+                                academicTermId: existing.academicTermId,
+                                taskId: existing.id,
+                                eventSlug: event?.slug ?? null,
+                                actorId: actor.id,
+                                category: "TASK_UPDATED",
+                                audience: committeeHeadId ? "OFFICERS_ONLY" : "EXECUTIVES_ONLY",
+                                targetUserIds: committeeHeadId ? [committeeHeadId] : undefined,
+                                title: "Task ready for review",
+                                body: event
+                                    ? `"${nextTitle}" in ${event.title} is ready for review.`
+                                    : `"${nextTitle}" is ready for review.`,
+                            });
+                            pendingItems.push(...reviewBatch.items);
+                        }
                     } else if (
                         statusChanged &&
                         (nextStatus === "DONE" ||
@@ -530,30 +496,19 @@ export async function PATCH(
                             existing.status === "FOR_REVIEW") &&
                         nextAssigneeIdsSorted.length > 0
                     ) {
-                        const eligible = await resolveEligibleRecipients(tx, {
+                        const updateBatch = await notifyTaskRecipientsInTx(tx, {
+                            academicTermId: existing.academicTermId,
+                            taskId: existing.id,
+                            eventSlug: event?.slug ?? null,
+                            actorId: actor.id,
+                            category: "TASK_UPDATED",
                             audience: "OFFICERS_ONLY",
                             targetUserIds: nextAssigneeIdsSorted,
-                            excludeActorId: actor.id,
-                        });
-                        const updateBatch = await createNotificationsInTx(tx, {
-                            academicTermId: existing.academicTermId,
-                            category: "TASK_UPDATED",
-                            visibility: "OFFICERS_ONLY",
                             title: nextStatus === "DONE" ? "Task marked done" : "Task reopened",
                             body:
                                 nextStatus === "DONE"
                                     ? `"${nextTitle}" was marked done.`
                                     : `"${nextTitle}" was reopened.`,
-                            entityType: "task",
-                            entityId: existing.id,
-                            actorId: actor.id,
-                            recipients: eligible.map((recipient) => ({
-                                userId: recipient.userId,
-                                actionUrl: resolveNotificationActionUrl(recipient.systemRole, {
-                                    kind: "task",
-                                    eventSlug: event?.slug ?? null,
-                                }),
-                            })),
                         });
                         pendingItems.push(...updateBatch.items);
                     }

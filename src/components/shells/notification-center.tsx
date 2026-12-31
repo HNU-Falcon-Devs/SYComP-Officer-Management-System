@@ -578,6 +578,42 @@ export function createNotificationFeedController(
     };
 }
 
+export function attachNotificationRefreshListeners(
+    refresh: () => void,
+    targets: {
+        doc: Pick<Document, "visibilityState" | "addEventListener" | "removeEventListener">;
+        win: Pick<Window, "addEventListener" | "removeEventListener">;
+        sw: Pick<ServiceWorkerContainer, "addEventListener" | "removeEventListener"> | null;
+    } = {
+        doc: document,
+        win: window,
+        sw: "serviceWorker" in navigator ? navigator.serviceWorker : null,
+    },
+): () => void {
+    // Only refresh visible tabs so hidden tabs neither burst API traffic nor extend idle timeouts.
+    const refreshIfVisible = () => {
+        if (targets.doc.visibilityState === "visible") {
+            refresh();
+        }
+    };
+    const onSwMessage = (event: Event) => {
+        const data = (event as MessageEvent).data as { type?: unknown } | null | undefined;
+        if (data?.type === NOTIFICATION_MESSAGE_TYPE) {
+            refreshIfVisible();
+        }
+    };
+
+    targets.doc.addEventListener("visibilitychange", refreshIfVisible);
+    targets.win.addEventListener("online", refreshIfVisible);
+    targets.sw?.addEventListener("message", onSwMessage);
+
+    return () => {
+        targets.doc.removeEventListener("visibilitychange", refreshIfVisible);
+        targets.win.removeEventListener("online", refreshIfVisible);
+        targets.sw?.removeEventListener("message", onSwMessage);
+    };
+}
+
 export function NotificationCenter({ settingsHref }: { settingsHref: string }) {
     const router = useRouter();
     const wrapperRef = useRef<HTMLDivElement | null>(null);
@@ -608,32 +644,9 @@ export function NotificationCenter({ settingsHref }: { settingsHref: string }) {
     // Mount badge fetch + event-driven visibility, online, and SW push refreshes (no idle polling).
     useEffect(() => {
         void controller.refreshBackground();
-
-        const onVisibilityChange = () => {
-            if (document.visibilityState === "visible") {
-                void controller.refreshBackground();
-            }
-        };
-        const onOnline = () => {
+        return attachNotificationRefreshListeners(() => {
             void controller.refreshBackground();
-        };
-        const onSwMessage = (event: MessageEvent) => {
-            const data = event.data as { type?: unknown } | null | undefined;
-            if (data?.type === NOTIFICATION_MESSAGE_TYPE) {
-                void controller.refreshBackground();
-            }
-        };
-
-        document.addEventListener("visibilitychange", onVisibilityChange);
-        window.addEventListener("online", onOnline);
-        const sw = "serviceWorker" in navigator ? navigator.serviceWorker : null;
-        sw?.addEventListener("message", onSwMessage);
-
-        return () => {
-            document.removeEventListener("visibilitychange", onVisibilityChange);
-            window.removeEventListener("online", onOnline);
-            sw?.removeEventListener("message", onSwMessage);
-        };
+        });
     }, [controller]);
 
     useEffect(() => {

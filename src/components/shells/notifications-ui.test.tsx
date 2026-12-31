@@ -22,6 +22,7 @@ vi.mock("next-themes", () => ({
 import type { SessionActorDto } from "@/lib/auth/dto";
 import type { NotificationDto, PushSubscriptionStatusDto } from "@/lib/notifications/types";
 import {
+    attachNotificationRefreshListeners,
     createNotificationFeedController,
     formatNotificationTimestamp,
     formatUnreadBadge,
@@ -859,6 +860,50 @@ describe("notification feed controller concurrency, background refresh, and mark
         );
         expect(source).not.toContain("POLL_INTERVAL_MS");
         expect(source).not.toContain("setInterval");
+    });
+
+    it("refreshes on visibility, online, and SW push events only when the tab is visible", () => {
+        const docTarget = new EventTarget();
+        const winTarget = new EventTarget();
+        const swTarget = new EventTarget();
+        let visibilityState: DocumentVisibilityState = "hidden";
+        const doc = {
+            get visibilityState() {
+                return visibilityState;
+            },
+            addEventListener: docTarget.addEventListener.bind(docTarget),
+            removeEventListener: docTarget.removeEventListener.bind(docTarget),
+        };
+        const refresh = vi.fn();
+
+        const detach = attachNotificationRefreshListeners(refresh, {
+            doc,
+            win: winTarget,
+            sw: swTarget,
+        });
+
+        const swPush = () =>
+            new MessageEvent("message", { data: { type: "SYCOMP_NOTIFICATION_RECEIVED" } });
+
+        // Hidden tabs skip all automatic refresh triggers.
+        docTarget.dispatchEvent(new Event("visibilitychange"));
+        winTarget.dispatchEvent(new Event("online"));
+        swTarget.dispatchEvent(swPush());
+        expect(refresh).not.toHaveBeenCalled();
+
+        // Visible tabs refresh on all three triggers, ignoring unrelated SW messages.
+        visibilityState = "visible";
+        docTarget.dispatchEvent(new Event("visibilitychange"));
+        winTarget.dispatchEvent(new Event("online"));
+        swTarget.dispatchEvent(new MessageEvent("message", { data: { type: "OTHER" } }));
+        swTarget.dispatchEvent(swPush());
+        expect(refresh).toHaveBeenCalledTimes(3);
+
+        detach();
+        docTarget.dispatchEvent(new Event("visibilitychange"));
+        winTarget.dispatchEvent(new Event("online"));
+        swTarget.dispatchEvent(swPush());
+        expect(refresh).toHaveBeenCalledTimes(3);
     });
 });
 
