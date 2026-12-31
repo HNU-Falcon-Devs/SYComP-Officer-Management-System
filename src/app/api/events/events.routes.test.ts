@@ -14,7 +14,9 @@ import {
     eventCommittees,
     eventProposalReviews,
     events,
+    notifications,
     officerAppointments,
+    pushSubscriptions,
     taskAssignees,
     tasks,
     userSessions,
@@ -207,6 +209,29 @@ describe.skipIf(!directUrl)("M3B Events, Lifecycle, Event Hub & Committees route
                 ];
                 if (auditPredicates.length > 0) {
                     await tx.delete(auditLogs).where(or(...auditPredicates));
+                }
+
+                const notificationPredicates = [
+                    ...(ownedUserIds.length > 0
+                        ? [
+                              inArray(notifications.userId, ownedUserIds),
+                              inArray(notifications.actorId, ownedUserIds),
+                          ]
+                        : []),
+                    ...(ownedTermIds.length > 0
+                        ? [inArray(notifications.academicTermId, ownedTermIds)]
+                        : []),
+                    ...(allOwnedEntityIds.length > 0
+                        ? [inArray(notifications.entityId, allOwnedEntityIds)]
+                        : []),
+                ];
+                if (notificationPredicates.length > 0) {
+                    await tx.delete(notifications).where(or(...notificationPredicates));
+                }
+                if (ownedUserIds.length > 0) {
+                    await tx
+                        .delete(pushSubscriptions)
+                        .where(inArray(pushSubscriptions.userId, ownedUserIds));
                 }
 
                 const assigneePredicates = [
@@ -1990,5 +2015,323 @@ describe.skipIf(!directUrl)("M3B Events, Lifecycle, Event Hub & Committees route
             if (unrelatedUserId) createdUserIds.push(unrelatedUserId);
             if (blockingEventId) createdEventIds.push(blockingEventId);
         }
+    });
+
+    it("emits privacy-safe notifications across event proposal submit, review, comment, and publish", async () => {
+        const suffix = randomUUID().slice(0, 8);
+        const passwordHash = await hashPassword(normalizeDefaultPassword("Notify", `EVN-${suffix}`));
+        const [officer, executive, member] = await conn.db
+            .insert(users)
+            .values([
+                {
+                    studentIdNumber: `EVN-O-${suffix}`,
+                    firstName: "Notify",
+                    lastName: `Officer-${suffix}`,
+                    fullName: `Notify Officer ${suffix}`,
+                    passwordHash,
+                    mustChangePassword: false,
+                    systemRole: "OFFICER",
+                    accountStatus: "ACTIVE",
+                },
+                {
+                    studentIdNumber: `EVN-E-${suffix}`,
+                    firstName: "Notify",
+                    lastName: `Exec-${suffix}`,
+                    fullName: `Notify Exec ${suffix}`,
+                    passwordHash,
+                    mustChangePassword: false,
+                    systemRole: "EXECUTIVE",
+                    accountStatus: "ACTIVE",
+                },
+                {
+                    studentIdNumber: `EVN-M-${suffix}`,
+                    firstName: "Notify",
+                    lastName: `Member-${suffix}`,
+                    fullName: `Notify Member ${suffix}`,
+                    passwordHash,
+                    mustChangePassword: false,
+                    systemRole: "MEMBER",
+                    accountStatus: "ACTIVE",
+                },
+            ])
+            .returning();
+        createdUserIds.push(officer.id, executive.id, member.id);
+
+        await conn.db.insert(officerAppointments).values([
+            {
+                academicTermId: activeTermId,
+                userId: officer.id,
+                positionTitle: "Events Officer",
+                grantedSystemRole: "OFFICER",
+                isCurrent: true,
+                appointedBy: executive.id,
+            },
+            {
+                academicTermId: activeTermId,
+                userId: executive.id,
+                positionTitle: "President",
+                grantedSystemRole: "EXECUTIVE",
+                isCurrent: true,
+                appointedBy: executive.id,
+            },
+        ]);
+
+        const officerSession = await createSession(conn.db, {
+            userId: officer.id,
+            roleTierSnapshot: "OFFICER",
+        });
+        const execSession = await createSession(conn.db, {
+            userId: executive.id,
+            roleTierSnapshot: "EXECUTIVE",
+        });
+
+        cookieJar.value = officerSession.token;
+        const createRes = await eventsPost(
+            makeJsonRequest("/api/events", "POST", {
+                title: `Notify Summit ${suffix}`,
+                descriptionHtml: "<p>Annual student summit proposal.</p>",
+                startAt: "2026-12-20T08:00:00+08:00",
+                endAt: "2026-12-20T17:00:00+08:00",
+            }),
+        );
+        expect(createRes.status).toBe(201);
+        const event = ((await createRes.json()) as { data: { event: { id: string; slug: string } } })
+            .data.event;
+        createdEventIds.push(event.id);
+
+        // Commenting on DRAFT emits no notification.
+        const draftCommentRes = await reviewsPost(
+            makeJsonRequest(`/api/events/${event.id}/reviews`, "POST", {
+                feedbackNote: "SECRET_DRAFT_COMMENT",
+            }),
+            { params: Promise.resolve({ id: event.id }) },
+        );
+        expect(draftCommentRes.status).toBe(201);
+        expect(
+            await conn.db.select().from(notifications).where(eq(notifications.entityId, event.id)),
+        ).toHaveLength(0);
+
+        // SUBMIT notifies EXECUTIVES_ONLY, excluding officer/member/actor.
+        const submitRes = await eventTransitionPost(
+            makeJsonRequest(`/api/events/${event.id}/transition`, "POST", { action: "SUBMIT" }),
+            { params: Promise.resolve({ id: event.id }) },
+        );
+        expect(submitRes.status).toBe(200);
+        const afterSubmit = await conn.db
+            .select()
+            .from(notifications)
+            .where(eq(notifications.entityId, event.id));
+        const execSubmitNotif = afterSubmit.find((n) => n.userId === executive.id);
+        expect(execSubmitNotif).toMatchObject({
+            category: "PROPOSAL_SUBMITTED",
+            visibility: "OFFICERS_ONLY",
+            body: `Notify Summit ${suffix}`,
+            actionUrl: `/events/${event.slug}?tab=overview`,
+        });
+        expect(afterSubmit.some((n) => n.userId === officer.id)).toBe(false);
+        expect(afterSubmit.some((n) => n.userId === member.id)).toBe(false);
+
+        // Immediate create-and-submit notifies EXECUTIVES_ONLY identically to SUBMIT.
+        const immediateTitle = `Immediate Summit ${suffix}`;
+        const immediateCreateRes = await eventsPost(
+            makeJsonRequest("/api/events", "POST", {
+                title: immediateTitle,
+                descriptionHtml: "<p>Immediate submission proposal.</p>",
+                startAt: "2026-12-21T08:00:00+08:00",
+                endAt: "2026-12-21T17:00:00+08:00",
+                submitImmediately: true,
+            }),
+        );
+        expect(immediateCreateRes.status).toBe(201);
+        const immediateEvent = (
+            (await immediateCreateRes.json()) as {
+                data: { event: { id: string; slug: string; status: string } };
+            }
+        ).data.event;
+        expect(immediateEvent.status).toBe("PENDING_REVIEW");
+        createdEventIds.push(immediateEvent.id);
+
+        const afterImmediateSubmit = await conn.db
+            .select()
+            .from(notifications)
+            .where(eq(notifications.entityId, immediateEvent.id));
+        expect(afterImmediateSubmit.find((n) => n.userId === executive.id)).toMatchObject({
+            category: "PROPOSAL_SUBMITTED",
+            visibility: "OFFICERS_ONLY",
+            title: "Event proposal submitted",
+            body: immediateTitle,
+            actionUrl: `/events/${immediateEvent.slug}?tab=overview`,
+        });
+        expect(afterImmediateSubmit.some((n) => n.userId === officer.id)).toBe(false);
+        expect(afterImmediateSubmit.some((n) => n.userId === member.id)).toBe(false);
+
+        // Non-DRAFT comment notifies creator without leaking comment text.
+        cookieJar.value = execSession.token;
+        const secretComment = `PRIVATE_COMMENT_${suffix}`;
+        const reviewRes = await reviewsPost(
+            makeJsonRequest(`/api/events/${event.id}/reviews`, "POST", {
+                feedbackNote: secretComment,
+            }),
+            { params: Promise.resolve({ id: event.id }) },
+        );
+        expect(reviewRes.status).toBe(201);
+        const afterComment = await conn.db
+            .select()
+            .from(notifications)
+            .where(
+                and(
+                    eq(notifications.entityId, event.id),
+                    eq(notifications.userId, officer.id),
+                    eq(notifications.category, "PROPOSAL_REVIEWED"),
+                ),
+            );
+        expect(afterComment).toHaveLength(1);
+        expect(afterComment[0].body).not.toContain(secretComment);
+        expect(afterComment[0].title).not.toContain(secretComment);
+        expect(afterComment[0].actionUrl).toBe(`/events/${event.slug}?tab=overview`);
+
+        // REQUEST_REVISION notifies creator with privacy-safe body.
+        const secretRevision = `PRIVATE_REVISION_${suffix}`;
+        const revRes = await eventTransitionPost(
+            makeJsonRequest(`/api/events/${event.id}/transition`, "POST", {
+                action: "REQUEST_REVISION",
+                feedbackNote: secretRevision,
+            }),
+            { params: Promise.resolve({ id: event.id }) },
+        );
+        expect(revRes.status).toBe(200);
+        const afterRev = await conn.db
+            .select()
+            .from(notifications)
+            .where(
+                and(
+                    eq(notifications.entityId, event.id),
+                    eq(notifications.userId, officer.id),
+                    eq(notifications.category, "PROPOSAL_REVIEWED"),
+                ),
+            );
+        expect(afterRev).toHaveLength(2);
+        expect(afterRev.every((n) => !n.body.includes(secretRevision))).toBe(true);
+
+        // RESUBMIT -> APPROVE -> PUBLISH
+        cookieJar.value = officerSession.token;
+        expect(
+            (
+                await eventTransitionPost(
+                    makeJsonRequest(`/api/events/${event.id}/transition`, "POST", {
+                        action: "RESUBMIT",
+                    }),
+                    { params: Promise.resolve({ id: event.id }) },
+                )
+            ).status,
+        ).toBe(200);
+
+        cookieJar.value = execSession.token;
+        expect(
+            (
+                await eventTransitionPost(
+                    makeJsonRequest(`/api/events/${event.id}/transition`, "POST", {
+                        action: "APPROVE",
+                    }),
+                    { params: Promise.resolve({ id: event.id }) },
+                )
+            ).status,
+        ).toBe(200);
+
+        const publicSummary = `Open campus summit summary ${suffix}`;
+        expect(
+            (
+                await eventTransitionPost(
+                    makeJsonRequest(`/api/events/${event.id}/transition`, "POST", {
+                        action: "PUBLISH",
+                        venue: "HNU Gymnasium",
+                        publicSummary,
+                    }),
+                    { params: Promise.resolve({ id: event.id }) },
+                )
+            ).status,
+        ).toBe(200);
+
+        const publishedNotifs = await conn.db
+            .select()
+            .from(notifications)
+            .where(
+                and(
+                    eq(notifications.entityId, event.id),
+                    eq(notifications.category, "EVENT_PUBLISHED"),
+                ),
+            );
+        expect(publishedNotifs.find((n) => n.userId === member.id)).toMatchObject({
+            visibility: "ALL_MEMBERS",
+            body: publicSummary,
+            actionUrl: "/portal/calendar",
+        });
+        expect(publishedNotifs.find((n) => n.userId === officer.id)).toMatchObject({
+            visibility: "ALL_MEMBERS",
+            body: publicSummary,
+            actionUrl: `/events/${event.slug}`,
+        });
+        expect(publishedNotifs.some((n) => n.userId === executive.id)).toBe(false);
+
+        // UNPUBLISH hides prior EVENT_PUBLISHED alerts from members without deleting officer history.
+        expect(
+            (
+                await eventTransitionPost(
+                    makeJsonRequest(`/api/events/${event.id}/transition`, "POST", {
+                        action: "UNPUBLISH",
+                        feedbackNote: "Schedule needs adjustment before re-release.",
+                    }),
+                    { params: Promise.resolve({ id: event.id }) },
+                )
+            ).status,
+        ).toBe(200);
+
+        const afterUnpublishNotifs = await conn.db
+            .select()
+            .from(notifications)
+            .where(
+                and(
+                    eq(notifications.entityId, event.id),
+                    eq(notifications.category, "EVENT_PUBLISHED"),
+                ),
+            );
+        expect(afterUnpublishNotifs.find((n) => n.userId === member.id)?.visibility).toBe(
+            "OFFICERS_ONLY",
+        );
+        expect(afterUnpublishNotifs.find((n) => n.userId === officer.id)?.visibility).toBe(
+            "OFFICERS_ONLY",
+        );
+
+        // Re-publishing emits a fresh ALL_MEMBERS EVENT_PUBLISHED alert while keeping withdrawn row hidden.
+        const republishedSummary = `Updated campus summit summary ${suffix}`;
+        expect(
+            (
+                await eventTransitionPost(
+                    makeJsonRequest(`/api/events/${event.id}/transition`, "POST", {
+                        action: "PUBLISH",
+                        venue: "HNU Gymnasium",
+                        publicSummary: republishedSummary,
+                    }),
+                    { params: Promise.resolve({ id: event.id }) },
+                )
+            ).status,
+        ).toBe(200);
+
+        const afterRepublishMember = await conn.db
+            .select()
+            .from(notifications)
+            .where(
+                and(
+                    eq(notifications.entityId, event.id),
+                    eq(notifications.category, "EVENT_PUBLISHED"),
+                    eq(notifications.userId, member.id),
+                ),
+            );
+        expect(afterRepublishMember).toHaveLength(2);
+        expect(afterRepublishMember.filter((n) => n.visibility === "OFFICERS_ONLY")).toHaveLength(1);
+        expect(afterRepublishMember.filter((n) => n.visibility === "ALL_MEMBERS")).toHaveLength(1);
+        expect(afterRepublishMember.find((n) => n.visibility === "ALL_MEMBERS")?.body).toBe(
+            republishedSummary,
+        );
     });
 });

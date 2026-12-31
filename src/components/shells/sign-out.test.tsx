@@ -233,4 +233,106 @@ describe("sign-out integrity", () => {
         );
         expect(shellBHtml).toContain('aria-label="Sign out"');
     });
+
+    it("sends pushEndpoint and unsubscribes locally only after confirmed 200 logout", async () => {
+        const unsubscribe = vi.fn().mockResolvedValue(true);
+        const endpoint = "https://fcm.googleapis.com/fcm/send/device-123";
+        const fetchMock = vi.fn(async () =>
+            new Response(JSON.stringify({ data: { loggedOut: true } }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+            }),
+        ) as unknown as typeof fetch;
+
+        const inFlightRef = { current: false };
+        const onSuccess = vi.fn();
+        const onError = vi.fn();
+
+        const result = await executeSignOut({
+            inFlightRef,
+            fetchImpl: fetchMock,
+            getPushSubscription: async () => ({ endpoint, unsubscribe }),
+            onPendingChange: vi.fn(),
+            onSuccess,
+            onError,
+        });
+
+        expect(result).toEqual({ ok: true });
+        expect(fetchMock).toHaveBeenCalledWith("/api/auth/logout", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ pushEndpoint: endpoint }),
+        });
+        expect(unsubscribe).toHaveBeenCalledTimes(1);
+        expect(onSuccess).toHaveBeenCalledTimes(1);
+        expect(onError).not.toHaveBeenCalled();
+    });
+
+    it("does not unsubscribe local push subscription when logout fails", async () => {
+        const endpoint = "https://fcm.googleapis.com/fcm/send/device-123";
+        const failureCases: Array<() => Promise<Response>> = [
+            async () =>
+                new Response(JSON.stringify({ error: { message: "Forbidden" } }), {
+                    status: 403,
+                    headers: { "content-type": "application/json" },
+                }),
+            async () =>
+                new Response(JSON.stringify({ error: { message: "Server error" } }), {
+                    status: 500,
+                    headers: { "content-type": "application/json" },
+                }),
+            async () => {
+                throw new TypeError("offline");
+            },
+        ];
+
+        for (const handler of failureCases) {
+            const unsubscribe = vi.fn().mockResolvedValue(true);
+            const fetchMock = vi.fn(handler) as unknown as typeof fetch;
+            const onSuccess = vi.fn();
+            const result = await executeSignOut({
+                inFlightRef: { current: false },
+                fetchImpl: fetchMock,
+                getPushSubscription: async () => ({ endpoint, unsubscribe }),
+                onPendingChange: vi.fn(),
+                onSuccess,
+                onError: vi.fn(),
+            });
+            expect(result?.ok).toBe(false);
+            expect(unsubscribe).not.toHaveBeenCalled();
+            expect(onSuccess).not.toHaveBeenCalled();
+        }
+    });
+
+    it("falls back gracefully when push subscription lookup returns null or rejects", async () => {
+        for (const getPushSubscription of [
+            async () => null,
+            async () => {
+                throw new Error("SW unavailable");
+            },
+        ]) {
+            const fetchMock = vi.fn(async () =>
+                new Response(JSON.stringify({ data: { loggedOut: true } }), {
+                    status: 200,
+                    headers: { "content-type": "application/json" },
+                }),
+            ) as unknown as typeof fetch;
+            const onSuccess = vi.fn();
+            const result = await executeSignOut({
+                inFlightRef: { current: false },
+                fetchImpl: fetchMock,
+                getPushSubscription,
+                onPendingChange: vi.fn(),
+                onSuccess,
+                onError: vi.fn(),
+            });
+            expect(result).toEqual({ ok: true });
+            expect(fetchMock).toHaveBeenCalledWith("/api/auth/logout", {
+                method: "POST",
+                credentials: "same-origin",
+            });
+            expect(onSuccess).toHaveBeenCalledTimes(1);
+        }
+    });
 });

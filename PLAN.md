@@ -101,9 +101,9 @@
 
 ### Phase 2B: UI, Service Worker & Domain Triggers `[Track B — @Syris-EkzD]` · `feat/b-notifications-ui`
 
-- [ ] Wire `push` / `notificationclick` handlers in `src/app/sw.ts` (safe relative `actionUrl` navigation only)
-- [ ] Add notification bell/inbox popover in Shell A & Shell B and opt-in device push toggle in `/portal/account` & `/account`
-- [ ] Emit `createNotificationsInTx()` + post-commit `schedulePushDispatch()` from announcement, event, proposal, and task mutations
+- [x] Wire `push` / `notificationclick` handlers in `src/app/sw.ts` (safe relative `actionUrl` navigation only)
+- [x] Add notification bell/inbox popover in Shell A & Shell B and opt-in device push toggle in `/portal/account` & `/account`
+- [x] Emit `createNotificationsInTx()` + post-commit `schedulePushDispatch()` from announcement, event, proposal, and task mutations
 
 ---
 

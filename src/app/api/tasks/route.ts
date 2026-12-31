@@ -20,6 +20,9 @@ import {
     getServerSession,
 } from "@/lib/auth/server";
 import { runAuthorizedTransaction } from "@/lib/auth/tx-guards";
+import { schedulePushDispatch } from "@/lib/notifications/push";
+import type { PendingPushBatch } from "@/lib/notifications/types";
+import { notifyTaskAssignedInTx } from "./_lib/notifications";
 import {
     loadEventTaskProgressSummary,
     loadTaskDetailById,
@@ -171,7 +174,7 @@ export async function POST(request: Request) {
             | { kind: "invalid_assignee"; message: string }
             | { kind: "invalid_document"; message: string }
             | { kind: "retry_doc_event_lock"; docEventId: string }
-            | { kind: "created"; id: string };
+            | { kind: "created"; id: string; pendingPush: PendingPushBatch };
 
         let outcome: CreateOutcome = {
             kind: "invalid_document",
@@ -323,7 +326,16 @@ export async function POST(request: Request) {
                         breakGlass: isBreakGlass,
                     });
 
-                    return { kind: "created", id: inserted.id };
+                    const pendingPush = await notifyTaskAssignedInTx(tx, {
+                        academicTermId,
+                        taskId: inserted.id,
+                        taskTitle: input.title,
+                        event,
+                        assigneeIds: assigneeCheck.uniqueIds,
+                        actorId: actor.id,
+                    });
+
+                    return { kind: "created", id: inserted.id, pendingPush };
                 },
             );
             if (outcome.kind === "retry_doc_event_lock") {
@@ -365,6 +377,7 @@ export async function POST(request: Request) {
             return apiError(400, "INVALID_LINKED_DOCUMENT", outcome.message);
         }
         const createdId = outcome.id;
+        schedulePushDispatch(db, outcome.pendingPush);
 
         const [loaded, eventSummary] = await Promise.all([
             loadTaskDetailById(db, createdId),

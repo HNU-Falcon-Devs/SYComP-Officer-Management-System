@@ -1,7 +1,7 @@
 import { and, count, eq } from "drizzle-orm";
 import type { Permission } from "@/config/permissions";
 import { getDb } from "@/db";
-import { attendanceCheckpoints, eventProposalReviews, events } from "@/db/schema";
+import { attendanceCheckpoints, eventProposalReviews, events, notifications } from "@/db/schema";
 import { writeAuditLog } from "@/lib/audit";
 import { authorize, AuthorizationError, createDrizzleAuthorizeDeps } from "@/lib/auth/authorize";
 import {
@@ -14,6 +14,15 @@ import {
     getServerSession,
 } from "@/lib/auth/server";
 import { runAuthorizedTransaction } from "@/lib/auth/tx-guards";
+import { schedulePushDispatch } from "@/lib/notifications/push";
+import {
+    resolveEligibleRecipients,
+    resolveNotificationActionUrl,
+    visibilityForAudience,
+} from "@/lib/notifications/recipients";
+import { createNotificationsInTx } from "@/lib/notifications/service";
+import type { PendingPushBatch } from "@/lib/notifications/types";
+import { notifyProposalSubmittedInTx } from "../../_lib/notifications";
 import { loadEventDetailByIdOrSlug, loadEventProposalReviews } from "../../_lib/queries";
 import {
     ALLOWED_EVENT_TRANSITIONS,
@@ -100,7 +109,9 @@ export async function POST(
         const noteText = (input.feedbackNote ?? input.reason ?? "").trim() || null;
         const ip = getClientIp(request);
 
-        const rejection = await runAuthorizedTransaction(
+        const outcome = await runAuthorizedTransaction<
+            { rejection: Response } | { rejection: null; pendingPush: PendingPushBatch }
+        >(
             db,
             {
                 actorUserId: session?.user.id,
@@ -119,11 +130,13 @@ export async function POST(
                     throw new AuthorizationError(409, "EVENT_NOT_FOUND", "Event not found.");
                 }
                 if (!rule.from.includes(existing.status)) {
-                    return apiError(
-                        409,
-                        "INVALID_EVENT_TRANSITION",
-                        `Cannot execute ${input.action} when event status is ${existing.status}.`,
-                    );
+                    return {
+                        rejection: apiError(
+                            409,
+                            "INVALID_EVENT_TRANSITION",
+                            `Cannot execute ${input.action} when event status is ${existing.status}.`,
+                        ),
+                    };
                 }
 
                 const auditReason =
@@ -135,11 +148,13 @@ export async function POST(
                         input.action === "UNPUBLISH") &&
                     (!noteText || noteText.length < 5)
                 ) {
-                    return apiError(
-                        400,
-                        "FEEDBACK_NOTE_REQUIRED",
-                        `${input.action} requires an explanation of at least 5 characters.`,
-                    );
+                    return {
+                        rejection: apiError(
+                            400,
+                            "FEEDBACK_NOTE_REQUIRED",
+                            `${input.action} requires an explanation of at least 5 characters.`,
+                        ),
+                    };
                 }
 
                 if (input.action === "SUBMIT" || input.action === "RESUBMIT") {
@@ -147,11 +162,13 @@ export async function POST(
                         existing.title.trim().length < 3 ||
                         stripHtmlToPlainText(existing.descriptionHtml).length === 0
                     ) {
-                        return apiError(
-                            400,
-                            "PROPOSAL_INCOMPLETE",
-                            "Title and proposal description are required before submitting for review.",
-                        );
+                        return {
+                            rejection: apiError(
+                                400,
+                                "PROPOSAL_INCOMPLETE",
+                                "Title and proposal description are required before submitting for review.",
+                            ),
+                        };
                     }
                 }
 
@@ -264,13 +281,112 @@ export async function POST(
                     breakGlass: isBreakGlass,
                 });
 
-                return null;
+                let pendingPush: PendingPushBatch = { items: [] };
+                if (input.action === "PUBLISH") {
+                    const eligible = await resolveEligibleRecipients(tx, {
+                        audience: "ALL_MEMBERS",
+                        excludeActorId: actor.id,
+                    });
+                    pendingPush = await createNotificationsInTx(tx, {
+                        academicTermId: existing.academicTermId,
+                        category: "EVENT_PUBLISHED",
+                        visibility: visibilityForAudience("ALL_MEMBERS"),
+                        title: `Event Published: ${existing.title}`,
+                        body: nextPublicSummary!.trim(),
+                        entityType: "event",
+                        entityId: existing.id,
+                        actorId: actor.id,
+                        recipients: eligible.map((recipient) => ({
+                            userId: recipient.userId,
+                            actionUrl: resolveNotificationActionUrl(recipient.systemRole, {
+                                kind: "event",
+                                slug: existing.slug,
+                            }),
+                        })),
+                    });
+                } else if (input.action === "SUBMIT" || input.action === "RESUBMIT") {
+                    pendingPush = await notifyProposalSubmittedInTx(tx, {
+                        academicTermId: existing.academicTermId,
+                        eventId: existing.id,
+                        slug: existing.slug,
+                        eventTitle: existing.title,
+                        actorId: actor.id,
+                        resubmitted: input.action === "RESUBMIT",
+                    });
+                } else if (
+                    input.action === "APPROVE" ||
+                    input.action === "REQUEST_REVISION" ||
+                    input.action === "REJECT" ||
+                    input.action === "UNPUBLISH"
+                ) {
+                    if (input.action === "UNPUBLISH") {
+                        // Hide withdrawn publication alerts from members while keeping officer history.
+                        await tx
+                            .update(notifications)
+                            .set({ visibility: "OFFICERS_ONLY" })
+                            .where(
+                                and(
+                                    eq(notifications.entityType, "event"),
+                                    eq(notifications.entityId, existing.id),
+                                    eq(notifications.category, "EVENT_PUBLISHED"),
+                                    eq(notifications.visibility, "ALL_MEMBERS"),
+                                ),
+                            );
+                    }
+                    const eligible = await resolveEligibleRecipients(tx, {
+                        audience: "OFFICERS_ONLY",
+                        targetUserIds: [existing.createdBy],
+                        excludeActorId: actor.id,
+                    });
+                    // Keep review notifications privacy-safe so private feedback never appears on lock screens.
+                    const copyByAction = {
+                        APPROVE: {
+                            title: "Event proposal approved",
+                            body: `"${existing.title}" has been approved. Open the event hub to manage committees and tasks.`,
+                        },
+                        REQUEST_REVISION: {
+                            title: "Revision requested for event proposal",
+                            body: `Revision feedback was posted for "${existing.title}". Open the event hub to review details.`,
+                        },
+                        REJECT: {
+                            title: "Event proposal rejected",
+                            body: `"${existing.title}" was rejected. Open the event hub to view the decision.`,
+                        },
+                        UNPUBLISH: {
+                            title: "Event unpublished",
+                            body: `"${existing.title}" was unpublished. Open the event hub for details.`,
+                        },
+                    }[input.action];
+
+                    pendingPush = await createNotificationsInTx(tx, {
+                        academicTermId: existing.academicTermId,
+                        category: "PROPOSAL_REVIEWED",
+                        visibility: "OFFICERS_ONLY",
+                        title: copyByAction.title,
+                        body: copyByAction.body,
+                        entityType: "event",
+                        entityId: existing.id,
+                        actorId: actor.id,
+                        recipients: eligible.map((recipient) => ({
+                            userId: recipient.userId,
+                            actionUrl: resolveNotificationActionUrl(recipient.systemRole, {
+                                kind: "event",
+                                slug: existing.slug,
+                                tab: "overview",
+                            }),
+                        })),
+                    });
+                }
+
+                return { rejection: null, pendingPush };
             },
         );
 
-        if (rejection) {
-            return rejection;
+        if (outcome.rejection) {
+            return outcome.rejection;
         }
+
+        schedulePushDispatch(db, outcome.pendingPush);
 
         const [refreshed, reviews] = await Promise.all([
             loadEventDetailByIdOrSlug(db, loaded.raw.id),

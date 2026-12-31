@@ -4,10 +4,13 @@ import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 import { ROUTES } from "@/config/routes";
+import { getCurrentPushSubscriptionWithTimeout } from "./push-client";
 
 export type SignOutResult =
     | { ok: true }
     | { ok: false; uncertain: boolean; message: string };
+
+export type SignOutPushSubscription = Pick<PushSubscription, "endpoint" | "unsubscribe">;
 
 const UNCERTAIN_SIGN_OUT_MESSAGE =
     "Could not confirm sign-out. Your session may still be active — refresh or try again.";
@@ -28,13 +31,26 @@ function isConfirmedLogoutPayload(body: unknown): boolean {
     return (data as { loggedOut?: unknown }).loggedOut === true;
 }
 
-export async function requestLogout(fetchImpl: typeof fetch = fetch): Promise<SignOutResult> {
+export async function requestLogout(
+    fetchImpl: typeof fetch = fetch,
+    pushEndpoint?: string | null,
+): Promise<SignOutResult> {
+    const trimmedEndpoint = pushEndpoint?.trim() || "";
+    const init: RequestInit = trimmedEndpoint
+        ? {
+              method: "POST",
+              credentials: "same-origin",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ pushEndpoint: trimmedEndpoint }),
+          }
+        : {
+              method: "POST",
+              credentials: "same-origin",
+          };
+
     let response: Response;
     try {
-        response = await fetchImpl(ROUTES.api.auth.logout, {
-            method: "POST",
-            credentials: "same-origin",
-        });
+        response = await fetchImpl(ROUTES.api.auth.logout, init);
     } catch {
         return {
             ok: false,
@@ -74,6 +90,7 @@ export async function requestLogout(fetchImpl: typeof fetch = fetch): Promise<Si
 export async function executeSignOut(options: {
     inFlightRef: { current: boolean };
     fetchImpl?: typeof fetch;
+    getPushSubscription?: () => Promise<SignOutPushSubscription | null>;
     onPendingChange: (pending: boolean) => void;
     onSuccess: () => void;
     onError: (result: Extract<SignOutResult, { ok: false }>) => void;
@@ -85,9 +102,26 @@ export async function executeSignOut(options: {
     options.inFlightRef.current = true;
     options.onPendingChange(true);
 
-    const result = await requestLogout(options.fetchImpl);
+    // Avoid introducing an extra microtask when no service worker exists (keeps synchronous lock tests crisp).
+    let subscription: SignOutPushSubscription | null = null;
+    const shouldResolvePush =
+        options.getPushSubscription !== undefined ||
+        (typeof navigator !== "undefined" && "serviceWorker" in navigator);
+    if (shouldResolvePush) {
+        const resolver = options.getPushSubscription ?? getCurrentPushSubscriptionWithTimeout;
+        try {
+            subscription = await resolver();
+        } catch {
+            subscription = null;
+        }
+    }
+
+    const result = await requestLogout(options.fetchImpl, subscription?.endpoint);
 
     if (result.ok) {
+        if (subscription) {
+            await Promise.resolve(subscription.unsubscribe()).catch(() => {});
+        }
         options.onSuccess();
         return result;
     }

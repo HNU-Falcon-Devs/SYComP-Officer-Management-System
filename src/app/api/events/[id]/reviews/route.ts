@@ -11,6 +11,13 @@ import {
     getServerSession,
 } from "@/lib/auth/server";
 import { runAuthorizedTransaction } from "@/lib/auth/tx-guards";
+import { schedulePushDispatch } from "@/lib/notifications/push";
+import {
+    resolveEligibleRecipients,
+    resolveNotificationActionUrl,
+} from "@/lib/notifications/recipients";
+import { createNotificationsInTx } from "@/lib/notifications/service";
+import type { PendingPushBatch } from "@/lib/notifications/types";
 import { loadEventDetailByIdOrSlug, loadEventProposalReviews } from "../../_lib/queries";
 import { createReviewCommentSchema } from "../../_lib/validation";
 
@@ -129,13 +136,43 @@ export async function POST(
                     breakGlass: isBreakGlass,
                 });
 
-                return { kind: "created" as const };
+                let pendingPush: PendingPushBatch = { items: [] };
+                if (current.status !== "DRAFT") {
+                    const eligible = await resolveEligibleRecipients(tx, {
+                        audience: "OFFICERS_ONLY",
+                        targetUserIds: [current.createdBy],
+                        excludeActorId: actor.id,
+                    });
+                    // Keep comment notifications privacy-safe (never copy comment text to lock screens).
+                    pendingPush = await createNotificationsInTx(tx, {
+                        academicTermId: current.academicTermId,
+                        category: "PROPOSAL_REVIEWED",
+                        visibility: "OFFICERS_ONLY",
+                        title: "New comment on event proposal",
+                        body: `A reviewer commented on "${current.title}". Open the event hub to read the discussion.`,
+                        entityType: "event",
+                        entityId: current.id,
+                        actorId: actor.id,
+                        recipients: eligible.map((recipient) => ({
+                            userId: recipient.userId,
+                            actionUrl: resolveNotificationActionUrl(recipient.systemRole, {
+                                kind: "event",
+                                slug: current.slug,
+                                tab: "overview",
+                            }),
+                        })),
+                    });
+                }
+
+                return { kind: "created" as const, pendingPush };
             },
         );
 
         if (outcome.kind === "not_found") {
             return apiError(404, "EVENT_NOT_FOUND", "Event not found.");
         }
+
+        schedulePushDispatch(db, outcome.pendingPush);
 
         const reviews = await loadEventProposalReviews(db, loaded.raw.id);
         return apiJson({ reviews }, 201, { "Cache-Control": "no-store" });

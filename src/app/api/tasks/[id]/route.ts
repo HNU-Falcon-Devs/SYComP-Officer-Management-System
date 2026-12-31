@@ -14,6 +14,9 @@ import {
     getServerSession,
 } from "@/lib/auth/server";
 import { runAuthorizedTransaction } from "@/lib/auth/tx-guards";
+import { schedulePushDispatch } from "@/lib/notifications/push";
+import type { PendingPushBatch, PendingPushItem } from "@/lib/notifications/types";
+import { notifyTaskAssignedInTx, notifyTaskRecipientsInTx } from "../_lib/notifications";
 import {
     loadEventTaskProgressSummary,
     loadTaskDetailById,
@@ -153,7 +156,7 @@ export async function PATCH(
             | { kind: "invalid_assignee"; message: string }
             | { kind: "invalid_document"; message: string }
             | { kind: "unchanged"; dto: typeof loaded.dto; eventId: string | null }
-            | { kind: "updated"; id: string; eventId: string | null };
+            | { kind: "updated"; id: string; eventId: string | null; pendingPush: PendingPushBatch };
 
         let currentSnapshot = loaded.raw;
         let outcome: PatchOutcome = { kind: "state_changed" };
@@ -193,6 +196,7 @@ export async function PATCH(
                                   .select({
                                       id: eventCommittees.id,
                                       eventId: eventCommittees.eventId,
+                                      headUserId: eventCommittees.headUserId,
                                   })
                                   .from(eventCommittees)
                                   .where(inArray(eventCommittees.id, candidateCommitteeIds))
@@ -448,7 +452,73 @@ export async function PATCH(
                         breakGlass: isBreakGlass,
                     });
 
-                    return { kind: "updated", id: existing.id, eventId: existing.eventId };
+                    const pendingItems: PendingPushItem[] = [];
+                    const addedAssigneeIds =
+                        validatedAssignees !== undefined
+                            ? validatedAssignees.filter((uid) => !prevAssigneeIds.includes(uid))
+                            : [];
+                    if (addedAssigneeIds.length > 0) {
+                        const assignedBatch = await notifyTaskAssignedInTx(tx, {
+                            academicTermId: existing.academicTermId,
+                            taskId: existing.id,
+                            taskTitle: nextTitle,
+                            event,
+                            assigneeIds: addedAssigneeIds,
+                            actorId: actor.id,
+                        });
+                        pendingItems.push(...assignedBatch.items);
+                    }
+
+                    if (statusChanged && nextStatus === "FOR_REVIEW") {
+                        const committeeHeadId = nextCommitteeId
+                            ? lockedCommittees.find((c) => c.id === nextCommitteeId)?.headUserId
+                            : undefined;
+                        if (committeeHeadId || !nextCommitteeId) {
+                            const reviewBatch = await notifyTaskRecipientsInTx(tx, {
+                                academicTermId: existing.academicTermId,
+                                taskId: existing.id,
+                                eventSlug: event?.slug ?? null,
+                                actorId: actor.id,
+                                category: "TASK_UPDATED",
+                                audience: committeeHeadId ? "OFFICERS_ONLY" : "EXECUTIVES_ONLY",
+                                targetUserIds: committeeHeadId ? [committeeHeadId] : undefined,
+                                title: "Task ready for review",
+                                body: event
+                                    ? `"${nextTitle}" in ${event.title} is ready for review.`
+                                    : `"${nextTitle}" is ready for review.`,
+                            });
+                            pendingItems.push(...reviewBatch.items);
+                        }
+                    } else if (
+                        statusChanged &&
+                        (nextStatus === "DONE" ||
+                            existing.status === "DONE" ||
+                            existing.status === "FOR_REVIEW") &&
+                        nextAssigneeIdsSorted.length > 0
+                    ) {
+                        const updateBatch = await notifyTaskRecipientsInTx(tx, {
+                            academicTermId: existing.academicTermId,
+                            taskId: existing.id,
+                            eventSlug: event?.slug ?? null,
+                            actorId: actor.id,
+                            category: "TASK_UPDATED",
+                            audience: "OFFICERS_ONLY",
+                            targetUserIds: nextAssigneeIdsSorted,
+                            title: nextStatus === "DONE" ? "Task marked done" : "Task reopened",
+                            body:
+                                nextStatus === "DONE"
+                                    ? `"${nextTitle}" was marked done.`
+                                    : `"${nextTitle}" was reopened.`,
+                        });
+                        pendingItems.push(...updateBatch.items);
+                    }
+
+                    return {
+                        kind: "updated",
+                        id: existing.id,
+                        eventId: existing.eventId,
+                        pendingPush: { items: pendingItems },
+                    };
                 },
             );
             if (
@@ -514,6 +584,8 @@ export async function PATCH(
                 { "Cache-Control": "no-store" },
             );
         }
+        schedulePushDispatch(db, outcome.pendingPush);
+
         const [refreshed, eventSummary] = await Promise.all([
             loadTaskDetailById(db, outcome.id),
             outcome.eventId

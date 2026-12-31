@@ -13,7 +13,10 @@ import {
     getServerSession,
 } from "@/lib/auth/server";
 import { runAuthorizedTransaction } from "@/lib/auth/tx-guards";
+import { schedulePushDispatch } from "@/lib/notifications/push";
+import type { PendingPushBatch } from "@/lib/notifications/types";
 import { sanitizeRichText } from "@/lib/security/sanitize";
+import { notifyProposalSubmittedInTx } from "./_lib/notifications";
 import {
     generateUniqueEventSlug,
     hasEventSlugConflict,
@@ -163,7 +166,18 @@ export async function POST(request: Request) {
                     historicalOverride: auth.isHistoricalOverride,
                 });
 
-                return { kind: "created" as const, id: inserted.id };
+                let pendingPush: PendingPushBatch = { items: [] };
+                if (input.submitImmediately) {
+                    pendingPush = await notifyProposalSubmittedInTx(tx, {
+                        academicTermId: activeTerm.id,
+                        eventId: inserted.id,
+                        slug,
+                        eventTitle: input.title,
+                        actorId: auth.actor.id,
+                    });
+                }
+
+                return { kind: "created" as const, id: inserted.id, pendingPush };
             },
         );
 
@@ -188,6 +202,8 @@ export async function POST(request: Request) {
                 "An event with this slug already exists.",
             );
         }
+        schedulePushDispatch(db, outcome.pendingPush);
+
         const createdId = outcome.id;
 
         const loaded = await loadEventDetailByIdOrSlug(db, createdId);

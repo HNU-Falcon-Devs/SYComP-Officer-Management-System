@@ -13,7 +13,9 @@ import {
     eventProposalReviews,
     events,
     meetings,
+    notifications,
     officerAppointments,
+    pushSubscriptions,
     taskAssignees,
     tasks,
     userSessions,
@@ -269,6 +271,29 @@ describe.skipIf(!directUrl)("M3B Tasks & Deliverables routes (local Supabase)", 
                     ];
                     if (auditPredicates.length > 0) {
                         await tx.delete(auditLogs).where(or(...auditPredicates));
+                    }
+
+                    const notificationPredicates = [
+                        ...(ownedUserIds.length > 0
+                            ? [
+                                  inArray(notifications.userId, ownedUserIds),
+                                  inArray(notifications.actorId, ownedUserIds),
+                              ]
+                            : []),
+                        ...(ownedTermIds.length > 0
+                            ? [inArray(notifications.academicTermId, ownedTermIds)]
+                            : []),
+                        ...(allOwnedEntityIds.length > 0
+                            ? [inArray(notifications.entityId, allOwnedEntityIds)]
+                            : []),
+                    ];
+                    if (notificationPredicates.length > 0) {
+                        await tx.delete(notifications).where(or(...notificationPredicates));
+                    }
+                    if (ownedUserIds.length > 0) {
+                        await tx
+                            .delete(pushSubscriptions)
+                            .where(inArray(pushSubscriptions.userId, ownedUserIds));
                     }
 
                     const assigneePredicates = [
@@ -2324,5 +2349,297 @@ describe.skipIf(!directUrl)("M3B Tasks & Deliverables routes (local Supabase)", 
             data: { items: Array<{ id: string }> };
         };
         expect(officerBody.data.items.map((item) => item.id)).not.toContain(draftTask.id);
+    });
+
+    it("emits task assignment, review, done, and reopen notifications to eligible recipients", async () => {
+        const suffix = randomUUID().slice(0, 8);
+        const passwordHash = await hashPassword(normalizeDefaultPassword("TaskN", `TSN-${suffix}`));
+        const [exec, head, worker1, worker2] = await conn.db
+            .insert(users)
+            .values([
+                {
+                    studentIdNumber: `TSN-E-${suffix}`,
+                    firstName: "Task",
+                    lastName: `Exec-${suffix}`,
+                    fullName: `Task Exec ${suffix}`,
+                    passwordHash,
+                    mustChangePassword: false,
+                    systemRole: "EXECUTIVE",
+                    accountStatus: "ACTIVE",
+                },
+                {
+                    studentIdNumber: `TSN-H-${suffix}`,
+                    firstName: "Task",
+                    lastName: `Head-${suffix}`,
+                    fullName: `Task Head ${suffix}`,
+                    passwordHash,
+                    mustChangePassword: false,
+                    systemRole: "OFFICER",
+                    accountStatus: "ACTIVE",
+                },
+                {
+                    studentIdNumber: `TSN-W1-${suffix}`,
+                    firstName: "Task",
+                    lastName: `Worker1-${suffix}`,
+                    fullName: `Task Worker1 ${suffix}`,
+                    passwordHash,
+                    mustChangePassword: false,
+                    systemRole: "OFFICER",
+                    accountStatus: "ACTIVE",
+                },
+                {
+                    studentIdNumber: `TSN-W2-${suffix}`,
+                    firstName: "Task",
+                    lastName: `Worker2-${suffix}`,
+                    fullName: `Task Worker2 ${suffix}`,
+                    passwordHash,
+                    mustChangePassword: false,
+                    systemRole: "OFFICER",
+                    accountStatus: "ACTIVE",
+                },
+            ])
+            .returning();
+        createdUserIds.push(exec.id, head.id, worker1.id, worker2.id);
+
+        await conn.db.insert(officerAppointments).values([
+            {
+                academicTermId: activeTermId,
+                userId: exec.id,
+                positionTitle: "President",
+                grantedSystemRole: "EXECUTIVE",
+                isCurrent: true,
+                appointedBy: exec.id,
+            },
+            {
+                academicTermId: activeTermId,
+                userId: head.id,
+                positionTitle: "Officer",
+                grantedSystemRole: "OFFICER",
+                isCurrent: true,
+                appointedBy: exec.id,
+            },
+            {
+                academicTermId: activeTermId,
+                userId: worker1.id,
+                positionTitle: "Officer",
+                grantedSystemRole: "OFFICER",
+                isCurrent: true,
+                appointedBy: exec.id,
+            },
+            {
+                academicTermId: activeTermId,
+                userId: worker2.id,
+                positionTitle: "Officer",
+                grantedSystemRole: "OFFICER",
+                isCurrent: true,
+                appointedBy: exec.id,
+            },
+        ]);
+
+        const [ev] = await conn.db
+            .insert(events)
+            .values({
+                academicTermId: activeTermId,
+                title: `Task Notify Event ${suffix}`,
+                slug: `task-notify-${suffix.toLowerCase()}`,
+                descriptionHtml: "<p>Event for task notifications</p>",
+                startAt: new Date("2026-12-22T08:00:00+08:00"),
+                endAt: new Date("2026-12-22T12:00:00+08:00"),
+                status: "APPROVED",
+                createdBy: exec.id,
+                approvedBy: exec.id,
+                approvedAt: new Date(),
+            })
+            .returning();
+        createdEventIds.push(ev.id);
+
+        const [committee] = await conn.db
+            .insert(eventCommittees)
+            .values({
+                eventId: ev.id,
+                name: `Program ${suffix}`,
+                headUserId: head.id,
+                createdBy: exec.id,
+            })
+            .returning();
+        await conn.db.insert(eventCommitteeMembers).values([
+            { committeeId: committee.id, userId: worker1.id, addedBy: exec.id },
+            { committeeId: committee.id, userId: worker2.id, addedBy: exec.id },
+        ]);
+
+        const execSession = await createSession(conn.db, {
+            userId: exec.id,
+            roleTierSnapshot: "EXECUTIVE",
+        });
+        const headSession = await createSession(conn.db, {
+            userId: head.id,
+            roleTierSnapshot: "OFFICER",
+        });
+        const worker1Session = await createSession(conn.db, {
+            userId: worker1.id,
+            roleTierSnapshot: "OFFICER",
+        });
+
+        // General task assigned to worker1 + actor exec -> only worker1 notified at /tasks.
+        cookieJar.value = execSession.token;
+        const generalRes = await tasksPost(
+            makeJsonRequest("/api/tasks", "POST", {
+                title: `General deliverable ${suffix}`,
+                priority: "HIGH",
+                assigneeIds: [worker1.id, exec.id],
+            }),
+        );
+        expect(generalRes.status).toBe(201);
+        const generalTaskId = ((await generalRes.json()) as { data: { task: { id: string } } }).data
+            .task.id;
+        createdTaskIds.push(generalTaskId);
+
+        const generalNotifs = await conn.db
+            .select()
+            .from(notifications)
+            .where(eq(notifications.entityId, generalTaskId));
+        expect(generalNotifs).toHaveLength(1);
+        expect(generalNotifs[0]).toMatchObject({
+            userId: worker1.id,
+            category: "TASK_ASSIGNED",
+            visibility: "OFFICERS_ONLY",
+            actionUrl: "/tasks",
+        });
+
+        // Committee task assigned to worker1 -> /events/${slug}?tab=tasks.
+        cookieJar.value = headSession.token;
+        const committeeTaskRes = await tasksPost(
+            makeJsonRequest("/api/tasks", "POST", {
+                title: `Committee slide deck ${suffix}`,
+                eventId: ev.id,
+                committeeId: committee.id,
+                priority: "MEDIUM",
+                assigneeIds: [worker1.id],
+            }),
+        );
+        expect(committeeTaskRes.status).toBe(201);
+        const committeeTaskId = (
+            (await committeeTaskRes.json()) as { data: { task: { id: string } } }
+        ).data.task.id;
+        createdTaskIds.push(committeeTaskId);
+
+        // PATCH adding worker2 notifies only worker2 (not worker1 again).
+        const addAssigneeRes = await taskByIdPatch(
+            makeJsonRequest(`/api/tasks/${committeeTaskId}`, "PATCH", {
+                assigneeIds: [worker1.id, worker2.id],
+            }),
+            { params: Promise.resolve({ id: committeeTaskId }) },
+        );
+        expect(addAssigneeRes.status).toBe(200);
+        const assignedRows = await conn.db
+            .select()
+            .from(notifications)
+            .where(
+                and(
+                    eq(notifications.entityId, committeeTaskId),
+                    eq(notifications.category, "TASK_ASSIGNED"),
+                ),
+            );
+        expect(assignedRows.filter((n) => n.userId === worker1.id)).toHaveLength(1);
+        expect(assignedRows.filter((n) => n.userId === worker2.id)).toHaveLength(1);
+        expect(assignedRows.every((n) => n.actionUrl === `/events/${ev.slug}?tab=tasks`)).toBe(
+            true,
+        );
+
+        // Worker1 moves committee task -> FOR_REVIEW -> notifies committee head only.
+        cookieJar.value = worker1Session.token;
+        expect(
+            (
+                await taskByIdPatch(
+                    makeJsonRequest(`/api/tasks/${committeeTaskId}`, "PATCH", {
+                        status: "FOR_REVIEW",
+                    }),
+                    { params: Promise.resolve({ id: committeeTaskId }) },
+                )
+            ).status,
+        ).toBe(200);
+        const reviewNotifs = await conn.db
+            .select()
+            .from(notifications)
+            .where(
+                and(
+                    eq(notifications.entityId, committeeTaskId),
+                    eq(notifications.category, "TASK_UPDATED"),
+                ),
+            );
+        expect(reviewNotifs).toHaveLength(1);
+        expect(reviewNotifs[0]).toMatchObject({
+            userId: head.id,
+            title: "Task ready for review",
+            actionUrl: `/events/${ev.slug}?tab=tasks`,
+        });
+
+        // General task -> FOR_REVIEW -> notifies EXECUTIVES_ONLY (exec).
+        expect(
+            (
+                await taskByIdPatch(
+                    makeJsonRequest(`/api/tasks/${generalTaskId}`, "PATCH", {
+                        status: "FOR_REVIEW",
+                    }),
+                    { params: Promise.resolve({ id: generalTaskId }) },
+                )
+            ).status,
+        ).toBe(200);
+        const genReviewNotifs = await conn.db
+            .select()
+            .from(notifications)
+            .where(
+                and(
+                    eq(notifications.entityId, generalTaskId),
+                    eq(notifications.category, "TASK_UPDATED"),
+                ),
+            );
+        expect(genReviewNotifs.some((n) => n.userId === exec.id)).toBe(true);
+        expect(genReviewNotifs.some((n) => n.userId === worker1.id)).toBe(false);
+
+        // Committee head marks DONE -> notifies assignees (worker1, worker2).
+        cookieJar.value = headSession.token;
+        expect(
+            (
+                await taskByIdPatch(
+                    makeJsonRequest(`/api/tasks/${committeeTaskId}`, "PATCH", { status: "DONE" }),
+                    { params: Promise.resolve({ id: committeeTaskId }) },
+                )
+            ).status,
+        ).toBe(200);
+        const doneNotifs = await conn.db
+            .select()
+            .from(notifications)
+            .where(
+                and(
+                    eq(notifications.entityId, committeeTaskId),
+                    eq(notifications.title, "Task marked done"),
+                ),
+            );
+        expect(new Set(doneNotifs.map((n) => n.userId))).toEqual(new Set([worker1.id, worker2.id]));
+
+        // Committee head reopens from DONE -> IN_PROGRESS -> notifies assignees.
+        expect(
+            (
+                await taskByIdPatch(
+                    makeJsonRequest(`/api/tasks/${committeeTaskId}`, "PATCH", {
+                        status: "IN_PROGRESS",
+                    }),
+                    { params: Promise.resolve({ id: committeeTaskId }) },
+                )
+            ).status,
+        ).toBe(200);
+        const reopenedNotifs = await conn.db
+            .select()
+            .from(notifications)
+            .where(
+                and(
+                    eq(notifications.entityId, committeeTaskId),
+                    eq(notifications.title, "Task reopened"),
+                ),
+            );
+        expect(new Set(reopenedNotifs.map((n) => n.userId))).toEqual(
+            new Set([worker1.id, worker2.id]),
+        );
     });
 });
