@@ -18,6 +18,7 @@ import {
     decodeNotificationCursor,
     encodeNotificationCursor,
     htmlToPlainTextSummary,
+    normalizePlainTextSummary,
     sanitizeActionUrl,
 } from "./validation";
 
@@ -74,7 +75,7 @@ export async function createNotificationsInTx(
         return { items: [] };
     }
 
-    const title = htmlToPlainTextSummary(input.title, 160) || input.category;
+    const title = normalizePlainTextSummary(input.title, 160) || input.category;
     const body = htmlToPlainTextSummary(input.body, 320);
     const entityType = input.entityType.trim().slice(0, 60);
     const dedupeKey = input.dedupeKey?.trim().slice(0, 160) || null;

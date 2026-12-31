@@ -215,10 +215,5 @@ export async function deleteAllUserPushSubscriptions(
     tx: DbExecutor,
     userId: string,
 ): Promise<number> {
-    const deleted = await tx
-        .delete(pushSubscriptions)
-        .where(eq(pushSubscriptions.userId, userId))
-        .returning({ id: pushSubscriptions.id });
-
-    return deleted.length;
+    return (await deleteUserPushSubscription(tx, userId, { allDevices: true })).deletedCount;
 }

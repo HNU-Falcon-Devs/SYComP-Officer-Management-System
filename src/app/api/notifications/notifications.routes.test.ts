@@ -844,4 +844,50 @@ describe.skipIf(!directUrl)("Notifications & Web Push routes (PostgreSQL integra
             .where(eq(pushSubscriptions.id, subscription.id));
         expect(surviving).toEqual({ id: subscription.id, failureCount: 0 });
     });
+
+    it("preserves plain-text computing titles with angle brackets in feed and push batch while sanitizing HTML bodies", async () => {
+        const member = await createTestUser("MEMBER");
+        const cases = [
+            { input: "C++ Workshop: vector<int>", expected: "C++ Workshop: vector<int>" },
+            { input: "Preventing <script> XSS", expected: "Preventing <script> XSS" },
+            { input: "<style> & CSS Grid Basics", expected: "<style> & CSS Grid Basics" },
+            { input: "  \n\t\u0000 ", expected: "EVENT_PUBLISHED" },
+            { input: "X".repeat(175), expected: `${"X".repeat(157)}...` },
+        ];
+        const htmlBody = "<p>Bring <strong>laptops</strong><script>alert(1)</script></p>";
+
+        const batchItems = await conn.db.transaction(async (tx) => {
+            const results = [];
+            for (const testCase of cases) {
+                const batch = await createNotificationsInTx(tx, {
+                    category: "EVENT_PUBLISHED",
+                    visibility: "ALL_MEMBERS",
+                    title: testCase.input,
+                    body: htmlBody,
+                    entityType: "event",
+                    entityId: randomUUID(),
+                    recipients: [{ userId: member.user.id, actionUrl: "/portal/calendar" }],
+                });
+                results.push(...batch.items);
+            }
+            return results;
+        });
+
+        expect(batchItems.map((item) => item.title)).toEqual(cases.map((c) => c.expected));
+        expect(batchItems.every((item) => item.body === "Bring laptops")).toBe(true);
+
+        cookieJar.value = member.token;
+        const res = await notificationsGet(makeRequest("/api/notifications?limit=10", "GET"));
+        expect(res.status).toBe(200);
+        const json = (await res.json()) as {
+            data: { items: Array<{ id: string; title: string; body: string }> };
+        };
+        const expectedById = new Map(batchItems.map((item) => [item.notificationId, item.title]));
+        expect(json.data.items).toHaveLength(cases.length);
+        for (const item of json.data.items) {
+            expect(item.title).toBe(expectedById.get(item.id));
+            expect(item.title.length).toBeLessThanOrEqual(160);
+            expect(item.body).toBe("Bring laptops");
+        }
+    });
 });

@@ -9,6 +9,7 @@ import {
     encodeNotificationCursor,
     htmlToPlainTextSummary,
     isAllowedPushEndpoint,
+    normalizePlainTextSummary,
     registerPushSubscriptionSchema,
     sanitizeActionUrl,
 } from "./validation";
@@ -216,5 +217,25 @@ describe("notification validation, SSRF allowlist, sanitization, and RBAC", () =
             "/events/tech-summit?tab=tasks",
         );
         expect(resolveNotificationActionUrl("OFFICER", { kind: "task" })).toBe("/tasks");
+    });
+
+    it("preserves plain-text computing titles with angle brackets while normalizing whitespace and length", () => {
+        expect(normalizePlainTextSummary("C++ Workshop: vector<int>")).toBe(
+            "C++ Workshop: vector<int>",
+        );
+        expect(normalizePlainTextSummary("Preventing <script> XSS")).toBe(
+            "Preventing <script> XSS",
+        );
+        expect(normalizePlainTextSummary("<style> & CSS Grid Basics")).toBe(
+            "<style> & CSS Grid Basics",
+        );
+        expect(
+            normalizePlainTextSummary("TypeScript Record<string, number> &amp; Map<K, V>"),
+        ).toBe("TypeScript Record<string, number> &amp; Map<K, V>");
+        expect(normalizePlainTextSummary("  Line 1\r\n\tLine 2\u0000  ")).toBe("Line 1 Line 2");
+        expect(normalizePlainTextSummary("  \n\t\u0000  ")).toBe("");
+        expect(normalizePlainTextSummary("A".repeat(170), 160)).toBe(`${"A".repeat(157)}...`);
+        expect(normalizePlainTextSummary("A".repeat(170), 160)).toHaveLength(160);
+        expect(normalizePlainTextSummary("ABCDEF", 3)).toBe("ABC");
     });
 });
