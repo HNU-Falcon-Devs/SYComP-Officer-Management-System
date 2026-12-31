@@ -100,6 +100,9 @@ Access is governed by the 3-layer decoupled role model:
 * **`FR-MEM-03` (Read-Only Event Calendar):** Authenticated `Member` users shall be able to view `Published` SYComP events (title, date/time, venue, public description) in calendar and list formats.
 * **`FR-MEM-04` (Read-Only Announcements Feed):** Authenticated `Member` users shall be able to view published public announcements ordered chronologically with pinned/priority indicators.
 * **`FR-MEM-05` (Strict Member Isolation):** `Member` accounts shall be denied API and UI access to officer proposals, unpublished events, internal meetings, committee tasks, document tracking tables, and audit logs.
+* **`FR-NTF-01` (Authoritative In-App Notification Inbox):** The system shall persist per-user in-app notifications with category, visibility (`ALL_MEMBERS` or `OFFICERS_ONLY`), plain-text title/body summaries, safe relative `action_url`, read timestamps, and optional per-user deduplication keys. Transactional email (`src/lib/email/`) shall remain strictly scoped to Auth OTPs only.
+* **`FR-NTF-02` (Opt-In PWA Web Push Delivery):** Authenticated `ACTIVE` users may opt in per device to receive Web Push alerts delivered post-commit via VAPID (`web-push`), with configurable no-op fallback when `VAPID_*` variables are omitted while in-app notifications remain active.
+* **`FR-NTF-03` (Role-Scoped Visibility & Read Isolation):** Downgraded `MEMBER` users shall never read, mark read, or receive Web Push deliveries for `OFFICERS_ONLY` notifications.
 
 ### 4.10 Dashboards, Reporting & Audit Logging
 * **`FR-AUD-01` (Role-Aware Operational Dashboard):** Upon login, users shall see a dashboard tailored to their system tier:
@@ -120,7 +123,7 @@ Access is governed by the 3-layer decoupled role model:
 * **`NFR-SEC-02` (Server-Side Authorization):** Every API endpoint and server action shall enforce RBAC checks across all three layers (Global System Tier, Account Active Status, and Event Committee Head ownership).
 * **`NFR-SEC-03` (Input & Rich-Text Security):** Rich-text inputs shall pass through a strict HTML allowlist sanitizer before storage/rendering; all database queries shall use parameterized statements/ORM bindings.
 * **`NFR-SEC-04` (OTP & Recovery Limits):** Password reset and email verification OTPs shall expire within 10–15 minutes, be single-use, and be rate-limited against brute-force attempts.
-* **`NFR-SEC-05` (Credential & Token Protection):** Google Drive API OAuth2 credentials (`client_secret`, `refresh_token`) and HMAC signing secrets shall reside strictly on the server environment and never be exposed to client bundles.
+* **`NFR-SEC-05` (Credential & Token Protection):** Google Drive API OAuth2 credentials (`client_secret`, `refresh_token`), HMAC signing secrets, `VAPID_PRIVATE_KEY`, and push subscription encryption keys (`p256dh_key`, `auth_secret`) shall reside strictly on the server environment/database and never be exposed to client bundles, API DTOs, logs, or `audit_logs`. Push endpoints shall enforce a strict HTTPS SSRF host allowlist.
 
 ### 5.2 Performance & Responsiveness
 * **`NFR-PERF-01` (QR Scan Responsiveness):** From QR decode to visual confirmation on campus Wi-Fi or 4G mobile data, attendance logging shall complete in under **1.5 seconds** (95th percentile).

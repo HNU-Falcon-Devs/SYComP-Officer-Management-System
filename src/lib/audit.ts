@@ -1,7 +1,7 @@
 import type { DbExecutor } from "@/db";
 import { auditLogs } from "@/db/schema";
 
-const SENSITIVE_KEY_PATTERN = /password|token|secret|hash|cookie/i;
+const SENSITIVE_KEY_PATTERN = /password|token|secret|hash|cookie|p256dh|vapid|private_?key|endpoint/i;
 
 function sanitizeValue(value: unknown): unknown {
     if (value === null || value === undefined) {

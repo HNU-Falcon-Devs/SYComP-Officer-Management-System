@@ -13,8 +13,10 @@
 /src/lib/auth/       @itsMarchus @Syris-EkzD
 /src/lib/audit.ts    @itsMarchus @Syris-EkzD
 /src/lib/security/   @itsMarchus @Syris-EkzD
-/src/lib/email/      @itsMarchus @Syris-EkzD
-/src/config/         @itsMarchus @Syris-EkzD
+/src/lib/email/         @itsMarchus @Syris-EkzD
+/src/lib/notifications/ @itsMarchus @Syris-EkzD
+/src/app/api/notifications/ @itsMarchus @Syris-EkzD
+/src/config/            @itsMarchus @Syris-EkzD
 /src/app/globals.css @itsMarchus @Syris-EkzD
 /package.json        @itsMarchus @Syris-EkzD
 /pnpm-lock.yaml      @itsMarchus @Syris-EkzD

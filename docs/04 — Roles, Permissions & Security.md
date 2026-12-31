@@ -13,7 +13,7 @@
 
 ## 2. Purpose & Security Objectives
 
-This document establishes the authoritative access control architecture, permission matrices, authentication flows, session controls, privacy policies, Google Drive access model, and application security standards for **SYComP OMS Version 1**. It operationalizes the 3-layer decoupled role architecture (`BR-SYS-03`), strict member isolation (`FR-MEM-05`), server-side authorization enforcement (`NFR-SEC-02`), and immutable audit logging (`BR-SYS-04`) across all 19 domain entities and 2 security infrastructure tables (`user_sessions`, `rate_limit_buckets`).
+This document establishes the authoritative access control architecture, permission matrices, authentication flows, session controls, privacy policies, Google Drive access model, and application security standards for **SYComP OMS Version 1**. It operationalizes the 3-layer decoupled role architecture (`BR-SYS-03`), strict member isolation (`FR-MEM-05`), server-side authorization enforcement (`NFR-SEC-02`), and immutable audit logging (`BR-SYS-04`) across all 19 domain entities and 4 infrastructure tables (`user_sessions`, `rate_limit_buckets`, `notifications`, `push_subscriptions`).
 
 Core security principles:
 
@@ -133,7 +133,9 @@ SYComP OMS evaluates authorization in strict sequential order (`BR-SYS-03`):
 | Publish, edit published, pin, or archive `announcements` | BG | Y | — | — | Executive-only (`BR-ANN-01`). |
 | View `PUBLISHED` announcements (`ALL_MEMBERS`) | Y | Y | Y | Y | Public Member Portal feed (`FR-MEM-04`). |
 | View `PUBLISHED` announcements (`OFFICERS_ONLY`) | Y | Y | Y | — | Denied to `MEMBER` (`BR-ANN-03`). |
-| Search & inspect `audit_logs` | Y | Y | — | — | Strictly read-only for all roles; no UI or API allows update/delete (`FR-AUD-03`).
+| Search & inspect `audit_logs` | Y | Y | — | — | Strictly read-only for all roles; no UI or API allows update/delete (`FR-AUD-03`). |
+| View own in-app notification inbox & push device status | S | S | S | S | `notification:self:view` enforces `targetUserId === actor.id`; `MEMBER` only reads `ALL_MEMBERS` rows (`FR-NTF-01`, `FR-NTF-03`). |
+| Mark own notifications read & manage own Web Push subscriptions | S | S | S | S | `notification:self:manage` enforces `targetUserId === actor.id`, CSRF `Origin`, DB rate limiting, and HTTPS SSRF allowlist (`FR-NTF-02`). |
 
  |
 
@@ -286,7 +288,7 @@ Aligned with the **Philippine Data Privacy Act of 2012 (RA 10173)** (transparenc
 
 | Classification                   | Examples in SYComP OMS                                                                                                                                                                      | Access & Storage Controls                                                                                                       |
 | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| **Secret / Credentials**         | `users.password_hash`, `verification_tokens.token_hash`, Google Drive OAuth2 credentials (`client_secret`, `refresh_token`), `OTP_HMAC_SECRET`, `UPLOAD_INTENT_SECRET`, SMTP/Email API keys | Server-only. Excluded from all API DTOs, client bundles, error stack traces, and `audit_logs` (`NFR-SEC-05`, `03` Sec 6.5).     |
+| **Secret / Credentials**         | `users.password_hash`, `verification_tokens.token_hash`, `push_subscriptions.p256dh_key`, `push_subscriptions.auth_secret`, raw push `endpoint`, `VAPID_PRIVATE_KEY`, Google Drive OAuth2 credentials (`client_secret`, `refresh_token`), `OTP_HMAC_SECRET`, `UPLOAD_INTENT_SECRET`, SMTP/Email API keys | Server-only. Excluded from all API DTOs, client bundles, error stack traces, logs, and `audit_logs` (`NFR-SEC-05`, `03` Sec 6.5).     |
 | **Restricted Operational PII**   | `student_id_number`, `university_email`, individual `attendance_records`, `audit_logs.ip_address`, `masterlist_imports.report_summary`                                                      | Visible only to the data subject (`self`) or authorized active Officers/Executives/Super Admins on a strict need-to-know basis. |
 | **Internal Organizational Data** | Draft/pending proposals, review notes, committee rosters, tasks, `documents` metadata & Drive URLs, `meetings`, `OFFICERS_ONLY` announcements                                               | Strictly denied to `MEMBER` accounts (`FR-MEM-05`).                                                                             |
 | **Member-Visible Data**          | `PUBLISHED` / `COMPLETED` event calendar entries (`public_summary`, schedule, venue), `ALL_MEMBERS` published announcements                                                                 | Read-only for authenticated `ACTIVE` `MEMBER` accounts.                                                                         |
@@ -409,7 +411,12 @@ Every high-impact mutation writes an immutable `audit_logs` record inside the sa
  |
 
 * **Database-Level Immutability:** The application database role holds `INSERT` and `SELECT` privileges on `audit_logs`, with `UPDATE` and `DELETE` revoked.
-* **Credential Redaction:** A centralized audit serializer strips any keys matching `/password|token|secret|hash|cookie/i` prior to storing `before_state` or `after_state`.
+### 8.6 Web Push Security, SSRF Allowlist & Privacy
+
+* **Strict SSRF Endpoint Allowlist:** `POST /api/notifications/subscriptions` requires `https://`, rejects IP literals, userinfo, non-443 ports, empty paths, and length `> 2048`, and accepts only `fcm.googleapis.com`, `updates.push.services.mozilla.com`, `web.push.apple.com`, `*.push.apple.com`, `*.notify.windows.com`, and `*.push.samsungosp.com`.
+* **Key & Payload Hygiene:** `p256dh` must decode to 65 bytes and `auth` to 16 bytes (base64url). API status responses expose only `sha256(endpoint)` (`endpointHash`) and non-PII `device_label`; push payloads contain plain-text summaries and relative `action_url` (`^/([^/\\]|$)`) only.
+* **TTL & Pruning:** Broadcast notifications (`ANNOUNCEMENT_PUBLISHED`, `EVENT_PUBLISHED`) use 7-day TTL (`604800`s); workflow notifications (`PROPOSAL_*`, `TASK_*`) use 3-day TTL (`259200`s). Dispatches run post-commit with concurrency `<= 15` and `5000`ms timeout, immediately deleting `404`/`410 Gone` subscriptions and pruning subscriptions at `>= 5` consecutive failures. Logs emit aggregate counts only.
+* **Credential Redaction:** A centralized audit serializer strips any keys matching `/password|token|secret|hash|cookie|p256dh|vapid|private_?key|endpoint/i` prior to storing `before_state` or `after_state` (preserving `authoredBy`).
 
 
 

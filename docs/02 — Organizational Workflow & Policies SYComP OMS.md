@@ -40,6 +40,10 @@ This document defines how the Society of Young Computer Professionals (SYComP) o
 * Uploaded files are stored directly in Google Drive via the Google Drive API and indexed in SYComP OMS.
 * Folder routing follows a hierarchical path (`Academic Term > Document Type > Event / General`), implemented through an isolated, easily configurable classification strategy/resolver in the backend so routing rules can be extended without refactoring core upload logic.
 
+### Policy 6: In-App Notifications & Opt-In Web Push
+* Operational notices (published announcements, published events, proposal submissions/reviews, and task assignments/updates) are persisted as per-user in-app notifications and optionally delivered via browser Web Push once a user explicitly opts in per device.
+* Transactional email is reserved strictly for Auth OTP verification and password reset flows.
+
 ---
 
 ## 4. Operational Workflows
@@ -139,7 +143,7 @@ Note: Document types are stored dynamically (not locked to a rigid database enum
 2. **First-Time Member Login & Email Binding:**
     - Student logs in immediately using `Student ID` and `lastname + ID`.
     - Dashboard prompts the student to bind their **University Email** and update their password.
-    - Once bound and verified via email OTP/code, the university email enables self-service **Forgot Password** recovery and announcement notifications.
+    - Once bound and verified via email OTP/code, the university email enables self-service **Forgot Password** recovery (transactional email is scoped strictly to Auth OTPs; announcements and workflow alerts use in-app notifications and opt-in PWA Web Push).
 3. **Officer Term Rollover:**
     - At the end of an academic term, the `Super Admin` closes the outgoing `Academic Term` (archiving outgoing officer appointments as historical records), opens the new `Academic Term`, creates new officer appointments, and updates system tiers (`Executive`, `Officer`, `Member`) accordingly.
 

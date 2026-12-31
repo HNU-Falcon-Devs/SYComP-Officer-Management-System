@@ -84,6 +84,29 @@
 
 ---
 
+## Phase 1.5 — In-App Notifications & Opt-In PWA Web Push
+
+### Phase 1: Locked Shared Core `[Core — @itsMarchus]` · `chore/core-pwa-notifications`
+
+- [x] Install `web-push` and `@types/web-push`
+- [x] Expand schema from 21 to 23 tables (`notifications`, `push_subscriptions`) with enums, `action_url` CHECK, partial indexes, and PostgREST RLS lockdown (`drizzle/0003_*`)
+- [x] Add optional all-or-none `VAPID_*` env validation (`src/config/env.ts`, `.env.example`), self-service permissions (`notification:self:view`, `notification:self:manage`), API route registry, and audit redaction (`p256dh|vapid|private_?key|endpoint`)
+- [x] Implement `src/lib/notifications/` (`types.ts`, `validation.ts`, `recipients.ts`, `service.ts`, `subscriptions.ts`, `push.ts`) with SSRF endpoint allowlist, deduplicated chunked inserts, 10-device cap, role-downgrade isolation, and post-commit `after()` dispatch
+- [x] Implement `/api/notifications`, `/api/notifications/read`, and `/api/notifications/subscriptions` (`GET`/`POST`/`DELETE`) with `authorize()`, `Cache-Control: no-store`, CSRF `assertSameOrigin()`, and DB rate limiting
+- [x] Update `AGENTS.md`, `.github/CODEOWNERS`, `PLAN.md`, and `docs/00`–`docs/06` for 23 tables, Web Push architecture, and Auth-OTP-only email scope
+
+### Phase 2A: Lifecycle Cleanup Hooks `[Track A — @itsMarchus]` · `feat/a-notifications-cleanup`
+
+- [ ] Invoke `deleteAllUserPushSubscriptions(tx, userId)` on account disable/review hold, role downgrade, and logout/reset lifecycle paths as appropriate
+
+### Phase 2B: UI, Service Worker & Domain Triggers `[Track B — @Syris-EkzD]` · `feat/b-notifications-ui`
+
+- [ ] Wire `push` / `notificationclick` handlers in `src/app/sw.ts` (safe relative `actionUrl` navigation only)
+- [ ] Add notification bell/inbox popover in Shell A & Shell B and opt-in device push toggle in `/portal/account` & `/account`
+- [ ] Emit `createNotificationsInTx()` + post-commit `schedulePushDispatch()` from announcement, event, proposal, and task mutations
+
+---
+
 ## Phase 2 — Integration, QA & Launch (Joint)
 
 ### M5: Integration, Free-Tier Ops & Handover `[Joint — @itsMarchus + @Syris-EkzD]` · `chore/release-v1`

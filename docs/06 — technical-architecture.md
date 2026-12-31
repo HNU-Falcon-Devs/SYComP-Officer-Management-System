@@ -41,7 +41,8 @@ SYComP OMS is architected as a **modular monolith** deployed on **$0 free-tier c
 |**Database & ORM**|**Supabase PostgreSQL 15+** + **Drizzle ORM** (`drizzle-orm`, `drizzle-kit`, `postgres`)|SQL-first type safety, atomic multi-table transactions, native partial unique indexes, and deterministic migrations.|
 |**Auth & Password Hashing**|**Custom DB Sessions** (`user_sessions`) + Node.js **`crypto.scrypt`**|Native `student_id_number` login, zero-rate-limit bulk masterlist provisioning, instant revocation on `DISABLED`/`NEEDS_REVIEW`, and zero native-addon build risk on Vercel.|
 |**Cloud File Storage**|**Google Drive API v3** (`googleapis` or lightweight `fetch` OAuth2 client)|Direct-to-Drive resumable uploads using SYComP's Google account OAuth2 Refresh Token and modular `resolveDriveFolderPath`.|
-|**Transactional Email**|**Swappable `EmailProvider` Adapter** (**Resend** primary + **Nodemailer SMTP** fallback)|Sends 6-digit OTP verification and password reset emails at $0 cost with or without a verified custom DNS domain.|
+|**Transactional Email**|**Swappable `EmailProvider` Adapter** (**Resend** primary + **Nodemailer SMTP** fallback)|Auth OTPs only (`/api/auth/email/request-otp`, `/api/auth/password/reset-request`): 6-digit OTP verification and password reset emails at $0 cost.|
+|**Notifications & Web Push**|**In-App Inbox (`notifications`) + `web-push` (VAPID)**|Authoritative per-user inbox written in-transaction plus optional post-commit PWA Web Push delivery with no-op fallback when `VAPID_*` env vars are omitted.|
 |**PWA Packaging**|Next.js `app/manifest.ts` + **Serwist** (`@serwist/next`)|Standalone home-screen installability, static app-shell caching, and clean offline detection without unsafe offline attendance queuing.|
 |**Toast & Feedback**|**`sonner`**|Clean, accessible mobile/desktop notification stack compatible with Shadcn/ui.|
 
@@ -69,7 +70,7 @@ flowchart TB
     end
 
     subgraph External["External Services ($0 Free Tiers)"]
-        SupaDB[("Supabase PostgreSQL\n(Supavisor Pooler • 21 Tables\nRLS Locked for PostgREST)")]
+        SupaDB[("Supabase PostgreSQL\n(Supavisor Pooler • 23 Tables\nRLS Locked for PostgREST)")]
         GDrive["Google Drive API v3\n(SYComP Account • OAuth2 Refresh Token\n15 GB My Drive)"]
         EmailSvc["Resend API / Gmail SMTP"]
     end
@@ -142,6 +143,7 @@ sycomp-oms/
 │   │   │   ├── attendance.ts            # attendance_checkpoints, attendance_records
 │   │   │   ├── documents.ts             # document_types, drive_folder_cache, documents
 │   │   │   ├── governance.ts            # announcements, audit_logs, rate_limit_buckets
+│   │   │   ├── notifications.ts         # notifications, push_subscriptions
 │   │   │   └── index.ts
 │   │   └── seed.ts                      # Initial Super Admin, default document_types, dev seed
 │   ├── lib/
@@ -154,9 +156,16 @@ sycomp-oms/
 │   │   │   ├── client.ts                # OAuth2 token refresh, folder ensure, resumable init/finalize
 │   │   │   └── permissions.ts           # Configurable DRIVE_SHARE_MODE (domain | unlisted)
 │   │   ├── email/
-│   │   │   ├── adapter.ts               # EmailProvider interface + runtime factory
+│   │   │   ├── adapter.ts               # EmailProvider interface + runtime factory (Auth OTPs only)
 │   │   │   ├── resend.provider.ts       # Resend implementation
 │   │   │   └── smtp.provider.ts         # Nodemailer Gmail/SMTP fallback implementation
+│   │   ├── notifications/
+│   │   │   ├── types.ts                 # Shared notification & push DTOs
+│   │   │   ├── validation.ts            # SSRF allowlist, key byte checks, cursor & Zod schemas
+│   │   │   ├── recipients.ts            # Active/role eligibility & shell-aware actionUrl
+│   │   │   ├── service.ts               # Chunked deduped tx writer, cursor feed, mark-read
+│   │   │   ├── subscriptions.ts         # Endpoint re-bind upsert, 10-device cap, hashed DTOs
+│   │   │   └── push.ts                  # Post-commit web-push dispatcher & after() scheduler
 │   │   ├── security/
 │   │   │   ├── sanitize.ts              # Server-side rich-text HTML allowlist sanitizer
 │   │   │   ├── rate-limit.ts            # Postgres-backed sliding/fixed window rate limiter
@@ -187,7 +196,7 @@ Because Vercel spawns ephemeral serverless instances, database connections must 
 
 ### 6.2 Infrastructure Table Extensions to `03 — Domain Model`
 
-To support custom server-side sessions and $0 serverless rate limiting without adding Redis, two lightweight infrastructure tables join the 19 core domain entities defined in `03` (total **21 PostgreSQL tables**):
+To support custom server-side sessions, $0 serverless rate limiting, and in-app/PWA Web Push notifications without adding Redis, four lightweight infrastructure tables join the 19 core domain entities defined in `03` (total **23 PostgreSQL tables**):
 
   
 
@@ -202,6 +211,8 @@ To support custom server-side sessions and $0 serverless rate limiting without a
     - `key` (`VARCHAR(160)` PK, e.g., `login:ip:1.2.3.4`, `login:id:2024-01234`, `otp:user:<uuid>`), `count` (`INTEGER`), `window_expires_at` (`TIMESTAMPTZ`), `updated_at` (`TIMESTAMPTZ`).
         
     - Updated atomically via `INSERT ... ON CONFLICT (key) DO UPDATE`, delivering reliable distributed rate limiting across Vercel functions at $0 cost.
+3. **`notifications` (Table 22 — Notification Inbox):** Authoritative per-user inbox with `action_url` relative-path `CHECK`, partial unread index, and partial `(user_id, dedupe_key)` unique index.
+4. **`push_subscriptions` (Table 23 — Opt-In Web Push Devices):** Ephemeral per-device push credentials (`endpoint` UNIQUE, `p256dh_key`, `auth_secret`, `failure_count`), capped at 10 active devices per user and hard-deleted on opt-out/cleanup/expiry.
         
 
 ### 6.3 PostgreSQL Hardening on Supabase
@@ -356,9 +367,9 @@ sequenceDiagram
         - `unlisted` _(zero-code fallback if consumer Google account restricts domain sharing)_: Grants `{ type: "anyone", role: "reader", allowFileDiscovery: false }` while continuing to restrict `web_view_link` visibility strictly to authenticated `OFFICER`+ endpoints (`FR-MEM-05`).
             
 
-### 8.2 Swappable Transactional Email Adapter (`src/lib/email/`)
+### 8.2 Swappable Transactional Email Adapter (`src/lib/email/` — Auth OTPs Only)
 
-Decouples OTP delivery from any single vendor so SYComP can launch at $0 with Resend (verified domain) or fall back to SYComP's Gmail SMTP App Password with a single environment variable switch (`EMAIL_PROVIDER=resend | smtp`):
+Strictly scoped to authentication OTP delivery (`/api/auth/email/request-otp` and `/api/auth/password/reset-request`); never used for announcements or workflow notifications. Decouples OTP delivery from any single vendor so SYComP can launch at $0 with Resend (verified domain) or fall back to SYComP's Gmail SMTP App Password with a single environment variable switch (`EMAIL_PROVIDER=resend | smtp`):
 
   
 
@@ -382,6 +393,12 @@ export interface EmailProvider {
 - **`SmtpEmailProvider` (`EMAIL_PROVIDER=smtp`):** Uses `nodemailer` over TLS (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `EMAIL_FROM`) for zero-domain deployment via SYComP's org Gmail App Password.
     
 - **Strict Domain Pre-Check:** Before invoking `emailProvider.send()`, the service asserts `to.toLowerCase().endsWith("@" + env.UNIVERSITY_EMAIL_DOMAIN)`.
+
+### 8.3 In-App Notifications & Opt-In PWA Web Push (`src/lib/notifications/`)
+
+- **Authoritative Write Path:** Triggering domain transactions call `createNotificationsInTx(tx, input)` (chunked 200-row inserts with `ON CONFLICT (user_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING`) and return a `PendingPushBatch`.
+- **Post-Commit Push Dispatch:** After the DB transaction commits, `schedulePushDispatch(db, batch)` schedules `dispatchPushBatch()` via Next.js `after()` (with safe fallback outside request scopes). It re-verifies `users.account_status = 'ACTIVE'` and live role visibility, enforces concurrency `<= 15` and `5000`ms per-request timeout, applies TTL `604800`s (announcements/events) or `259200`s (proposals/tasks), immediately prunes `404`/`410 Gone`, increments/prunes transient failures at `>= 5`, and logs aggregate counts only.
+- **No-Op Fallback:** When `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` are all omitted, Web Push operates in disabled no-op mode while In-App Notifications remain active.
     
 
 ## 9. Core API Contract & Endpoint Architecture
@@ -407,6 +424,8 @@ All mutations validate request bodies with `zod`, return consistent JSON envelop
 |**Meetings**|`/api/meetings/*`|`GET`/`POST`/`PATCH`|Isolated namespace; hard `403` for `MEMBER`; Executive scheduling + minutes attachment.|
 |**Documents**|`/api/documents/upload-init`, `/upload-finalize`, `/external`|`POST`|3-phase resumable Google Drive upload or validated Drive URL registration.|
 |**Portal**|`/api/portal/summary`, `/calendar`, `/attendance`, `/announcements`|`GET`|Strict `MEMBER` read-only DTO projections filtered by `session.user_id` and `PUBLISHED` status.|
+|**Notifications**|`/api/notifications`, `/api/notifications/read`|`GET`/`PATCH`|Self-scoped cursor feed (`filter=all\|unread`) + live role visibility filter and single/all mark-read.|
+|**Push Devices**|`/api/notifications/subscriptions`|`GET`/`POST`/`DELETE`|Runtime `vapidPublicKey` + hashed device summary; SSRF-checked opt-in registration (`503 PUSH_NOT_CONFIGURED` when unset) and self-scoped removal.|
 |**Admin**|`/api/admin/masterlist/preview` & `/commit`|`POST`|`SUPER_ADMIN` CSV/XLSX validation preview and batched transactional import.|
 |**Admin**|`/api/admin/terms/*`, `/users/[id]/status`, `/audit-logs`|`GET`/`POST`/`PATCH`|Term rollover, officer appointments, soft-disabling, and audit ledger queries.|
 
@@ -475,7 +494,8 @@ Validated at build/startup using `zod` so misconfigurations fail fast:
     
 - **Google Drive:** `GOOGLE_DRIVE_CLIENT_ID`, `GOOGLE_DRIVE_CLIENT_SECRET`, `GOOGLE_DRIVE_REFRESH_TOKEN`, `GOOGLE_DRIVE_ROOT_FOLDER_ID`, `DRIVE_SHARE_MODE` (`domain` | `unlisted`), `MAX_UPLOAD_SIZE_BYTES` (`15728640`)
     
-- **Email Adapter:** `EMAIL_PROVIDER` (`resend` | `smtp`), `EMAIL_FROM`, `RESEND_API_KEY` _(if resend)_, `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` _(if smtp)_
+- **Email Adapter (Auth OTPs only):** `EMAIL_PROVIDER` (`resend` | `smtp`), `EMAIL_FROM`, `RESEND_API_KEY` _(if resend)_, `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` _(if smtp)_
+- **Web Push (Optional, all-or-none):** `VAPID_PUBLIC_KEY` (65-byte base64url), `VAPID_PRIVATE_KEY` (32-byte base64url), `VAPID_SUBJECT` (`mailto:` or `https://`). Generate a keypair via `npx web-push generate-vapid-keys`; omit all three to run Web Push in no-op mode.
     
 
 ### 11.3 CI/CD Pipeline (GitHub Actions + Vercel)

@@ -116,3 +116,17 @@ export const announcementStatusEnum = pgEnum("announcement_status", [
     "PUBLISHED",
     "ARCHIVED",
 ]);
+
+export const notificationCategoryEnum = pgEnum("notification_category", [
+    "ANNOUNCEMENT_PUBLISHED",
+    "EVENT_PUBLISHED",
+    "PROPOSAL_SUBMITTED",
+    "PROPOSAL_REVIEWED",
+    "TASK_ASSIGNED",
+    "TASK_UPDATED",
+]);
+
+export const notificationVisibilityEnum = pgEnum("notification_visibility", [
+    "ALL_MEMBERS",
+    "OFFICERS_ONLY",
+]);

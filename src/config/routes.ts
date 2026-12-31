@@ -56,6 +56,11 @@ export const ROUTES = {
         tasks: "/api/tasks",
         documents: "/api/documents",
         announcements: "/api/announcements",
+        notifications: {
+            root: "/api/notifications",
+            read: "/api/notifications/read",
+            subscriptions: "/api/notifications/subscriptions",
+        },
         admin: "/api/admin",
         adminTerms: "/api/admin/terms",
         adminMasterlist: "/api/admin/masterlist",

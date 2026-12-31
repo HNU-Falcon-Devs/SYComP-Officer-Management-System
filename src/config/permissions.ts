@@ -49,7 +49,10 @@ export type Permission =
     | "announcement:public:view"
     | "announcement:officers:view"
     | "audit_log:view"
-    | "system_settings:view";
+    | "system_settings:view"
+    // Notifications
+    | "notification:self:view"
+    | "notification:self:manage";
 
 export interface PermissionRule {
     nativeRoles: readonly SystemRole[];
@@ -132,4 +135,12 @@ export const PERMISSIONS: Record<Permission, PermissionRule> = {
     "announcement:officers:view": OFFICER_PLUS_VIEW,
     "audit_log:view": { nativeRoles: ["SUPER_ADMIN", "EXECUTIVE"], allowBreakGlass: false, isMutation: false },
     "system_settings:view": { nativeRoles: ["SUPER_ADMIN"], allowBreakGlass: false, isMutation: false },
+
+    // 4.5 Notifications (Self-Service)
+    "notification:self:view": ALL_ACTIVE_SELF_OR_PUBLIC_VIEW,
+    "notification:self:manage": {
+        nativeRoles: ["SUPER_ADMIN", "EXECUTIVE", "OFFICER", "MEMBER"],
+        allowBreakGlass: false,
+        isMutation: true,
+    },
 };
