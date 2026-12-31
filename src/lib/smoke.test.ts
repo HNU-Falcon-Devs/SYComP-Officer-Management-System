@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseEnv } from "@/config/env";
-import { resolveSeedAdminPassword } from "@/db/seed";
+import { resolveSeedAdminPassword, shouldSeedDemoAccounts } from "@/db/seed";
 import { normalizeDefaultPassword } from "@/lib/auth/password";
 import { cn } from "@/lib/utils";
 
@@ -59,6 +59,36 @@ describe("M0/M1 harness & env smoke test", () => {
         expect(resolveSeedAdminPassword({ NODE_ENV: "development" })).toBe(
             normalizeDefaultPassword("Adviser", "ADMIN-0001"),
         );
+    });
+
+    it("validates raw GOOGLE_DRIVE_ROOT_FOLDER_ID and gates demo account seeding", () => {
+        expect(
+            parseEnv({ ...baseEnv, GOOGLE_DRIVE_ROOT_FOLDER_ID: "root" }).GOOGLE_DRIVE_ROOT_FOLDER_ID,
+        ).toBe("root");
+        expect(
+            parseEnv({ ...baseEnv, GOOGLE_DRIVE_ROOT_FOLDER_ID: "1AbCdEfGhIjK_987654321" })
+                .GOOGLE_DRIVE_ROOT_FOLDER_ID,
+        ).toBe("1AbCdEfGhIjK_987654321");
+        expect(() =>
+            parseEnv({
+                ...baseEnv,
+                GOOGLE_DRIVE_ROOT_FOLDER_ID: "https://drive.google.com/drive/folders/1AbCdEfGhIjK",
+            }),
+        ).toThrowError(/GOOGLE_DRIVE_ROOT_FOLDER_ID/);
+        expect(() =>
+            parseEnv({
+                ...baseEnv,
+                GOOGLE_DRIVE_ROOT_FOLDER_ID: "1AbCdEfGhIjK?usp=sharing",
+            }),
+        ).toThrowError(/GOOGLE_DRIVE_ROOT_FOLDER_ID/);
+
+        expect(shouldSeedDemoAccounts({ NODE_ENV: "development" })).toBe(false);
+        expect(
+            shouldSeedDemoAccounts({ NODE_ENV: "production", SEED_INCLUDE_DEMO: "true" }),
+        ).toBe(false);
+        expect(
+            shouldSeedDemoAccounts({ NODE_ENV: "development", SEED_INCLUDE_DEMO: "true" }),
+        ).toBe(true);
     });
 
     it("fails fast on missing or invalid environment variables without leaking secret values", () => {

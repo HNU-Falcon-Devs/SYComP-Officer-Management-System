@@ -27,6 +27,7 @@ const optionalNonEmptyString = z.preprocess(
 
 const BASE64URL_UNPADDED_RE = /^[A-Za-z0-9_-]+$/;
 const MAILTO_SUBJECT_RE = /^mailto:[^\s@]+@[^\s@]+\.[^\s@]+$/i;
+const DRIVE_FOLDER_ID_RE = /^(?:root|[A-Za-z0-9_-]{8,128})$/;
 
 function isValidBase64UrlByteLength(value: string, expectedBytes: number): boolean {
     if (!BASE64URL_UNPADDED_RE.test(value)) {
@@ -142,7 +143,14 @@ export const envSchema = z
         GOOGLE_DRIVE_CLIENT_ID: z.string().trim().min(1, "Required"),
         GOOGLE_DRIVE_CLIENT_SECRET: z.string().trim().min(1, "Required"),
         GOOGLE_DRIVE_REFRESH_TOKEN: z.string().trim().min(1, "Required"),
-        GOOGLE_DRIVE_ROOT_FOLDER_ID: z.string().trim().min(1, "Required"),
+        GOOGLE_DRIVE_ROOT_FOLDER_ID: z
+            .string()
+            .trim()
+            .min(1, "Required")
+            .regex(
+                DRIVE_FOLDER_ID_RE,
+                "Must be a raw Google Drive folder ID (not a full URL or query string)",
+            ),
         DRIVE_SHARE_MODE: z.enum(["domain", "unlisted"]).default("domain"),
         MAX_UPLOAD_SIZE_BYTES: z.coerce.number().int().positive().default(15_728_640),
 

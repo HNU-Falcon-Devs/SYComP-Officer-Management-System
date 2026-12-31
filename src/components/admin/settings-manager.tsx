@@ -580,12 +580,38 @@ export function SettingsManager({
                                     {systemSettings.runtime.appUrl}
                                 </dd>
                             </div>
-                            <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3">
-                                <dt className="text-muted-foreground">Email Provider &amp; Sender</dt>
-                                <dd className="font-mono text-xs font-medium">
-                                    {systemSettings.runtime.emailProvider} &middot;{" "}
-                                    {systemSettings.runtime.emailFrom}
-                                </dd>
+                            <div className="flex flex-col gap-1.5 px-5 py-3">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <dt className="text-muted-foreground">
+                                        Email Provider &amp; Sender
+                                    </dt>
+                                    <dd className="flex flex-wrap items-center gap-2 font-mono text-xs font-medium">
+                                        <span>
+                                            {systemSettings.runtime.emailProvider} &middot;{" "}
+                                            {systemSettings.runtime.emailFrom}
+                                        </span>
+                                        {systemSettings.runtime.emailSenderSandbox ? (
+                                            <Badge variant="warning">
+                                                <AlertTriangle
+                                                    className="size-3.5"
+                                                    strokeWidth={1.75}
+                                                    aria-hidden="true"
+                                                />
+                                                Sandbox Sender
+                                            </Badge>
+                                        ) : null}
+                                    </dd>
+                                </div>
+                                {systemSettings.runtime.emailSenderSandbox ? (
+                                    <p className="text-xs text-muted-foreground">
+                                        Resend sandbox senders only deliver to the Resend account
+                                        owner. Verify a production domain and update{" "}
+                                        <span className="font-mono text-foreground">
+                                            EMAIL_FROM
+                                        </span>
+                                        .
+                                    </p>
+                                ) : null}
                             </div>
                             <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3">
                                 <dt className="text-muted-foreground">Drive Share Mode</dt>

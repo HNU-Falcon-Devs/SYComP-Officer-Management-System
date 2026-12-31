@@ -2,6 +2,15 @@ import { z } from "zod";
 
 const DRIVE_SEGMENT_FORBIDDEN = /[\\/:*?"<>|\x00-\x1f\x7f]/;
 const SLUG_REGEX = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const PLACEHOLDER_CONFIG_RE = /^(?:your-|placeholder|replace-with|mock-)/i;
+const DRIVE_FOLDER_ID_RE = /^(?:root|[A-Za-z0-9_-]{8,128})$/;
+
+export function isResendSandboxSender(
+    emailProvider: "console" | "resend" | "smtp",
+    emailFrom: string,
+): boolean {
+    return emailProvider === "resend" && /(?:@|\.)resend\.dev\b/i.test(emailFrom);
+}
 
 export function slugifyDocumentTypeName(name: string): string {
     return name
@@ -111,6 +120,7 @@ export interface SystemSettingsSummary {
         universityEmailDomain: string | null;
         emailProvider: "console" | "resend" | "smtp";
         emailFrom: string;
+        emailSenderSandbox: boolean;
         driveShareMode: "domain" | "unlisted";
         maxUploadSizeBytes: number;
     };
@@ -143,12 +153,18 @@ export function buildSystemSettingsSummary(
     const maxUploadSizeBytes =
         Number.isFinite(parsedBytes) && parsedBytes > 0 ? Math.trunc(parsedBytes) : 15_728_640;
 
+    const driveClientId = nonEmpty(source.GOOGLE_DRIVE_CLIENT_ID);
+    const driveClientSecret = nonEmpty(source.GOOGLE_DRIVE_CLIENT_SECRET);
+    const driveRefreshToken = nonEmpty(source.GOOGLE_DRIVE_REFRESH_TOKEN);
+    const driveRootFolderId = nonEmpty(source.GOOGLE_DRIVE_ROOT_FOLDER_ID);
+    const driveValues = [driveClientId, driveClientSecret, driveRefreshToken, driveRootFolderId];
     const driveConfigured = Boolean(
-        nonEmpty(source.GOOGLE_DRIVE_CLIENT_ID) &&
-            nonEmpty(source.GOOGLE_DRIVE_CLIENT_SECRET) &&
-            nonEmpty(source.GOOGLE_DRIVE_REFRESH_TOKEN) &&
-            nonEmpty(source.GOOGLE_DRIVE_ROOT_FOLDER_ID),
+        driveValues.every((v) => v && !PLACEHOLDER_CONFIG_RE.test(v)) &&
+            driveRootFolderId &&
+            DRIVE_FOLDER_ID_RE.test(driveRootFolderId),
     );
+
+    const emailFrom = nonEmpty(source.EMAIL_FROM) ?? "SYComP OMS <no-reply@sycomp.local>";
 
     const emailTransportConfigured =
         emailProvider === "console"
@@ -170,7 +186,8 @@ export function buildSystemSettingsSummary(
             appUrl: nonEmpty(source.APP_URL) ?? "http://localhost:3000",
             universityEmailDomain: nonEmpty(source.UNIVERSITY_EMAIL_DOMAIN)?.toLowerCase() ?? null,
             emailProvider,
-            emailFrom: nonEmpty(source.EMAIL_FROM) ?? "SYComP OMS <no-reply@sycomp.local>",
+            emailFrom,
+            emailSenderSandbox: isResendSandboxSender(emailProvider, emailFrom),
             driveShareMode,
             maxUploadSizeBytes,
         },

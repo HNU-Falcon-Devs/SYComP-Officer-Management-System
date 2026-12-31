@@ -1174,7 +1174,21 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
                 await migrate(verifyConn.db, { migrationsFolder: "./drizzle" });
 
                 await seedDatabase(dbUrl);
-                await seedDatabase(dbUrl);
+
+                const defaultUsers = await verifyConn.db.select().from(users);
+                const defaultTerms = await verifyConn.db.select().from(academicTerms);
+                const defaultDocTypes = await verifyConn.db.select().from(documentTypes);
+                const defaultAppointments = await verifyConn.db.select().from(officerAppointments);
+
+                expect(defaultUsers).toHaveLength(1);
+                expect(defaultUsers[0]?.studentIdNumber).toBe("ADMIN-0001");
+                expect(defaultTerms).toHaveLength(1);
+                expect(defaultTerms[0]).toMatchObject({ code: "AY2026-2027-S1", status: "ACTIVE" });
+                expect(defaultDocTypes).toHaveLength(4);
+                expect(defaultAppointments).toHaveLength(0);
+
+                await seedDatabase(dbUrl, { includeDemo: true });
+                await seedDatabase(dbUrl, { includeDemo: true });
 
                 const allUsers = await verifyConn.db.select().from(users);
                 const allTerms = await verifyConn.db.select().from(academicTerms);
