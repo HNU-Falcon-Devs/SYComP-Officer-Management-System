@@ -147,20 +147,19 @@ export async function POST(request: Request) {
                         .returning({ id: users.id });
 
                     const flaggedUserIds = flaggedRows.map((row) => row.id);
-                    for (let i = 0; i < flaggedUserIds.length; i += INSERT_CHUNK_SIZE) {
-                        const chunk = flaggedUserIds.slice(i, i + INSERT_CHUNK_SIZE);
+                    if (flaggedUserIds.length > 0) {
                         await tx
                             .update(userSessions)
                             .set({ revokedAt: now })
                             .where(
                                 and(
-                                    inArray(userSessions.userId, chunk),
+                                    inArray(userSessions.userId, flaggedUserIds),
                                     isNull(userSessions.revokedAt),
                                 ),
                             );
                         await tx
                             .delete(pushSubscriptions)
-                            .where(inArray(pushSubscriptions.userId, chunk));
+                            .where(inArray(pushSubscriptions.userId, flaggedUserIds));
                     }
                 }
 

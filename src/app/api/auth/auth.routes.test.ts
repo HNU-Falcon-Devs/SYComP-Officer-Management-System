@@ -815,5 +815,28 @@ describe.skipIf(!directUrl)("M2 auth route handlers integration (local Supabase)
         );
         expect(replayLogout.status).toBe(200);
         expect(await listUserEndpoints(userA.user.id)).toEqual([deviceC]);
+
+        // Expired (unrevoked) session must not delete a push subscription
+        const sExpired = await createSession(conn.db, {
+            userId: userA.user.id,
+            roleTierSnapshot: "MEMBER",
+        });
+        await conn.db
+            .update(userSessions)
+            .set({ expiresAt: new Date(Date.now() - 60_000) })
+            .where(eq(userSessions.id, sExpired.sessionId));
+
+        cookieJar.value = sExpired.token;
+        const expiredLogout = await logoutPost(
+            makePostRequest("/api/auth/logout", { pushEndpoint: deviceC }),
+        );
+        expect(expiredLogout.status).toBe(200);
+        expect(await expiredLogout.json()).toMatchObject({ data: { loggedOut: true } });
+        const [expiredRow] = await conn.db
+            .select({ revokedAt: userSessions.revokedAt })
+            .from(userSessions)
+            .where(eq(userSessions.id, sExpired.sessionId));
+        expect(expiredRow.revokedAt).not.toBeNull();
+        expect(await listUserEndpoints(userA.user.id)).toEqual([deviceC]);
     });
 });

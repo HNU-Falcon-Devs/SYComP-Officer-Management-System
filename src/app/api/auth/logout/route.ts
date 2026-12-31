@@ -1,4 +1,4 @@
-import { and, eq, gt, isNull } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { cookies } from "next/headers";
 import { getDb } from "@/db";
 import { userSessions } from "@/db/schema";
@@ -27,31 +27,34 @@ export async function POST(request: Request) {
         const rawToken = cookieStore.get(SESSION_COOKIE_NAME)?.value;
         if (rawToken) {
             const db = getDb();
-            const now = new Date();
-            const tokenHash = hashSessionToken(rawToken);
-            await db.transaction(async (tx) => {
-                // Skip idle-timeout check so shared-PC sign-out still removes this device's push endpoint.
-                const [sessionRow] = await tx
-                    .select({ userId: userSessions.userId })
-                    .from(userSessions)
-                    .where(
-                        and(
-                            eq(userSessions.tokenHash, tokenHash),
-                            isNull(userSessions.revokedAt),
-                            gt(userSessions.expiresAt, now),
-                        ),
-                    )
-                    .for("update")
-                    .limit(1);
+            if (!validPushEndpoint) {
+                await revokeSessionByToken(db, rawToken);
+            } else {
+                const now = new Date();
+                const tokenHash = hashSessionToken(rawToken);
+                await db.transaction(async (tx) => {
+                    // Skip idle-timeout check so shared-PC sign-out still removes this device's push endpoint.
+                    const [revoked] = await tx
+                        .update(userSessions)
+                        .set({ revokedAt: now })
+                        .where(
+                            and(
+                                eq(userSessions.tokenHash, tokenHash),
+                                isNull(userSessions.revokedAt),
+                            ),
+                        )
+                        .returning({
+                            userId: userSessions.userId,
+                            expiresAt: userSessions.expiresAt,
+                        });
 
-                await revokeSessionByToken(tx, rawToken, now);
-
-                if (sessionRow && validPushEndpoint) {
-                    await deleteUserPushSubscription(tx, sessionRow.userId, {
-                        endpoint: validPushEndpoint,
-                    });
-                }
-            });
+                    if (revoked && revoked.expiresAt > now) {
+                        await deleteUserPushSubscription(tx, revoked.userId, {
+                            endpoint: validPushEndpoint,
+                        });
+                    }
+                });
+            }
         }
 
         const response = apiJson({ loggedOut: true });
