@@ -18,6 +18,7 @@ import {
     decodeNotificationCursor,
     encodeNotificationCursor,
     htmlToPlainTextSummary,
+    normalizePlainTextSummary,
     sanitizeActionUrl,
 } from "./validation";
 
@@ -30,18 +31,17 @@ export class NotificationNotFoundError extends Error {
     }
 }
 
-export interface CreateNotificationsInput {
+export type CreateNotificationsInput = {
     academicTermId?: string | null;
     category: NotificationCategory;
     visibility: NotificationVisibility;
     title: string;
-    body: string;
     entityType: string;
     entityId: string;
     actorId?: string | null;
     dedupeKey?: string | null;
     recipients: readonly NotificationRecipientInput[];
-}
+} & ({ body: string; bodyHtml?: never } | { bodyHtml: string; body?: never });
 
 function toNotificationDto(row: typeof notifications.$inferSelect): NotificationDto {
     return {
@@ -74,8 +74,11 @@ export async function createNotificationsInTx(
         return { items: [] };
     }
 
-    const title = htmlToPlainTextSummary(input.title, 160) || input.category;
-    const body = htmlToPlainTextSummary(input.body, 320);
+    const title = normalizePlainTextSummary(input.title, 160) || input.category;
+    const body =
+        "bodyHtml" in input && input.bodyHtml !== undefined
+            ? htmlToPlainTextSummary(input.bodyHtml, 320)
+            : normalizePlainTextSummary(input.body, 320);
     const entityType = input.entityType.trim().slice(0, 60);
     const dedupeKey = input.dedupeKey?.trim().slice(0, 160) || null;
 

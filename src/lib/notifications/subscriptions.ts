@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { getVapidConfig, type VapidConfig } from "@/config/env";
-import type { Database, DbExecutor } from "@/db";
+import type { DbExecutor } from "@/db";
 import { pushSubscriptions } from "@/db/schema";
 import type {
     DeletePushSubscriptionSelector,
@@ -78,7 +78,7 @@ function toDeviceDto(row: {
 }
 
 export async function upsertPushSubscription(
-    db: Database | DbExecutor,
+    db: DbExecutor,
     actorId: string,
     input: RegisterPushSubscriptionInput,
     userAgent: string | null,
@@ -114,7 +114,8 @@ export async function upsertPushSubscription(
                     deviceLabel,
                     failureCount: 0,
                     lastFailureAt: null,
-                    // Clear previous owner's delivery timestamp when a shared device re-binds.
+                    // Reset previous owner's opt-in and delivery timestamps when a shared device re-binds.
+                    createdAt: sql`CASE WHEN ${pushSubscriptions.userId} = ${actorId} THEN ${pushSubscriptions.createdAt} ELSE ${now.toISOString()}::timestamptz END`,
                     lastSuccessAt: sql`CASE WHEN ${pushSubscriptions.userId} = ${actorId} THEN ${pushSubscriptions.lastSuccessAt} ELSE NULL END`,
                     updatedAt: now,
                 },
@@ -214,10 +215,5 @@ export async function deleteAllUserPushSubscriptions(
     tx: DbExecutor,
     userId: string,
 ): Promise<number> {
-    const deleted = await tx
-        .delete(pushSubscriptions)
-        .where(eq(pushSubscriptions.userId, userId))
-        .returning({ id: pushSubscriptions.id });
-
-    return deleted.length;
+    return (await deleteUserPushSubscription(tx, userId, { allDevices: true })).deletedCount;
 }

@@ -118,6 +118,17 @@ export function sanitizeActionUrl(url: string | null | undefined, fallback = "/"
     return isSafeRelativeActionUrl(trimmed) ? trimmed : safeFallback;
 }
 
+export function normalizePlainTextSummary(input: string, maxLength = 160): string {
+    const collapsed = input.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+
+    if (collapsed.length <= maxLength) {
+        return collapsed;
+    }
+    return maxLength >= 4
+        ? `${collapsed.slice(0, maxLength - 3).trimEnd()}...`
+        : collapsed.slice(0, maxLength);
+}
+
 export function htmlToPlainTextSummary(input: string, maxLength = 320): string {
     const blockSafe = sanitizeHtml(input, {
         allowedTags: [
@@ -143,14 +154,7 @@ export function htmlToPlainTextSummary(input: string, maxLength = 320): string {
         /&(nbsp|amp|lt|gt|quot|#39|#x27);/gi,
         (_, key: string) => HTML_ENTITIES[key.toLowerCase()] ?? "",
     );
-    const collapsed = decoded.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
-
-    if (collapsed.length <= maxLength) {
-        return collapsed;
-    }
-    return maxLength >= 4
-        ? `${collapsed.slice(0, maxLength - 3).trimEnd()}...`
-        : collapsed.slice(0, maxLength);
+    return normalizePlainTextSummary(decoded, maxLength);
 }
 
 const ISO_UTC_CURSOR_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/;
@@ -184,10 +188,14 @@ export function decodeNotificationCursor(
             return null;
         }
         const timestamp = Date.parse(parsed.t);
-        if (Number.isNaN(timestamp)) {
+        if (Number.isNaN(timestamp) || parsed.t.startsWith("0000-")) {
             return null;
         }
-        return { createdAt: new Date(timestamp), createdAtRaw: parsed.t, id: parsed.id };
+        const createdAt = new Date(timestamp);
+        if (createdAt.toISOString().slice(0, 19) !== parsed.t.slice(0, 19)) {
+            return null;
+        }
+        return { createdAt, createdAtRaw: parsed.t, id: parsed.id };
     } catch {
         return null;
     }

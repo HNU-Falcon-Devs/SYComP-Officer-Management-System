@@ -1,9 +1,9 @@
 import "server-only";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, sql } from "drizzle-orm";
 import { after } from "next/server";
 import { sendNotification as sendWebPushNotification } from "web-push";
 import { getVapidConfig, type VapidConfig } from "@/config/env";
-import type { DbExecutor } from "@/db";
+import type { Database } from "@/db";
 import { pushSubscriptions, users } from "@/db/schema";
 import { canRoleReadVisibility } from "./recipients";
 import type { NotificationCategory, PendingPushBatch, PushClientPayload } from "./types";
@@ -55,12 +55,6 @@ const defaultPushSender: PushSender = async (subscription, payloadJson, options)
         },
     });
 };
-
-let pushSenderOverride: PushSender | null = null;
-
-export function setPushSenderOverrideForTest(sender: PushSender | null): void {
-    pushSenderOverride = sender;
-}
 
 export function getPushTtlSeconds(category: NotificationCategory): number {
     if (category === "ANNOUNCEMENT_PUBLISHED" || category === "EVENT_PUBLISHED") {
@@ -122,7 +116,7 @@ export interface DispatchPushBatchOptions {
  * Logs aggregate counts only — never endpoints, subscription keys, or VAPID secrets.
  */
 export async function dispatchPushBatch(
-    db: DbExecutor,
+    db: Database,
     batch: PendingPushBatch,
     options: DispatchPushBatchOptions = {},
 ): Promise<PushDispatchSummary> {
@@ -219,54 +213,42 @@ export async function dispatchPushBatch(
         return emptySummary;
     }
 
-    const sender = options.sender ?? pushSenderOverride ?? defaultPushSender;
-    const results: PromiseSettledResult<{ subId: string }>[] = new Array(jobs.length);
+    const sender = options.sender ?? defaultPushSender;
+    const goneSubIds = new Set<string>();
+    const succeededSubIds = new Set<string>();
+    const transientFailuresBySubId = new Map<string, number>();
+    let succeeded = 0;
+    let failedTransient = 0;
     let nextIndex = 0;
 
     const workerCount = Math.min(PUSH_DISPATCH_CONCURRENCY, jobs.length);
     const workers = Array.from({ length: workerCount }, async () => {
         while (nextIndex < jobs.length) {
-            const index = nextIndex++;
-            const job = jobs[index];
-            const [settled] = await Promise.allSettled([
-                sendWithTimeout(sender, job.subscription, job.payloadJson, {
+            const job = jobs[nextIndex++];
+            try {
+                await sendWithTimeout(sender, job.subscription, job.payloadJson, {
                     ttlSeconds: job.ttlSeconds,
                     timeoutMs: PUSH_REQUEST_TIMEOUT_MS,
                     vapid,
-                }).then(() => ({ subId: job.subId })),
-            ]);
-            results[index] = settled;
+                });
+                succeeded += 1;
+                succeededSubIds.add(job.subId);
+            } catch (error) {
+                const statusCode = getHttpStatusCode(error);
+                if (statusCode === 404 || statusCode === 410) {
+                    goneSubIds.add(job.subId);
+                } else {
+                    failedTransient += 1;
+                    transientFailuresBySubId.set(
+                        job.subId,
+                        (transientFailuresBySubId.get(job.subId) ?? 0) + 1,
+                    );
+                }
+            }
         }
     });
 
     await Promise.all(workers);
-
-    const goneSubIds = new Set<string>();
-    const succeededSubIds = new Set<string>();
-    const transientFailuresBySubId = new Map<string, number>();
-
-    let succeeded = 0;
-    let failedTransient = 0;
-
-    for (let i = 0; i < jobs.length; i++) {
-        const job = jobs[i];
-        const result = results[i];
-        if (result.status === "fulfilled") {
-            succeeded += 1;
-            succeededSubIds.add(job.subId);
-        } else {
-            const statusCode = getHttpStatusCode(result.reason);
-            if (statusCode === 404 || statusCode === 410) {
-                goneSubIds.add(job.subId);
-            } else {
-                failedTransient += 1;
-                transientFailuresBySubId.set(
-                    job.subId,
-                    (transientFailuresBySubId.get(job.subId) ?? 0) + 1,
-                );
-            }
-        }
-    }
 
     const now = options.now ?? new Date();
     let prunedGone = 0;
@@ -330,7 +312,12 @@ export async function dispatchPushBatch(
     if (pruneFailureIds.length > 0) {
         const deletedFailures = await db
             .delete(pushSubscriptions)
-            .where(inArray(pushSubscriptions.id, pruneFailureIds))
+            .where(
+                and(
+                    inArray(pushSubscriptions.id, pruneFailureIds),
+                    gte(pushSubscriptions.failureCount, MAX_PUSH_FAILURE_COUNT),
+                ),
+            )
             .returning({ id: pushSubscriptions.id });
         prunedMaxFailures = deletedFailures.length;
     }
@@ -360,7 +347,7 @@ export interface SchedulePushDispatchOptions {
  * request scope, falling back safely to detached execution in scripts/tests.
  */
 export function schedulePushDispatch(
-    db: DbExecutor,
+    db: Database,
     batch: PendingPushBatch,
     options: SchedulePushDispatchOptions = {},
 ): void {
