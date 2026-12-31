@@ -244,7 +244,7 @@ describe.skipIf(!directUrl)("Notifications & Web Push routes (PostgreSQL integra
                 category: "EVENT_PUBLISHED",
                 visibility: "ALL_MEMBERS",
                 title: "Public Event",
-                body: "<p>Welcome <strong>everyone</strong>!</p>",
+                bodyHtml: "<p>Welcome <strong>everyone</strong>!</p>",
                 entityType: "event",
                 entityId,
                 dedupeKey: `event:${entityId}:pub`,
@@ -271,6 +271,7 @@ describe.skipIf(!directUrl)("Notifications & Web Push routes (PostgreSQL integra
                 recipients: [{ userId: officer.user.id, actionUrl: "/events/demo?tab=overview" }],
             });
             expect(b1.items).toHaveLength(1);
+            expect(b1.items[0].body).toBe("Welcome everyone!");
             expect(b1Dup.items).toHaveLength(0);
             expect(b2.items).toHaveLength(1);
             return { publicId: b1.items[0].notificationId, officerId: b2.items[0].notificationId };
@@ -863,7 +864,7 @@ describe.skipIf(!directUrl)("Notifications & Web Push routes (PostgreSQL integra
                     category: "EVENT_PUBLISHED",
                     visibility: "ALL_MEMBERS",
                     title: testCase.input,
-                    body: htmlBody,
+                    bodyHtml: htmlBody,
                     entityType: "event",
                     entityId: randomUUID(),
                     recipients: [{ userId: member.user.id, actionUrl: "/portal/calendar" }],
@@ -888,6 +889,64 @@ describe.skipIf(!directUrl)("Notifications & Web Push routes (PostgreSQL integra
             expect(item.title).toBe(expectedById.get(item.id));
             expect(item.title.length).toBeLessThanOrEqual(160);
             expect(item.body).toBe("Bring laptops");
+        }
+    });
+
+    it("preserves plain-text notification bodies with angle brackets while sanitizing bodyHtml", async () => {
+        const member = await createTestUser("MEMBER");
+        const cases = [
+            {
+                input: "Workshop on vector<int> & map<K, V>",
+                expected: "Workshop on vector<int> & map<K, V>",
+            },
+            {
+                input: '"Preventing <script> XSS" is ready for review.',
+                expected: '"Preventing <script> XSS" is ready for review.',
+            },
+            {
+                input: "<style> & CSS Grid Basics",
+                expected: "<style> & CSS Grid Basics",
+            },
+            {
+                input: "  Line 1\r\n\tLine 2\u0000  ",
+                expected: "Line 1 Line 2",
+            },
+            {
+                input: "B".repeat(335),
+                expected: `${"B".repeat(317)}...`,
+            },
+        ];
+
+        const batchItems = await conn.db.transaction(async (tx) => {
+            const results = [];
+            for (const testCase of cases) {
+                const batch = await createNotificationsInTx(tx, {
+                    category: "TASK_UPDATED",
+                    visibility: "ALL_MEMBERS",
+                    title: "Plain-text body check",
+                    body: testCase.input,
+                    entityType: "task",
+                    entityId: randomUUID(),
+                    recipients: [{ userId: member.user.id, actionUrl: "/portal/calendar" }],
+                });
+                results.push(...batch.items);
+            }
+            return results;
+        });
+
+        expect(batchItems.map((item) => item.body)).toEqual(cases.map((c) => c.expected));
+
+        cookieJar.value = member.token;
+        const res = await notificationsGet(makeRequest("/api/notifications?limit=10", "GET"));
+        expect(res.status).toBe(200);
+        const json = (await res.json()) as {
+            data: { items: Array<{ id: string; body: string }> };
+        };
+        const expectedById = new Map(batchItems.map((item) => [item.notificationId, item.body]));
+        expect(json.data.items).toHaveLength(cases.length);
+        for (const item of json.data.items) {
+            expect(item.body).toBe(expectedById.get(item.id));
+            expect(item.body.length).toBeLessThanOrEqual(320);
         }
     });
 });

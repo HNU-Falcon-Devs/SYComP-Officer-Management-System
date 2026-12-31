@@ -56,12 +56,6 @@ const defaultPushSender: PushSender = async (subscription, payloadJson, options)
     });
 };
 
-let pushSenderOverride: PushSender | null = null;
-
-export function setPushSenderOverrideForTest(sender: PushSender | null): void {
-    pushSenderOverride = sender;
-}
-
 export function getPushTtlSeconds(category: NotificationCategory): number {
     if (category === "ANNOUNCEMENT_PUBLISHED" || category === "EVENT_PUBLISHED") {
         return PUSH_TTL_BROADCAST_SECONDS;
@@ -219,7 +213,7 @@ export async function dispatchPushBatch(
         return emptySummary;
     }
 
-    const sender = options.sender ?? pushSenderOverride ?? defaultPushSender;
+    const sender = options.sender ?? defaultPushSender;
     const goneSubIds = new Set<string>();
     const succeededSubIds = new Set<string>();
     const transientFailuresBySubId = new Map<string, number>();
