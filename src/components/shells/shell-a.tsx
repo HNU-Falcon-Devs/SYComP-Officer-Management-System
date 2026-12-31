@@ -17,6 +17,7 @@ import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
 import { BrandMark } from "./brand-mark";
+import { NotificationCenter } from "./notification-center";
 import { InstallApp } from "./pwa";
 import { SecurityOnboardingBanner } from "./security-onboarding-banner";
 import { useSignOut } from "./sign-out";
@@ -79,6 +80,7 @@ export function ShellA({ actor, children }: ShellAProps) {
                         <span className="hidden font-mono text-xs text-muted-foreground sm:inline">
                             {actor.studentIdNumber}
                         </span>
+                        <NotificationCenter settingsHref={ROUTES.portal.account} />
                         <ThemeToggle />
                         <Button
                             variant="ghost"

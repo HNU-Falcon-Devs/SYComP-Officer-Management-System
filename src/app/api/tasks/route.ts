@@ -20,6 +20,13 @@ import {
     getServerSession,
 } from "@/lib/auth/server";
 import { runAuthorizedTransaction } from "@/lib/auth/tx-guards";
+import { schedulePushDispatch } from "@/lib/notifications/push";
+import {
+    resolveEligibleRecipients,
+    resolveNotificationActionUrl,
+} from "@/lib/notifications/recipients";
+import { createNotificationsInTx } from "@/lib/notifications/service";
+import type { PendingPushBatch } from "@/lib/notifications/types";
 import {
     loadEventTaskProgressSummary,
     loadTaskDetailById,
@@ -171,7 +178,7 @@ export async function POST(request: Request) {
             | { kind: "invalid_assignee"; message: string }
             | { kind: "invalid_document"; message: string }
             | { kind: "retry_doc_event_lock"; docEventId: string }
-            | { kind: "created"; id: string };
+            | { kind: "created"; id: string; pendingPush: PendingPushBatch };
 
         let outcome: CreateOutcome = {
             kind: "invalid_document",
@@ -323,7 +330,33 @@ export async function POST(request: Request) {
                         breakGlass: isBreakGlass,
                     });
 
-                    return { kind: "created", id: inserted.id };
+                    let pendingPush: PendingPushBatch = { items: [] };
+                    if (assigneeCheck.uniqueIds.length > 0) {
+                        const eligible = await resolveEligibleRecipients(tx, {
+                            audience: "OFFICERS_ONLY",
+                            targetUserIds: assigneeCheck.uniqueIds,
+                            excludeActorId: actor.id,
+                        });
+                        pendingPush = await createNotificationsInTx(tx, {
+                            academicTermId,
+                            category: "TASK_ASSIGNED",
+                            visibility: "OFFICERS_ONLY",
+                            title: "New task assigned",
+                            body: event ? `"${input.title}" in ${event.title}` : input.title,
+                            entityType: "task",
+                            entityId: inserted.id,
+                            actorId: actor.id,
+                            recipients: eligible.map((recipient) => ({
+                                userId: recipient.userId,
+                                actionUrl: resolveNotificationActionUrl(recipient.systemRole, {
+                                    kind: "task",
+                                    eventSlug: event?.slug ?? null,
+                                }),
+                            })),
+                        });
+                    }
+
+                    return { kind: "created", id: inserted.id, pendingPush };
                 },
             );
             if (outcome.kind === "retry_doc_event_lock") {
@@ -365,6 +398,7 @@ export async function POST(request: Request) {
             return apiError(400, "INVALID_LINKED_DOCUMENT", outcome.message);
         }
         const createdId = outcome.id;
+        schedulePushDispatch(db, outcome.pendingPush);
 
         const [loaded, eventSummary] = await Promise.all([
             loadTaskDetailById(db, createdId),

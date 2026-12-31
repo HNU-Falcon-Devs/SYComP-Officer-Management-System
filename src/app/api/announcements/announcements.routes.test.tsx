@@ -4,7 +4,15 @@ import { and, eq, sql } from "drizzle-orm";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import * as database from "@/db";
-import { academicTerms, announcements, auditLogs, events, userSessions, users } from "@/db/schema";
+import {
+    academicTerms,
+    announcements,
+    auditLogs,
+    events,
+    notifications,
+    userSessions,
+    users,
+} from "@/db/schema";
 import * as audit from "@/lib/audit";
 import * as server from "@/lib/auth/server";
 import * as txGuards from "@/lib/auth/tx-guards";
@@ -1219,4 +1227,86 @@ describe.skipIf(!directUrl)("announcement governance on disposable PostgreSQL", 
             expect(await row(id)).toEqual(before);
         },
     );
+
+    it("emits deduplicated notifications on publish and audience widening while excluding actor and held users", async () => {
+        const held = await makeUser("MEMBER");
+        await conn.db
+            .update(users)
+            .set({ accountStatus: "NEEDS_REVIEW" })
+            .where(eq(users.id, held.user.id));
+
+        const id = await freshDraft(officer);
+        expect(
+            (
+                await patch(id, "EDIT", officer, {
+                    title: "Officers briefing",
+                    bodyHtml: "<p>Internal <strong>agenda</strong> ready.</p>",
+                    audience: "OFFICERS_ONLY",
+                })
+            ).status,
+        ).toBe(200);
+        expect((await patch(id, "PUBLISH", executive)).status).toBe(200);
+
+        const afterOfficersPublish = await conn.db
+            .select()
+            .from(notifications)
+            .where(eq(notifications.entityId, id));
+        const officerRecipients = new Set(afterOfficersPublish.map((n) => n.userId));
+        expect(officerRecipients.has(officer.user.id)).toBe(true);
+        expect(officerRecipients.has(other.user.id)).toBe(true);
+        expect(officerRecipients.has(superAdmin.user.id)).toBe(true);
+        expect(officerRecipients.has(executive.user.id)).toBe(false);
+        expect(officerRecipients.has(member.user.id)).toBe(false);
+        expect(officerRecipients.has(held.user.id)).toBe(false);
+        for (const n of afterOfficersPublish) {
+            expect(n.category).toBe("ANNOUNCEMENT_PUBLISHED");
+            expect(n.visibility).toBe("OFFICERS_ONLY");
+            expect(n.actionUrl).toBe(`/announcements/${id}`);
+            expect(n.body).toBe("Internal agenda ready.");
+            expect(n.dedupeKey).toBe(`announcement:${id}:published`);
+        }
+
+        // Widening OFFICERS_ONLY -> ALL_MEMBERS notifies members without double-notifying officers.
+        expect(
+            (
+                await patch(id, "EDIT", executive, {
+                    title: "Public assembly briefing",
+                    bodyHtml: "<p>Updated public details.</p>",
+                    audience: "ALL_MEMBERS",
+                })
+            ).status,
+        ).toBe(200);
+
+        const afterWiden = await conn.db
+            .select()
+            .from(notifications)
+            .where(eq(notifications.entityId, id));
+        const memberRows = afterWiden.filter((n) => n.userId === member.user.id);
+        expect(memberRows).toHaveLength(1);
+        expect(memberRows[0]).toMatchObject({
+            category: "ANNOUNCEMENT_PUBLISHED",
+            visibility: "ALL_MEMBERS",
+            actionUrl: "/portal/announcements",
+            dedupeKey: `announcement:${id}:published`,
+        });
+        expect(afterWiden.filter((n) => n.userId === officer.user.id)).toHaveLength(1);
+        expect(afterWiden.some((n) => n.userId === held.user.id)).toBe(false);
+        expect(afterWiden.some((n) => n.userId === executive.user.id)).toBe(false);
+
+        // Direct ALL_MEMBERS publish emits role-appropriate URLs for both officers and members.
+        const publicId = await freshDraft(officer);
+        expect((await patch(publicId, "PUBLISH", executive)).status).toBe(200);
+        const publicRows = await conn.db
+            .select()
+            .from(notifications)
+            .where(eq(notifications.entityId, publicId));
+        expect(publicRows.find((n) => n.userId === member.user.id)?.actionUrl).toBe(
+            "/portal/announcements",
+        );
+        expect(publicRows.find((n) => n.userId === officer.user.id)?.actionUrl).toBe(
+            `/announcements/${publicId}`,
+        );
+        expect(publicRows.some((n) => n.userId === executive.user.id)).toBe(false);
+        expect(publicRows.some((n) => n.userId === held.user.id)).toBe(false);
+    });
 });

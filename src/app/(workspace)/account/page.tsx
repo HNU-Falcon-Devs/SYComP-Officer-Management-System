@@ -1,3 +1,4 @@
+import { NotificationPreferences } from "@/components/shells/notification-preferences";
 import { InstallApp } from "@/components/shells/pwa";
 import { AccountSecurityForms } from "@/components/auth/account-security-forms";
 import { requireServerAuth } from "@/lib/auth/server";
@@ -17,6 +18,7 @@ export default async function WorkspaceAccountPage() {
                 </p>
             </div>
             <InstallApp />
+            <NotificationPreferences />
             <AccountSecurityForms actor={actor} universityDomain={universityDomain} />
         </div>
     );

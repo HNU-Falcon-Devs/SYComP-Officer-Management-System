@@ -11,6 +11,7 @@ let options: {
     }[];
 };
 const matchPrecache = vi.fn();
+const swListeners = new Map<string, (event: unknown) => void>();
 vi.mock("serwist", () => ({
     Serwist: class {
         constructor(config: typeof options) {
@@ -22,7 +23,12 @@ vi.mock("serwist", () => ({
 }));
 
 beforeAll(async () => {
-    vi.stubGlobal("self", { __SW_MANIFEST: ["/offline.html"] });
+    vi.stubGlobal("self", {
+        __SW_MANIFEST: ["/offline.html"],
+        addEventListener: (type: string, listener: (event: unknown) => void) => {
+            swListeners.set(type, listener);
+        },
+    });
     await import("./sw");
 });
 afterEach(() => vi.unstubAllGlobals());
@@ -78,4 +84,179 @@ it("preserves HTTP errors and only uses the anonymous document on network failur
     expect(await handler({ request })).toBe(fallback);
     expect(matchPrecache).toHaveBeenCalledWith("/offline.html");
     expect((await handler({ request })).type).toBe("error");
+});
+
+function createSwEnv() {
+    const showNotification = vi.fn().mockResolvedValue(undefined);
+    const matchAll = vi.fn().mockResolvedValue([]);
+    const openWindow = vi.fn().mockResolvedValue(null);
+    vi.stubGlobal("self", {
+        location: { origin: "https://example.test" },
+        registration: { showNotification },
+        clients: { matchAll, openWindow },
+    });
+    return { showNotification, matchAll, openWindow };
+}
+
+async function dispatchSwEvent(type: "push" | "notificationclick", event: Record<string, unknown>) {
+    const listener = swListeners.get(type);
+    expect(listener).toBeTypeOf("function");
+    const pending: Promise<unknown>[] = [];
+    listener!({
+        ...event,
+        waitUntil: (promise: Promise<unknown>) => {
+            pending.push(promise);
+        },
+    });
+    await Promise.all(pending);
+}
+
+it("handles push payloads, broadcasts only to same-origin windows, and sanitizes actionUrl", async () => {
+    const { showNotification, matchAll } = createSwEnv();
+    const sameOriginPost = vi.fn();
+    const otherOriginPost = vi.fn();
+    matchAll.mockResolvedValueOnce([
+        { url: "https://example.test/dashboard", postMessage: sameOriginPost },
+        { url: "https://attacker.test/dashboard", postMessage: otherOriginPost },
+        { url: "not-a-valid-url", postMessage: otherOriginPost },
+    ]);
+
+    await dispatchSwEvent("push", {
+        data: {
+            json: () => ({
+                notificationId: "notif-1",
+                category: "EVENT_PUBLISHED",
+                title: "Tech Summit 2026",
+                body: "Registration is open.",
+                actionUrl: "/portal/calendar",
+                tag: "EVENT_PUBLISHED:evt-1",
+            }),
+        },
+    });
+
+    expect(showNotification).toHaveBeenCalledWith("Tech Summit 2026", {
+        body: "Registration is open.",
+        icon: "/icons/icon-192.png",
+        badge: "/icons/icon-192.png",
+        tag: "EVENT_PUBLISHED:evt-1",
+        data: {
+            actionUrl: "/portal/calendar",
+            notificationId: "notif-1",
+            category: "EVENT_PUBLISHED",
+        },
+    });
+    expect(matchAll).toHaveBeenCalledWith({ type: "window", includeUncontrolled: true });
+    expect(sameOriginPost).toHaveBeenCalledWith({
+        type: "SYCOMP_NOTIFICATION_RECEIVED",
+        notificationId: "notif-1",
+    });
+    expect(otherOriginPost).not.toHaveBeenCalled();
+});
+
+it("falls back safely on malformed or missing push data and strips unsafe actionUrls", async () => {
+    const { showNotification } = createSwEnv();
+
+    await dispatchSwEvent("push", {
+        data: {
+            json: () => {
+                throw new SyntaxError("Unexpected token");
+            },
+        },
+    });
+    await dispatchSwEvent("push", { data: null });
+
+    for (const badUrl of [
+        "https://evil.test/x",
+        "//evil.test",
+        "/\\evil",
+        "javascript:alert(1)",
+        "/a\nb",
+        `/${"a".repeat(255)}`,
+    ]) {
+        await dispatchSwEvent("push", {
+            data: {
+                json: () => ({
+                    title: "Notice",
+                    body: "Body",
+                    actionUrl: badUrl,
+                    tag: "t",
+                }),
+            },
+        });
+    }
+
+    expect(showNotification).toHaveBeenNthCalledWith(1, "SYComP OMS", {
+        body: "You have a new notification.",
+        icon: "/icons/icon-192.png",
+        badge: "/icons/icon-192.png",
+        tag: "sycomp-general",
+        data: {
+            actionUrl: "/",
+            notificationId: undefined,
+            category: undefined,
+        },
+    });
+    expect(showNotification).toHaveBeenNthCalledWith(2, "SYComP OMS", {
+        body: "You have a new notification.",
+        icon: "/icons/icon-192.png",
+        badge: "/icons/icon-192.png",
+        tag: "sycomp-general",
+        data: {
+            actionUrl: "/",
+            notificationId: undefined,
+            category: undefined,
+        },
+    });
+    for (let call = 3; call <= 8; call += 1) {
+        expect(showNotification.mock.calls[call - 1]?.[1]?.data?.actionUrl).toBe("/");
+    }
+});
+
+it("handles notificationclick by focusing and navigating a same-origin client or opening a window", async () => {
+    const { matchAll, openWindow } = createSwEnv();
+    const close = vi.fn();
+    const focus = vi.fn().mockResolvedValue(undefined);
+    const navigate = vi.fn().mockResolvedValue(undefined);
+    const crossOriginFocus = vi.fn();
+
+    matchAll.mockResolvedValueOnce([
+        { url: "https://other.test/portal", focus: crossOriginFocus, navigate: vi.fn() },
+        { url: "https://example.test/dashboard", focus, navigate },
+    ]);
+
+    await dispatchSwEvent("notificationclick", {
+        notification: { close, data: { actionUrl: "/events/tech-summit?tab=overview" } },
+    });
+
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(crossOriginFocus).not.toHaveBeenCalled();
+    expect(focus).toHaveBeenCalledTimes(1);
+    expect(navigate).toHaveBeenCalledWith("https://example.test/events/tech-summit?tab=overview");
+    expect(openWindow).not.toHaveBeenCalled();
+
+    // No same-origin client + unsafe external URL -> opens root on same origin
+    matchAll.mockResolvedValueOnce([
+        { url: "https://other.test/portal", focus: crossOriginFocus, navigate: vi.fn() },
+    ]);
+    await dispatchSwEvent("notificationclick", {
+        notification: { close, data: { actionUrl: "https://evil.test/phish" } },
+    });
+    expect(openWindow).toHaveBeenCalledWith("https://example.test/");
+
+    // Protocol-relative URL stripped to root
+    matchAll.mockResolvedValueOnce([]);
+    await dispatchSwEvent("notificationclick", {
+        notification: { close, data: { actionUrl: "//evil.test/phish" } },
+    });
+    expect(openWindow).toHaveBeenLastCalledWith("https://example.test/");
+
+    // Falls back to openWindow when client.navigate rejects
+    const failingNavigate = vi.fn().mockRejectedValueOnce(new Error("cannot navigate"));
+    matchAll.mockResolvedValueOnce([
+        { url: "https://example.test/portal", focus, navigate: failingNavigate },
+    ]);
+    await dispatchSwEvent("notificationclick", {
+        notification: { close, data: { actionUrl: "/portal/announcements" } },
+    });
+    expect(openWindow).toHaveBeenLastCalledWith("https://example.test/portal/announcements");
 });

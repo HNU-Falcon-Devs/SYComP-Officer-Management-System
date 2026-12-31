@@ -1,4 +1,5 @@
 import { and, eq } from "drizzle-orm";
+import { ROUTES } from "@/config/routes";
 import { getDb } from "@/db";
 import { announcements } from "@/db/schema";
 import { writeAuditLog } from "@/lib/audit";
@@ -12,6 +13,10 @@ import {
     getServerSession,
 } from "@/lib/auth/server";
 import { runAuthorizedTransaction } from "@/lib/auth/tx-guards";
+import { schedulePushDispatch } from "@/lib/notifications/push";
+import { resolveEligibleRecipients, visibilityForAudience } from "@/lib/notifications/recipients";
+import { createNotificationsInTx } from "@/lib/notifications/service";
+import type { PendingPushBatch } from "@/lib/notifications/types";
 import {
     announcementAuditState,
     announcementDto,
@@ -236,16 +241,53 @@ export async function PATCH(request: Request, context: Context) {
                     breakGlass: auth.isBreakGlass,
                     ipAddress: getClientIp(request),
                 });
+
+                let pendingPush: PendingPushBatch = { items: [] };
+                const widenedToAllMembers =
+                    input.action === "EDIT" &&
+                    row.status === "PUBLISHED" &&
+                    row.audience === "OFFICERS_ONLY" &&
+                    result.audience === "ALL_MEMBERS";
+                if (input.action === "PUBLISH" || widenedToAllMembers) {
+                    const targetAudience = widenedToAllMembers ? "ALL_MEMBERS" : result.audience;
+                    const eligible = await resolveEligibleRecipients(tx, {
+                        audience: targetAudience,
+                        excludeActorId: lockedActor.id,
+                    });
+                    pendingPush = await createNotificationsInTx(tx, {
+                        academicTermId: result.academicTermId,
+                        category: "ANNOUNCEMENT_PUBLISHED",
+                        visibility: visibilityForAudience(targetAudience),
+                        title: result.title,
+                        body: result.bodyHtml,
+                        entityType: "announcement",
+                        entityId: result.id,
+                        actorId: lockedActor.id,
+                        dedupeKey: `announcement:${result.id}:published`,
+                        recipients: eligible.map((recipient) => ({
+                            userId: recipient.userId,
+                            actionUrl:
+                                recipient.systemRole === "MEMBER"
+                                    ? ROUTES.portal.announcements
+                                    : `${ROUTES.workspace.announcements}/${result.id}`,
+                        })),
+                    });
+                }
+
                 return {
-                    ...result,
-                    termStatus: term?.status,
-                    eventStatus: event?.status ?? null,
-                    eventTitle: event?.title ?? null,
-                    eventSlug: event?.slug ?? null,
+                    announcement: {
+                        ...result,
+                        termStatus: term?.status,
+                        eventStatus: event?.status ?? null,
+                        eventTitle: event?.title ?? null,
+                        eventSlug: event?.slug ?? null,
+                    },
+                    pendingPush,
                 };
             },
         );
-        return apiJson({ announcement: announcementDto(updated) }, 200, {
+        schedulePushDispatch(db, updated.pendingPush);
+        return apiJson({ announcement: announcementDto(updated.announcement) }, 200, {
             "Cache-Control": "no-store",
         });
     } catch (error) {

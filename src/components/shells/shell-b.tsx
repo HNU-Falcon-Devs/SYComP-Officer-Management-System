@@ -32,6 +32,7 @@ import { Button } from "@/components/ui/button";
 import { Sheet } from "@/components/ui/sheet";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
 import { BrandMark } from "./brand-mark";
+import { NotificationCenter } from "./notification-center";
 import { InstallApp } from "./pwa";
 import { SecurityOnboardingBanner } from "./security-onboarding-banner";
 import { useSignOut } from "./sign-out";
@@ -467,6 +468,7 @@ export function ShellB({ actor, activeTerm, children }: ShellBProps) {
                                 </Badge>
                             ) : null}
                             <Badge variant={roleBadge.variant}>{roleBadge.label}</Badge>
+                            <NotificationCenter settingsHref={ROUTES.workspace.account} />
                             <ThemeToggle />
                             <Button
                                 variant="ghost"
