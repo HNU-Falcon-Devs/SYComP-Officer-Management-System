@@ -90,7 +90,7 @@
 
 - [x] Install `web-push` and `@types/web-push`
 - [x] Expand schema from 21 to 23 tables (`notifications`, `push_subscriptions`) with enums, `action_url` CHECK, partial indexes, and PostgREST RLS lockdown (`drizzle/0003_*`)
-- [x] Add optional all-or-none `VAPID_*` env validation (`src/config/env.ts`, `.env.example`), self-service permissions (`notification:self:view`, `notification:self:manage`), API route registry, and audit redaction (`p256dh|vapid|private_?key`)
+- [x] Add optional all-or-none `VAPID_*` env validation (`src/config/env.ts`, `.env.example`), self-service permissions (`notification:self:view`, `notification:self:manage`), API route registry, and audit redaction (`p256dh|vapid|private_?key|endpoint`)
 - [x] Implement `src/lib/notifications/` (`types.ts`, `validation.ts`, `recipients.ts`, `service.ts`, `subscriptions.ts`, `push.ts`) with SSRF endpoint allowlist, deduplicated chunked inserts, 10-device cap, role-downgrade isolation, and post-commit `after()` dispatch
 - [x] Implement `/api/notifications`, `/api/notifications/read`, and `/api/notifications/subscriptions` (`GET`/`POST`/`DELETE`) with `authorize()`, `Cache-Control: no-store`, CSRF `assertSameOrigin()`, and DB rate limiting
 - [x] Update `AGENTS.md`, `.github/CODEOWNERS`, `PLAN.md`, and `docs/00`–`docs/06` for 23 tables, Web Push architecture, and Auth-OTP-only email scope

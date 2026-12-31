@@ -9,6 +9,7 @@ import {
     encodeNotificationCursor,
     htmlToPlainTextSummary,
     isAllowedPushEndpoint,
+    normalizePlainTextSummary,
     registerPushSubscriptionSchema,
     sanitizeActionUrl,
 } from "./validation";
@@ -116,19 +117,39 @@ describe("notification validation, SSRF allowlist, sanitization, and RBAC", () =
         );
 
         const id = "11111111-1111-4111-8111-111111111111";
-        const createdAtRaw = "2026-12-30T10:00:00.123456Z";
+        const createdAtRaw = "2026-12-30T23:59:59.999999Z";
         const cursor = encodeNotificationCursor({ createdAt: createdAtRaw, id });
         expect(decodeNotificationCursor(cursor)).toEqual({
             createdAt: new Date(createdAtRaw),
             createdAtRaw,
             id,
         });
+        const leapCursor = encodeNotificationCursor({ createdAt: "2024-02-29T23:59:59.999999Z", id });
+        expect(decodeNotificationCursor(leapCursor)).toEqual({
+            createdAt: new Date("2024-02-29T23:59:59.999999Z"),
+            createdAtRaw: "2024-02-29T23:59:59.999999Z",
+            id,
+        });
+        for (const badTimestamp of [
+            "2026-02-31T00:00:00Z",
+            "2026-02-29T00:00:00Z",
+            "2026-04-31T12:00:00.123456Z",
+            "0000-01-01T00:00:00Z",
+            "2026-02-28T24:00:00Z",
+        ]) {
+            const badCursor = Buffer.from(JSON.stringify({ t: badTimestamp, id }), "utf8").toString(
+                "base64url",
+            );
+            expect(decodeNotificationCursor(badCursor), badTimestamp).toBeNull();
+        }
         expect(decodeNotificationCursor("not-a-valid-cursor")).toBeNull();
     });
 
-    it("redacts push/vapid/private_key fields in audit state while keeping authoredBy", () => {
+    it("redacts push/vapid/private_key/endpoint fields in audit state while keeping authoredBy", () => {
         const redacted = redactAuditState({
             authoredBy: "user-123",
+            endpoint: "https://fcm.googleapis.com/fcm/send/raw-endpoint",
+            pushEndpoint: "https://updates.push.services.mozilla.com/wpush/v2/raw",
             p256dh: "secret-p256dh",
             p256dhKey: "secret-p256dh-key",
             vapidPublicKey: "pub",
@@ -196,5 +217,25 @@ describe("notification validation, SSRF allowlist, sanitization, and RBAC", () =
             "/events/tech-summit?tab=tasks",
         );
         expect(resolveNotificationActionUrl("OFFICER", { kind: "task" })).toBe("/tasks");
+    });
+
+    it("preserves plain-text computing titles with angle brackets while normalizing whitespace and length", () => {
+        expect(normalizePlainTextSummary("C++ Workshop: vector<int>")).toBe(
+            "C++ Workshop: vector<int>",
+        );
+        expect(normalizePlainTextSummary("Preventing <script> XSS")).toBe(
+            "Preventing <script> XSS",
+        );
+        expect(normalizePlainTextSummary("<style> & CSS Grid Basics")).toBe(
+            "<style> & CSS Grid Basics",
+        );
+        expect(
+            normalizePlainTextSummary("TypeScript Record<string, number> &amp; Map<K, V>"),
+        ).toBe("TypeScript Record<string, number> &amp; Map<K, V>");
+        expect(normalizePlainTextSummary("  Line 1\r\n\tLine 2\u0000  ")).toBe("Line 1 Line 2");
+        expect(normalizePlainTextSummary("  \n\t\u0000  ")).toBe("");
+        expect(normalizePlainTextSummary("A".repeat(170), 160)).toBe(`${"A".repeat(157)}...`);
+        expect(normalizePlainTextSummary("A".repeat(170), 160)).toHaveLength(160);
+        expect(normalizePlainTextSummary("ABCDEF", 3)).toBe("ABC");
     });
 });

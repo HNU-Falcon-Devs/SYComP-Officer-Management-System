@@ -1,10 +1,13 @@
+import type { SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { describe, expect, it, vi } from "vitest";
 import { sendNotification as sendWebPushNotification } from "web-push";
 import type { VapidConfig } from "@/config/env";
-import type { DbExecutor } from "@/db";
+import type { Database } from "@/db";
 import {
     dispatchPushBatch,
     getPushTtlSeconds,
+    MAX_PUSH_FAILURE_COUNT,
     PUSH_DISPATCH_CONCURRENCY,
     PUSH_REQUEST_TIMEOUT_MS,
     PUSH_TTL_BROADCAST_SECONDS,
@@ -45,8 +48,9 @@ function makeFakeDb(
         systemRole: "SUPER_ADMIN" | "EXECUTIVE" | "OFFICER" | "MEMBER";
     }>,
     failureCountAfterUpdate: Record<string, number> = {},
+    deleteReturningRows: Array<{ id: string }> = [{ id: "deleted" }],
 ) {
-    const deletedSets: string[] = [];
+    const deleteWhereClauses: unknown[] = [];
     const updatedSuccessSets: unknown[] = [];
     const updatedFailureSets: unknown[] = [];
     const select = vi.fn().mockReturnValue({
@@ -57,12 +61,12 @@ function makeFakeDb(
         }),
     });
     const del = vi.fn().mockImplementation(() => ({
-        where: () => ({
-            returning: async () => {
-                deletedSets.push("deleted");
-                return [{ id: "deleted" }];
-            },
-        }),
+        where: (whereClause: unknown) => {
+            deleteWhereClauses.push(whereClause);
+            return {
+                returning: async () => deleteReturningRows,
+            };
+        },
     }));
     const update = vi.fn().mockImplementation(() => ({
         set: (values: Record<string, unknown>) => ({
@@ -84,11 +88,11 @@ function makeFakeDb(
     }));
 
     return {
-        db: { select, delete: del, update } as unknown as DbExecutor,
+        db: { select, delete: del, update } as unknown as Database,
         select,
         del,
         update,
-        deletedSets,
+        deleteWhereClauses,
         updatedSuccessSets,
         updatedFailureSets,
     };
@@ -220,12 +224,51 @@ describe("Web Push dispatcher & scheduler", () => {
             prunedMaxFailures: 1,
         });
         expect(fake.del).toHaveBeenCalledTimes(2);
+        const pruneQuery = new PgDialect().sqlToQuery(fake.deleteWhereClauses[1] as SQL);
+        expect(pruneQuery.sql).toContain('"failure_count" >=');
+        expect(pruneQuery.params).toContain(MAX_PUSH_FAILURE_COUNT);
         expect(logger).toHaveBeenCalledTimes(1);
         const serializedLog = JSON.stringify(logger.mock.calls[0]);
         expect(serializedLog).not.toContain(secretEndpoint);
         expect(serializedLog).not.toContain(secretP256dh);
         expect(serializedLog).not.toContain(secretAuth);
         expect(serializedLog).not.toContain(TEST_VAPID.privateKey);
+    });
+
+    it("does not count a failure-pruned subscription when conditional delete matches zero rows", async () => {
+        const fake = makeFakeDb(
+            [
+                {
+                    id: "sub-refreshed",
+                    userId: "u-1",
+                    endpoint: "https://fcm.googleapis.com/fcm/send/refreshed-device",
+                    p256dhKey: Buffer.alloc(65, 11).toString("base64url"),
+                    authSecret: Buffer.alloc(16, 22).toString("base64url"),
+                    systemRole: "MEMBER",
+                },
+            ],
+            { "sub-refreshed": MAX_PUSH_FAILURE_COUNT },
+            [],
+        );
+
+        const summary = await dispatchPushBatch(
+            fake.db,
+            { items: [makeBatchItem({ userId: "u-1" })] },
+            {
+                vapidConfig: TEST_VAPID,
+                logger: () => {},
+                sender: async () => {
+                    throw Object.assign(new Error("Temporary failure"), { statusCode: 503 });
+                },
+            },
+        );
+
+        expect(summary).toMatchObject({
+            attempted: 1,
+            failedTransient: 1,
+            prunedMaxFailures: 0,
+        });
+        expect(fake.del).toHaveBeenCalledTimes(1);
     });
 
     it("schedules via after() and falls back safely outside Next.js request scope", async () => {

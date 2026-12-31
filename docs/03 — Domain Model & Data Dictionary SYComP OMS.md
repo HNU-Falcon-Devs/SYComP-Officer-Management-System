@@ -717,6 +717,6 @@ Opt-in ephemeral browser/device Web Push credentials (`FR-NTF-02`, `BR-NTF-03`).
         
     - When `events.status = 'REJECTED'`, `meetings.status = 'CANCELLED'`, or `academic_terms.status = 'CLOSED'` on `officer_appointments`, records are permanently non-overridable (even against `SUPER_ADMIN` break-glass). On `CLOSED` terms, all other term-scoped operational and governance mutations are likewise frozen except allowlisted `attendance:override`.
         
-5. **Zero Credential Leakage in Audits:** The audit logger strips credential and key fields (`password`, `token`, `secret`, `hash`, `cookie`, `p256dh`, `vapid`, `private_key`) before serializing `before_state` / `after_state` JSON payloads.
+5. **Zero Credential Leakage in Audits:** The audit logger strips credential and key fields (`password`, `token`, `secret`, `hash`, `cookie`, `p256dh`, `vapid`, `private_key`, `endpoint`) before serializing `before_state` / `after_state` JSON payloads.
     
 6. **Single Active Academic Term:** Enforced at the database level via partial unique index `UNIQUE(status) WHERE status = 'ACTIVE'` on `academic_terms`, preventing race conditions during term rollover.
