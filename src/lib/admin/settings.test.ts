@@ -4,6 +4,7 @@ import {
     createDocumentTypeSchema,
     formatDrivePathPreview,
     isPgUniqueViolation,
+    isResendSandboxSender,
     isValidDriveFolderSegment,
     slugifyDocumentTypeName,
     updateDocumentTypeSchema,
@@ -156,5 +157,33 @@ describe("settings & document_types helpers", () => {
         expect(formatDrivePathPreview("AY 2026-2027 - 1st Sem", "Financial Reports")).toBe(
             "AY 2026-2027 - 1st Sem / Financial Reports / General",
         );
+    });
+
+    it("detects Resend sandbox sender strictly from the mailbox domain", () => {
+        for (const sender of [
+            "onboarding@resend.dev",
+            "SYComP OMS <onboarding@resend.dev>",
+            "SYComP OMS <no-reply@mail.resend.dev>",
+            "SYComP OMS <ONBOARDING@RESEND.DEV>",
+            "onboarding@resend.dev.",
+        ]) {
+            expect(isResendSandboxSender("resend", sender)).toBe(true);
+        }
+
+        for (const sender of [
+            "sender@resend.dev.example.com",
+            "SYComP OMS <sender@resend.dev.example.com>",
+            '"alerts@resend.dev" <no-reply@hnu.edu.ph>',
+            "sender@notresend.dev",
+            "sender@my-resend.dev",
+            "SYComP OMS <no-reply@hnu.edu.ph>",
+            "@resend.dev",
+            "resend.dev",
+        ]) {
+            expect(isResendSandboxSender("resend", sender)).toBe(false);
+        }
+
+        expect(isResendSandboxSender("console", "onboarding@resend.dev")).toBe(false);
+        expect(isResendSandboxSender("smtp", "SYComP OMS <onboarding@resend.dev>")).toBe(false);
     });
 });

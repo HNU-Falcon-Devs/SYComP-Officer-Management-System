@@ -1,15 +1,34 @@
 import { z } from "zod";
+import { DRIVE_FOLDER_ID_RE } from "@/config/env";
 
 const DRIVE_SEGMENT_FORBIDDEN = /[\\/:*?"<>|\x00-\x1f\x7f]/;
 const SLUG_REGEX = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const PLACEHOLDER_CONFIG_RE = /^(?:your-|placeholder|replace-with|mock-)/i;
-const DRIVE_FOLDER_ID_RE = /^(?:root|[A-Za-z0-9_-]{8,128})$/;
+
+function extractSenderDomain(emailFrom: string): string | null {
+    const trimmed = emailFrom.trim();
+    const angleMatch = /<([^<>]+)>\s*$/.exec(trimmed);
+    const addrSpec = (angleMatch ? angleMatch[1] : trimmed).trim();
+    const atIndex = addrSpec.lastIndexOf("@");
+    if (atIndex <= 0 || atIndex === addrSpec.length - 1) {
+        return null;
+    }
+    const domain = addrSpec.slice(atIndex + 1).trim().toLowerCase().replace(/\.$/, "");
+    if (!domain || /\s/.test(domain)) {
+        return null;
+    }
+    return domain;
+}
 
 export function isResendSandboxSender(
     emailProvider: "console" | "resend" | "smtp",
     emailFrom: string,
 ): boolean {
-    return emailProvider === "resend" && /(?:@|\.)resend\.dev\b/i.test(emailFrom);
+    if (emailProvider !== "resend") {
+        return false;
+    }
+    const domain = extractSenderDomain(emailFrom);
+    return domain === "resend.dev" || Boolean(domain?.endsWith(".resend.dev"));
 }
 
 export function slugifyDocumentTypeName(name: string): string {

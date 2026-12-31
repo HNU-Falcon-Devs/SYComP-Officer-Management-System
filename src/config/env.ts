@@ -27,7 +27,7 @@ const optionalNonEmptyString = z.preprocess(
 
 const BASE64URL_UNPADDED_RE = /^[A-Za-z0-9_-]+$/;
 const MAILTO_SUBJECT_RE = /^mailto:[^\s@]+@[^\s@]+\.[^\s@]+$/i;
-const DRIVE_FOLDER_ID_RE = /^(?:root|[A-Za-z0-9_-]{8,128})$/;
+export const DRIVE_FOLDER_ID_RE = /^(?:root|[A-Za-z0-9_-]{8,128})$/;
 
 function isValidBase64UrlByteLength(value: string, expectedBytes: number): boolean {
     if (!BASE64URL_UNPADDED_RE.test(value)) {
