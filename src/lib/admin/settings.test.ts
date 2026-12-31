@@ -1,14 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
-    buildSystemSettingsSummary,
     createDocumentTypeSchema,
     formatDrivePathPreview,
     isPgUniqueViolation,
-    isResendSandboxSender,
     isValidDriveFolderSegment,
     slugifyDocumentTypeName,
     updateDocumentTypeSchema,
 } from "./settings";
+import { buildSystemSettingsSummary, isResendSandboxSender } from "./system-settings";
 
 describe("settings & document_types helpers", () => {
     it("normalizes slugs and rejects unsafe Drive folder segments", () => {

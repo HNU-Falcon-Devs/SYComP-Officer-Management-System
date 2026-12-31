@@ -70,12 +70,14 @@ export class DriveServiceError extends Error {
 const PLACEHOLDER_PREFIX_RE = /^(?:your-|placeholder|replace-with|mock-)/i;
 
 export function isPlaceholderDriveConfig(
-    env: Pick<
-        Env,
-        | "GOOGLE_DRIVE_CLIENT_ID"
-        | "GOOGLE_DRIVE_CLIENT_SECRET"
-        | "GOOGLE_DRIVE_REFRESH_TOKEN"
-        | "GOOGLE_DRIVE_ROOT_FOLDER_ID"
+    env: Partial<
+        Record<
+            | "GOOGLE_DRIVE_CLIENT_ID"
+            | "GOOGLE_DRIVE_CLIENT_SECRET"
+            | "GOOGLE_DRIVE_REFRESH_TOKEN"
+            | "GOOGLE_DRIVE_ROOT_FOLDER_ID",
+            string | undefined
+        >
     >,
 ): boolean {
     const values = [
@@ -85,7 +87,7 @@ export function isPlaceholderDriveConfig(
         env.GOOGLE_DRIVE_ROOT_FOLDER_ID,
     ];
     return values.some((value) => {
-        const trimmed = value.trim();
+        const trimmed = value?.trim() ?? "";
         return !trimmed || PLACEHOLDER_PREFIX_RE.test(trimmed);
     });
 }

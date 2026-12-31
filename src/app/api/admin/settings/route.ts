@@ -1,7 +1,7 @@
 import { count, eq } from "drizzle-orm";
 import { getDb } from "@/db";
 import { academicTerms, documentTypes, driveFolderCache } from "@/db/schema";
-import { buildSystemSettingsSummary } from "@/lib/admin/settings";
+import { buildSystemSettingsSummary } from "@/lib/admin/system-settings";
 import { authorize, createDrizzleAuthorizeDeps } from "@/lib/auth/authorize";
 import { apiErrorResponse, apiJson, getServerSession } from "@/lib/auth/server";
 

@@ -395,8 +395,13 @@ describe("Google Drive classifier, validation, intent tokens, and provider", () 
         const secretClient = "super-secret-client-value";
         const secretRefresh = "super-secret-refresh-token";
         const secretAccess = "ya29.secret-access-token";
+        const longRawMessage = `Rate limit exceeded:\n   ${"x".repeat(220)} TAIL_SHOULD_TRUNCATE`;
+        const expectedTruncated = longRawMessage.replace(/\s+/g, " ").trim().slice(0, 200);
+        expect(expectedTruncated).toHaveLength(200);
+        expect(expectedTruncated).not.toContain("TAIL_SHOULD_TRUNCATE");
 
         try {
+            let driveAttempt = 0;
             const driveFailFetch = vi.fn(async (input: RequestInfo | URL) => {
                 const parsed = new URL(String(input));
                 if (parsed.origin === "https://oauth2.googleapis.com") {
@@ -405,21 +410,46 @@ describe("Google Drive classifier, validation, intent tokens, and provider", () 
                         { status: 200 },
                     );
                 }
+                driveAttempt += 1;
+                if (driveAttempt === 1) {
+                    return new Response(
+                        JSON.stringify({
+                            error: {
+                                code: 403,
+                                status: "PERMISSION_DENIED",
+                                message: "Google Drive API has not been used\nEnable it first.",
+                                errors: [
+                                    {
+                                        reason: "accessNotConfigured",
+                                        message: "Google Drive API has not been used\nEnable it first.",
+                                    },
+                                ],
+                            },
+                        }),
+                        { status: 403 },
+                    );
+                }
+                if (driveAttempt === 2) {
+                    return new Response(
+                        "<html><body>502 Bad Gateway raw-upstream-html</body></html>",
+                        { status: 502, headers: { "Content-Type": "text/html" } },
+                    );
+                }
                 return new Response(
                     JSON.stringify({
                         error: {
-                            code: 403,
-                            status: "PERMISSION_DENIED",
-                            message: "Google Drive API has not been used\nEnable it first.",
+                            code: 429,
+                            status: "RESOURCE_EXHAUSTED",
+                            message: longRawMessage,
                             errors: [
                                 {
-                                    reason: "accessNotConfigured",
-                                    message: "Google Drive API has not been used\nEnable it first.",
+                                    reason: "rateLimitExceeded",
+                                    message: longRawMessage,
                                 },
                             ],
                         },
                     }),
-                    { status: 403 },
+                    { status: 429 },
                 );
             }) as unknown as typeof fetch;
 
@@ -439,14 +469,21 @@ describe("Google Drive classifier, validation, intent tokens, and provider", () 
                 message: "Failed to query Google Drive folders.",
             });
 
-            expect(errorSpy).toHaveBeenCalledWith("[google-drive] Upstream API error", {
-                operation: "search_folder",
-                status: 403,
-                reason: "accessNotConfigured",
-                message: "Google Drive API has not been used Enable it first.",
+            await expect(
+                driveProvider.findOrCreateFolder("Proposals", "root-12345678"),
+            ).rejects.toMatchObject({
+                status: 502,
+                code: "DRIVE_API_ERROR",
+                message: "Failed to query Google Drive folders.",
             });
 
-            errorSpy.mockClear();
+            await expect(
+                driveProvider.findOrCreateFolder("Proposals", "root-12345678"),
+            ).rejects.toMatchObject({
+                status: 502,
+                code: "DRIVE_API_ERROR",
+                message: "Failed to query Google Drive folders.",
+            });
 
             const oauthFailFetch = vi.fn(
                 async () =>
@@ -475,7 +512,24 @@ describe("Google Drive classifier, validation, intent tokens, and provider", () 
                 message: "Failed to refresh Google Drive access token.",
             });
 
-            expect(errorSpy).toHaveBeenCalledWith("[google-drive] Upstream API error", {
+            expect(errorSpy).toHaveBeenCalledTimes(4);
+            expect(errorSpy).toHaveBeenNthCalledWith(1, "[google-drive] Upstream API error", {
+                operation: "search_folder",
+                status: 403,
+                reason: "accessNotConfigured",
+                message: "Google Drive API has not been used Enable it first.",
+            });
+            expect(errorSpy).toHaveBeenNthCalledWith(2, "[google-drive] Upstream API error", {
+                operation: "search_folder",
+                status: 502,
+            });
+            expect(errorSpy).toHaveBeenNthCalledWith(3, "[google-drive] Upstream API error", {
+                operation: "search_folder",
+                status: 429,
+                reason: "rateLimitExceeded",
+                message: expectedTruncated,
+            });
+            expect(errorSpy).toHaveBeenNthCalledWith(4, "[google-drive] Upstream API error", {
                 operation: "oauth_token_refresh",
                 status: 400,
                 reason: "invalid_grant",
@@ -486,6 +540,8 @@ describe("Google Drive classifier, validation, intent tokens, and provider", () 
             expect(serialized).not.toContain(secretClient);
             expect(serialized).not.toContain(secretRefresh);
             expect(serialized).not.toContain(secretAccess);
+            expect(serialized).not.toContain("raw-upstream-html");
+            expect(serialized).not.toContain("TAIL_SHOULD_TRUNCATE");
         } finally {
             errorSpy.mockRestore();
         }
