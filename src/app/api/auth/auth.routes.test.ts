@@ -4,6 +4,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { createDb, type DbConnection } from "@/db";
 import {
     auditLogs,
+    pushSubscriptions,
     rateLimitBuckets,
     userSessions,
     users,
@@ -80,6 +81,9 @@ describe.skipIf(!directUrl)("M2 auth route handlers integration (local Supabase)
     afterAll(async () => {
         if (createdUserIds.length > 0) {
             await conn.db
+                .delete(pushSubscriptions)
+                .where(inArray(pushSubscriptions.userId, createdUserIds));
+            await conn.db
                 .delete(verificationTokens)
                 .where(inArray(verificationTokens.userId, createdUserIds));
             await conn.db
@@ -125,6 +129,29 @@ describe.skipIf(!directUrl)("M2 auth route handlers integration (local Supabase)
 
         createdUserIds.push(created.id);
         return { user: created, defaultPw };
+    }
+
+    const testP256dhKey = Buffer.alloc(65, 9).toString("base64url");
+    const testAuthSecret = Buffer.alloc(16, 5).toString("base64url");
+
+    async function seedPushSubscription(userId: string, label = "Auth Test Device") {
+        const endpoint = `https://fcm.googleapis.com/fcm/send/${randomUUID()}`;
+        await conn.db.insert(pushSubscriptions).values({
+            userId,
+            endpoint,
+            p256dhKey: testP256dhKey,
+            authSecret: testAuthSecret,
+            deviceLabel: label,
+        });
+        return endpoint;
+    }
+
+    async function listUserEndpoints(userId: string): Promise<string[]> {
+        const rows = await conn.db
+            .select({ endpoint: pushSubscriptions.endpoint })
+            .from(pushSubscriptions)
+            .where(eq(pushSubscriptions.userId, userId));
+        return rows.map((r) => r.endpoint);
     }
 
     it("rejects cross-origin and missing-origin POST requests with 403 CSRF_FORBIDDEN", async () => {
@@ -496,5 +523,320 @@ describe.skipIf(!directUrl)("M2 auth route handlers integration (local Supabase)
         } finally {
             sendSpy.mockRestore();
         }
+    });
+
+    it("clears push subscriptions only after valid OTP on password reset-confirm", async () => {
+        const ip = `10.25.${Math.floor(Math.random() * 200) + 1}.${Math.floor(Math.random() * 200) + 1}`;
+        const student = await seedTestUser({
+            systemRole: "MEMBER",
+            universityEmail: `reset-push-${randomUUID().slice(0, 6)}@hnu.edu.ph`,
+            emailVerifiedAt: new Date(),
+        });
+        const bystander = await seedTestUser({ systemRole: "MEMBER" });
+        createdRateKeys.push(
+            `reset:ip:${ip}`,
+            `reset:confirm:ip:${ip}`,
+            `reset:15m:id:${student.user.studentIdNumber.toLowerCase()}`,
+            `reset:1h:id:${student.user.studentIdNumber.toLowerCase()}`,
+        );
+
+        const targetSub = await seedPushSubscription(student.user.id, "Reset Target");
+        const bystanderSub = await seedPushSubscription(bystander.user.id, "Bystander");
+        const targetSess = await createSession(conn.db, {
+            userId: student.user.id,
+            roleTierSnapshot: "MEMBER",
+        });
+
+        const sentCodes: string[] = [];
+        const sendSpy = vi
+            .spyOn(ConsoleEmailProvider.prototype, "send")
+            .mockImplementation(async (input) => {
+                const match = input.text.match(/\b(\d{6})\b/);
+                if (match?.[1]) {
+                    sentCodes.push(match[1]);
+                }
+                return { messageId: "test-reset-push" };
+            });
+
+        try {
+            const reqRes = await resetRequestPost(
+                makePostRequest(
+                    "/api/auth/password/reset-request",
+                    {
+                        studentIdNumber: student.user.studentIdNumber,
+                        email: student.user.universityEmail,
+                    },
+                    { ip },
+                ),
+            );
+            expect(reqRes.status).toBe(200);
+            expect(sentCodes).toHaveLength(1);
+
+            const invalidConfirm = await resetConfirmPost(
+                makePostRequest(
+                    "/api/auth/password/reset-confirm",
+                    {
+                        studentIdNumber: student.user.studentIdNumber,
+                        email: student.user.universityEmail,
+                        code: "000000",
+                        newPassword: "RecoveredStrongPass123",
+                    },
+                    { ip },
+                ),
+            );
+            expect(invalidConfirm.status).toBe(400);
+            expect(await listUserEndpoints(student.user.id)).toEqual([targetSub]);
+
+            const validConfirm = await resetConfirmPost(
+                makePostRequest(
+                    "/api/auth/password/reset-confirm",
+                    {
+                        studentIdNumber: student.user.studentIdNumber,
+                        email: student.user.universityEmail,
+                        code: sentCodes[0],
+                        newPassword: "RecoveredStrongPass123",
+                    },
+                    { ip },
+                ),
+            );
+            expect(validConfirm.status).toBe(200);
+            expect(await getSessionFromToken(conn.db, targetSess.token)).toBeNull();
+            expect(await listUserEndpoints(student.user.id)).toEqual([]);
+            expect(await listUserEndpoints(bystander.user.id)).toEqual([bystanderSub]);
+        } finally {
+            sendSpy.mockRestore();
+        }
+    });
+
+    it("clears push subscriptions only on successful password change", async () => {
+        const target = await seedTestUser({ systemRole: "MEMBER" });
+        const bystander = await seedTestUser({ systemRole: "MEMBER" });
+        const targetSub = await seedPushSubscription(target.user.id, "Change Target");
+        const bystanderSub = await seedPushSubscription(bystander.user.id, "Bystander");
+
+        const s1 = await createSession(conn.db, {
+            userId: target.user.id,
+            roleTierSnapshot: "MEMBER",
+        });
+        cookieJar.value = s1.token;
+
+        const invalidRes = await changePasswordPost(
+            makePostRequest("/api/auth/password/change", {
+                currentPassword: "WrongCurrentPassword123",
+                newPassword: "UpdatedStrongPass123",
+            }),
+        );
+        expect(invalidRes.status).toBe(400);
+        expect(await invalidRes.json()).toMatchObject({
+            error: { code: "INVALID_CURRENT_PASSWORD" },
+        });
+        expect(await listUserEndpoints(target.user.id)).toEqual([targetSub]);
+
+        const okRes = await changePasswordPost(
+            makePostRequest("/api/auth/password/change", {
+                currentPassword: target.defaultPw,
+                newPassword: "UpdatedStrongPass123",
+            }),
+        );
+        expect(okRes.status).toBe(200);
+        expect(await getSessionFromToken(conn.db, s1.token)).toBeNull();
+        expect(await listUserEndpoints(target.user.id)).toEqual([]);
+        expect(await listUserEndpoints(bystander.user.id)).toEqual([bystanderSub]);
+    });
+
+    it("clears stray push subscriptions when held accounts attempt login with valid credentials", async () => {
+        const ip = `10.26.${Math.floor(Math.random() * 200) + 1}.${Math.floor(Math.random() * 200) + 1}`;
+        const disabled = await seedTestUser({ accountStatus: "DISABLED" });
+        const review = await seedTestUser({ accountStatus: "NEEDS_REVIEW" });
+        const bystander = await seedTestUser({ accountStatus: "ACTIVE" });
+
+        createdRateKeys.push(
+            `login:ip:${ip}`,
+            `login:id:${disabled.user.studentIdNumber.toLowerCase()}`,
+            `login:id:${review.user.studentIdNumber.toLowerCase()}`,
+        );
+
+        const disabledSub = await seedPushSubscription(disabled.user.id, "Disabled Stray");
+        const reviewSub = await seedPushSubscription(review.user.id, "Review Stray");
+        const bystanderSub = await seedPushSubscription(bystander.user.id, "Bystander");
+
+        const disabledSess = await createSession(conn.db, {
+            userId: disabled.user.id,
+            roleTierSnapshot: "MEMBER",
+        });
+        const reviewSess = await createSession(conn.db, {
+            userId: review.user.id,
+            roleTierSnapshot: "MEMBER",
+        });
+
+        // Wrong password must NOT clear subscriptions
+        expect(
+            (
+                await loginPost(
+                    makePostRequest(
+                        "/api/auth/login",
+                        { studentIdNumber: disabled.user.studentIdNumber, password: "wrong" },
+                        { ip },
+                    ),
+                )
+            ).status,
+        ).toBe(401);
+        expect(
+            (
+                await loginPost(
+                    makePostRequest(
+                        "/api/auth/login",
+                        { studentIdNumber: review.user.studentIdNumber, password: "wrong" },
+                        { ip },
+                    ),
+                )
+            ).status,
+        ).toBe(401);
+        expect(await listUserEndpoints(disabled.user.id)).toEqual([disabledSub]);
+        expect(await listUserEndpoints(review.user.id)).toEqual([reviewSub]);
+
+        for (const held of [disabled, review]) {
+            const res = await loginPost(
+                makePostRequest(
+                    "/api/auth/login",
+                    { studentIdNumber: held.user.studentIdNumber, password: held.defaultPw },
+                    { ip },
+                ),
+            );
+            expect(res.status).toBe(403);
+            expect(await res.json()).toMatchObject({ error: { code: "ACCOUNT_HOLD" } });
+        }
+
+        expect(await getSessionFromToken(conn.db, disabledSess.token)).toBeNull();
+        expect(await getSessionFromToken(conn.db, reviewSess.token)).toBeNull();
+        expect(await listUserEndpoints(disabled.user.id)).toEqual([]);
+        expect(await listUserEndpoints(review.user.id)).toEqual([]);
+        expect(await listUserEndpoints(bystander.user.id)).toEqual([bystanderSub]);
+    });
+
+    it("removes only the caller's matching pushEndpoint on logout, handles malformed bodies, and cleans up idle-timed-out sessions without allowing replay", async () => {
+        const userA = await seedTestUser({ systemRole: "MEMBER" });
+        const userB = await seedTestUser({ systemRole: "MEMBER" });
+
+        const deviceA = await seedPushSubscription(userA.user.id, "User A Device A");
+        const deviceB = await seedPushSubscription(userA.user.id, "User A Device B");
+        const userBDevice = await seedPushSubscription(userB.user.id, "User B Device");
+
+        // Targeted logout deletes only deviceA
+        const s1 = await createSession(conn.db, {
+            userId: userA.user.id,
+            roleTierSnapshot: "MEMBER",
+        });
+        cookieJar.value = s1.token;
+        const logoutA = await logoutPost(
+            makePostRequest("/api/auth/logout", { pushEndpoint: deviceA }),
+        );
+        expect(logoutA.status).toBe(200);
+        expect(await logoutA.json()).toMatchObject({ data: { loggedOut: true } });
+        expect(await getSessionFromToken(conn.db, s1.token)).toBeNull();
+        expect(await listUserEndpoints(userA.user.id)).toEqual([deviceB]);
+        expect(await listUserEndpoints(userB.user.id)).toEqual([userBDevice]);
+
+        // IDOR check: userA cannot delete userB's endpoint
+        const s2 = await createSession(conn.db, {
+            userId: userA.user.id,
+            roleTierSnapshot: "MEMBER",
+        });
+        cookieJar.value = s2.token;
+        const idorLogout = await logoutPost(
+            makePostRequest("/api/auth/logout", { pushEndpoint: userBDevice }),
+        );
+        expect(idorLogout.status).toBe(200);
+        expect(await getSessionFromToken(conn.db, s2.token)).toBeNull();
+        expect(await listUserEndpoints(userB.user.id)).toEqual([userBDevice]);
+        expect(await listUserEndpoints(userA.user.id)).toEqual([deviceB]);
+
+        // Empty body, {}, malformed JSON, disallowed endpoint, non-string pushEndpoint
+        const edgeRequests = [
+            new Request("http://localhost:3000/api/auth/logout", {
+                method: "POST",
+                headers: { origin: "http://localhost:3000" },
+            }),
+            makePostRequest("/api/auth/logout", {}),
+            new Request("http://localhost:3000/api/auth/logout", {
+                method: "POST",
+                headers: {
+                    origin: "http://localhost:3000",
+                    "content-type": "application/json",
+                },
+                body: "{bad",
+            }),
+            makePostRequest("/api/auth/logout", {
+                pushEndpoint: "https://evil.example.com/push/1",
+            }),
+            makePostRequest("/api/auth/logout", { pushEndpoint: 12345 }),
+        ];
+
+        for (const req of edgeRequests) {
+            const sEdge = await createSession(conn.db, {
+                userId: userA.user.id,
+                roleTierSnapshot: "MEMBER",
+            });
+            cookieJar.value = sEdge.token;
+            const res = await logoutPost(req);
+            expect(res.status).toBe(200);
+            expect(await res.json()).toMatchObject({ data: { loggedOut: true } });
+            expect(await getSessionFromToken(conn.db, sEdge.token)).toBeNull();
+            expect(await listUserEndpoints(userA.user.id)).toEqual([deviceB]);
+        }
+
+        // Idle-timed-out (non-expired, unrevoked) session still cleans up its endpoint
+        const sIdle = await createSession(conn.db, {
+            userId: userA.user.id,
+            roleTierSnapshot: "MEMBER",
+        });
+        await conn.db
+            .update(userSessions)
+            .set({ lastActiveAt: new Date(Date.now() - 25 * 60 * 60 * 1000) })
+            .where(eq(userSessions.id, sIdle.sessionId));
+
+        cookieJar.value = sIdle.token;
+        const idleLogout = await logoutPost(
+            makePostRequest("/api/auth/logout", { pushEndpoint: deviceB }),
+        );
+        expect(idleLogout.status).toBe(200);
+        const [revokedRow] = await conn.db
+            .select({ revokedAt: userSessions.revokedAt })
+            .from(userSessions)
+            .where(eq(userSessions.id, sIdle.sessionId));
+        expect(revokedRow.revokedAt).not.toBeNull();
+        expect(await listUserEndpoints(userA.user.id)).toEqual([]);
+
+        // Replay of the now-revoked token must not delete another device
+        const deviceC = await seedPushSubscription(userA.user.id, "User A Device C");
+        cookieJar.value = sIdle.token;
+        const replayLogout = await logoutPost(
+            makePostRequest("/api/auth/logout", { pushEndpoint: deviceC }),
+        );
+        expect(replayLogout.status).toBe(200);
+        expect(await listUserEndpoints(userA.user.id)).toEqual([deviceC]);
+
+        // Expired (unrevoked) session must not delete a push subscription
+        const sExpired = await createSession(conn.db, {
+            userId: userA.user.id,
+            roleTierSnapshot: "MEMBER",
+        });
+        await conn.db
+            .update(userSessions)
+            .set({ expiresAt: new Date(Date.now() - 60_000) })
+            .where(eq(userSessions.id, sExpired.sessionId));
+
+        cookieJar.value = sExpired.token;
+        const expiredLogout = await logoutPost(
+            makePostRequest("/api/auth/logout", { pushEndpoint: deviceC }),
+        );
+        expect(expiredLogout.status).toBe(200);
+        expect(await expiredLogout.json()).toMatchObject({ data: { loggedOut: true } });
+        const [expiredRow] = await conn.db
+            .select({ revokedAt: userSessions.revokedAt })
+            .from(userSessions)
+            .where(eq(userSessions.id, sExpired.sessionId));
+        expect(expiredRow.revokedAt).not.toBeNull();
+        expect(await listUserEndpoints(userA.user.id)).toEqual([deviceC]);
     });
 });

@@ -25,6 +25,7 @@ import {
     SESSION_COOKIE_NAME,
 } from "@/lib/auth/session";
 import { runAuthorizedTransaction } from "@/lib/auth/tx-guards";
+import { deleteAllUserPushSubscriptions } from "@/lib/notifications/subscriptions";
 
 const changePasswordSchema = z.object({
     currentPassword: z.string().min(1, "Current password is required.").max(200),
@@ -87,6 +88,7 @@ export async function POST(request: Request) {
                     .returning();
 
                 await revokeAllUserSessions(tx, txActor.id, now);
+                await deleteAllUserPushSubscriptions(tx, txActor.id);
                 const nextSession = await createSession(tx, {
                     userId: txActor.id,
                     roleTierSnapshot: updated.systemRole,

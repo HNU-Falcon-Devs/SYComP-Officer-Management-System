@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import { z } from "zod";
 import { getDb } from "@/db";
-import { academicTerms, masterlistImports, userSessions, users } from "@/db/schema";
+import { academicTerms, masterlistImports, pushSubscriptions, userSessions, users } from "@/db/schema";
 import {
     buildMasterlistPreview,
     hashRowsWithBoundedConcurrency,
@@ -131,24 +131,36 @@ export async function POST(request: Request) {
                 }
 
                 if (missingIds.length > 0) {
-                    await tx
+                    const flaggedRows = await tx
                         .update(users)
                         .set({
                             accountStatus: "NEEDS_REVIEW",
                             statusReason: "MISSING_FROM_MASTERLIST",
                             updatedAt: now,
                         })
-                        .where(and(inArray(users.id, missingIds), eq(users.accountStatus, "ACTIVE")));
-
-                    await tx
-                        .update(userSessions)
-                        .set({ revokedAt: now })
                         .where(
                             and(
-                                inArray(userSessions.userId, missingIds),
-                                isNull(userSessions.revokedAt),
+                                inArray(users.id, missingIds),
+                                eq(users.accountStatus, "ACTIVE"),
                             ),
-                        );
+                        )
+                        .returning({ id: users.id });
+
+                    const flaggedUserIds = flaggedRows.map((row) => row.id);
+                    if (flaggedUserIds.length > 0) {
+                        await tx
+                            .update(userSessions)
+                            .set({ revokedAt: now })
+                            .where(
+                                and(
+                                    inArray(userSessions.userId, flaggedUserIds),
+                                    isNull(userSessions.revokedAt),
+                                ),
+                            );
+                        await tx
+                            .delete(pushSubscriptions)
+                            .where(inArray(pushSubscriptions.userId, flaggedUserIds));
+                    }
                 }
 
                 const flaggedReviewCount = preview.warnings.length + missingToFlag.length;

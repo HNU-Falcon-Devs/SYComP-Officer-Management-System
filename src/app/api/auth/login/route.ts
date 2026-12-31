@@ -19,6 +19,7 @@ import {
     revokeAllUserSessions,
     SESSION_COOKIE_NAME,
 } from "@/lib/auth/session";
+import { deleteAllUserPushSubscriptions } from "@/lib/notifications/subscriptions";
 import { consumeRateLimit } from "@/lib/security/rate-limit";
 
 const loginSchema = z.object({
@@ -101,6 +102,7 @@ export async function POST(request: Request) {
 
         if (user.accountStatus !== "ACTIVE") {
             await revokeAllUserSessions(db, user.id, now);
+            await deleteAllUserPushSubscriptions(db, user.id);
             return apiError(
                 403,
                 "ACCOUNT_HOLD",

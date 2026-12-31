@@ -97,7 +97,7 @@
 
 ### Phase 2A: Lifecycle Cleanup Hooks `[Track A — @itsMarchus]` · `feat/a-notifications-cleanup`
 
-- [ ] Invoke `deleteAllUserPushSubscriptions(tx, userId)` on account disable/review hold, role downgrade, and logout/reset lifecycle paths as appropriate
+- [x] Invoke `deleteAllUserPushSubscriptions(tx, userId)` on account disable/review hold, role downgrade, and logout/reset lifecycle paths as appropriate
 
 ### Phase 2B: UI, Service Worker & Domain Triggers `[Track B — @Syris-EkzD]` · `feat/b-notifications-ui`
 

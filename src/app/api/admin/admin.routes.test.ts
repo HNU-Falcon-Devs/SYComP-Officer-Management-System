@@ -8,6 +8,7 @@ import {
     masterlistImports,
     meetings,
     officerAppointments,
+    pushSubscriptions,
     userSessions,
     users,
 } from "@/db/schema";
@@ -138,6 +139,9 @@ describe.skipIf(!directUrl)("M2A admin Terms, Masterlist, and Directory routes (
         }
         if (createdUserIds.length > 0) {
             await conn.db
+                .delete(pushSubscriptions)
+                .where(inArray(pushSubscriptions.userId, createdUserIds));
+            await conn.db
                 .delete(userSessions)
                 .where(inArray(userSessions.userId, createdUserIds));
         }
@@ -173,6 +177,29 @@ describe.skipIf(!directUrl)("M2A admin Terms, Masterlist, and Directory routes (
         });
         cookieJar.value = sess.token;
         return sess.token;
+    }
+
+    const testP256dhKey = Buffer.alloc(65, 9).toString("base64url");
+    const testAuthSecret = Buffer.alloc(16, 5).toString("base64url");
+
+    async function createTestPushSubscription(userId: string, label = "Test Device") {
+        const endpoint = `https://fcm.googleapis.com/fcm/send/${randomUUID()}`;
+        await conn.db.insert(pushSubscriptions).values({
+            userId,
+            endpoint,
+            p256dhKey: testP256dhKey,
+            authSecret: testAuthSecret,
+            deviceLabel: label,
+        });
+        return endpoint;
+    }
+
+    async function listUserEndpoints(userId: string): Promise<string[]> {
+        const rows = await conn.db
+            .select({ endpoint: pushSubscriptions.endpoint })
+            .from(pushSubscriptions)
+            .where(eq(pushSubscriptions.userId, userId));
+        return rows.map((r) => r.endpoint);
     }
 
     it("enforces RBAC (403) and CSRF (403) across M2A endpoints", async () => {
@@ -1241,4 +1268,397 @@ describe.skipIf(!directUrl)("M2A admin Terms, Masterlist, and Directory routes (
             await restoreOriginalActiveTerm();
         }
     }, 20_000);
+
+    it("clears push subscriptions on status holds and admin password reset while preserving bystander and LAST_SUPER_ADMIN subscriptions", async () => {
+        const superAdmin = await createTestUser("SUPER_ADMIN");
+        const target = await createTestUser("OFFICER");
+        const bystander = await createTestUser("MEMBER");
+
+        const targetSub1 = await createTestPushSubscription(target.id, "Target Phone");
+        await createTestPushSubscription(target.id, "Target Laptop");
+        const bystanderSub = await createTestPushSubscription(bystander.id, "Bystander Phone");
+        const superAdminSub = await createTestPushSubscription(superAdmin.id, "Admin Phone");
+
+        const targetSess = await createSession(conn.db, {
+            userId: target.id,
+            roleTierSnapshot: "OFFICER",
+        });
+
+        await signInAs(superAdmin);
+
+        // ACTIVE -> DISABLED wipes target subscriptions, keeps bystander
+        const disableRes = await updateStatusPost(
+            makeRequest(`/api/admin/users/${target.id}/status`, "PATCH", {
+                accountStatus: "DISABLED",
+                reason: "Graduated BSCS 2026.",
+            }),
+            { params: Promise.resolve({ id: target.id }) },
+        );
+        expect(disableRes.status).toBe(200);
+        expect(await getSessionFromToken(conn.db, targetSess.token)).toBeNull();
+        expect(await listUserEndpoints(target.id)).toEqual([]);
+        expect(await listUserEndpoints(bystander.id)).toEqual([bystanderSub]);
+
+        // Reactivation (DISABLED -> ACTIVE) preserves existing subscriptions
+        const strayBeforeReactivate = await createTestPushSubscription(target.id, "Reactivate Keep");
+        const reactivateRes = await updateStatusPost(
+            makeRequest(`/api/admin/users/${target.id}/status`, "PATCH", {
+                accountStatus: "ACTIVE",
+                reason: "Reinstated for next semester.",
+            }),
+            { params: Promise.resolve({ id: target.id }) },
+        );
+        expect(reactivateRes.status).toBe(200);
+        expect(await listUserEndpoints(target.id)).toEqual([strayBeforeReactivate]);
+
+        // ACTIVE -> NEEDS_REVIEW wipes target subscriptions, keeps bystander
+        const reviewRes = await updateStatusPost(
+            makeRequest(`/api/admin/users/${target.id}/status`, "PATCH", {
+                accountStatus: "NEEDS_REVIEW",
+                reason: "Flagged for enrollment verification.",
+            }),
+            { params: Promise.resolve({ id: target.id }) },
+        );
+        expect(reviewRes.status).toBe(200);
+        expect(await listUserEndpoints(target.id)).toEqual([]);
+        expect(await listUserEndpoints(bystander.id)).toEqual([bystanderSub]);
+
+        // 409 LAST_SUPER_ADMIN preserves subscriptions
+        const otherActiveAdmins = await conn.db
+            .select({ id: users.id, statusReason: users.statusReason })
+            .from(users)
+            .where(
+                and(
+                    eq(users.systemRole, "SUPER_ADMIN"),
+                    eq(users.accountStatus, "ACTIVE"),
+                    notInArray(users.id, [superAdmin.id]),
+                ),
+            );
+        if (otherActiveAdmins.length > 0) {
+            await conn.db
+                .update(users)
+                .set({ accountStatus: "NEEDS_REVIEW", statusReason: "Push LAST_SA guard test" })
+                .where(inArray(users.id, otherActiveAdmins.map((u) => u.id)));
+        }
+
+        try {
+            for (const status of ["DISABLED", "NEEDS_REVIEW"] as const) {
+                const blocked = await updateStatusPost(
+                    makeRequest(`/api/admin/users/${superAdmin.id}/status`, "PATCH", {
+                        accountStatus: status,
+                        reason: "Attempt to hold last active super admin.",
+                    }),
+                    { params: Promise.resolve({ id: superAdmin.id }) },
+                );
+                expect(blocked.status).toBe(409);
+                expect(await listUserEndpoints(superAdmin.id)).toEqual([superAdminSub]);
+            }
+        } finally {
+            for (const other of otherActiveAdmins) {
+                await conn.db
+                    .update(users)
+                    .set({ accountStatus: "ACTIVE", statusReason: other.statusReason })
+                    .where(eq(users.id, other.id));
+            }
+        }
+
+        // Admin password reset wipes target subscriptions alongside sessions
+        const resetTargetSess = await createSession(conn.db, {
+            userId: target.id,
+            roleTierSnapshot: "OFFICER",
+        });
+        await createTestPushSubscription(target.id, "Pre-Reset Device");
+        expect(targetSub1).toBeTruthy();
+
+        const resetRes = await resetPasswordPost(
+            makeRequest(`/api/admin/users/${target.id}/reset-password`, "POST", {
+                reason: "In-person identity verified at SYComP office.",
+            }),
+            { params: Promise.resolve({ id: target.id }) },
+        );
+        expect(resetRes.status).toBe(200);
+        expect(await getSessionFromToken(conn.db, resetTargetSess.token)).toBeNull();
+        expect(await listUserEndpoints(target.id)).toEqual([]);
+        expect(await listUserEndpoints(bystander.id)).toEqual([bystanderSub]);
+    });
+
+    it("wipes push subscriptions and revokes sessions only for members flagged NEEDS_REVIEW by masterlist commit", async () => {
+        const superAdmin = await createTestUser("SUPER_ADMIN");
+        const presentMember = await createTestUser("MEMBER");
+        const missingMember = await createTestUser("MEMBER");
+
+        const presentSub = await createTestPushSubscription(presentMember.id, "Present Member");
+        await createTestPushSubscription(missingMember.id, "Missing Member");
+
+        const presentSess = await createSession(conn.db, {
+            userId: presentMember.id,
+            roleTierSnapshot: "MEMBER",
+        });
+        const missingSess = await createSession(conn.db, {
+            userId: missingMember.id,
+            roleTierSnapshot: "MEMBER",
+        });
+
+        const preExistingActiveMembers = await conn.db
+            .select({ id: users.id, statusReason: users.statusReason })
+            .from(users)
+            .where(
+                and(
+                    eq(users.accountStatus, "ACTIVE"),
+                    eq(users.systemRole, "MEMBER"),
+                    notInArray(users.id, [presentMember.id, missingMember.id]),
+                ),
+            );
+
+        await signInAs(superAdmin);
+
+        try {
+            const commitRes = await commitPost(
+                makeRequest("/api/admin/masterlist/commit", "POST", {
+                    sourceFilename: "push-cleanup-test.csv",
+                    rows: [
+                        {
+                            rowNumber: 2,
+                            studentIdNumber: presentMember.studentIdNumber,
+                            firstName: presentMember.firstName,
+                            middleName: null,
+                            lastName: presentMember.lastName,
+                            fullName: presentMember.fullName,
+                        },
+                    ],
+                    flagMissingAsNeedsReview: true,
+                }),
+            );
+            expect(commitRes.status).toBe(201);
+            const commitBody = await commitRes.json();
+            createdImportIds.push(commitBody.data.importRecord.id);
+
+            const [flaggedRow] = await conn.db
+                .select({ accountStatus: users.accountStatus, statusReason: users.statusReason })
+                .from(users)
+                .where(eq(users.id, missingMember.id));
+            const [keptRow] = await conn.db
+                .select({ accountStatus: users.accountStatus })
+                .from(users)
+                .where(eq(users.id, presentMember.id));
+
+            expect(flaggedRow).toEqual({
+                accountStatus: "NEEDS_REVIEW",
+                statusReason: "MISSING_FROM_MASTERLIST",
+            });
+            expect(await getSessionFromToken(conn.db, missingSess.token)).toBeNull();
+            expect(await listUserEndpoints(missingMember.id)).toEqual([]);
+
+            expect(keptRow.accountStatus).toBe("ACTIVE");
+            expect(await getSessionFromToken(conn.db, presentSess.token)).not.toBeNull();
+            expect(await listUserEndpoints(presentMember.id)).toEqual([presentSub]);
+        } finally {
+            for (const other of preExistingActiveMembers) {
+                await conn.db
+                    .update(users)
+                    .set({ accountStatus: "ACTIVE", statusReason: other.statusReason })
+                    .where(eq(users.id, other.id));
+            }
+        }
+    });
+
+    it("wipes push subscriptions on role downgrade and preserves them on unchanged or promoted roles", async () => {
+        expect(originalActiveTermId).toBeTruthy();
+        const activeTermId = originalActiveTermId!;
+        const superAdmin = await createTestUser("SUPER_ADMIN");
+        await signInAs(superAdmin);
+
+        // 1. Direct recomputeUserSystemRole: downgrade wipes, unchanged/promotion keeps
+        const directDowngrade = await createTestUser("OFFICER");
+        const directDowngradeSub = await createTestPushSubscription(directDowngrade.id, "Direct Down");
+        const directDowngradeSess = await createSession(conn.db, {
+            userId: directDowngrade.id,
+            roleTierSnapshot: "OFFICER",
+        });
+        expect(directDowngradeSub).toBeTruthy();
+
+        const directPromote = await createTestUser("MEMBER");
+        const directPromoteSub = await createTestPushSubscription(directPromote.id, "Direct Promote");
+        await conn.db.insert(officerAppointments).values({
+            userId: directPromote.id,
+            academicTermId: activeTermId,
+            positionTitle: `Direct Promo ${randomUUID().slice(0, 6)}`,
+            grantedSystemRole: "OFFICER",
+            isCurrent: true,
+            appointedBy: superAdmin.id,
+        });
+
+        const unchangedMember = await createTestUser("MEMBER");
+        const unchangedSub = await createTestPushSubscription(unchangedMember.id, "Unchanged");
+
+        const downRes = await recomputeUserSystemRole(conn.db, directDowngrade.id, activeTermId);
+        expect(downRes?.downgraded).toBe(true);
+        expect(await getSessionFromToken(conn.db, directDowngradeSess.token)).toBeNull();
+        expect(await listUserEndpoints(directDowngrade.id)).toEqual([]);
+
+        const promRes = await recomputeUserSystemRole(conn.db, directPromote.id, activeTermId);
+        expect(promRes?.downgraded).toBe(false);
+        expect(promRes?.nextRole).toBe("OFFICER");
+        expect(await listUserEndpoints(directPromote.id)).toEqual([directPromoteSub]);
+
+        const sameRes = await recomputeUserSystemRole(conn.db, unchangedMember.id, activeTermId);
+        expect(sameRes?.downgraded).toBe(false);
+        expect(await listUserEndpoints(unchangedMember.id)).toEqual([unchangedSub]);
+
+        // 2. Ending an appointment wipes downgraded officer's subscriptions, preserves promoted/kept officers
+        const officerToEnd = await createTestUser("MEMBER");
+        const officerToKeep = await createTestUser("MEMBER");
+        const endSub = await createTestPushSubscription(officerToEnd.id, "End Appt");
+        const keepSub = await createTestPushSubscription(officerToKeep.id, "Keep Appt");
+
+        const endApptRes = await appointmentsPost(
+            makeRequest(`/api/admin/terms/${activeTermId}/appointments`, "POST", {
+                userId: officerToEnd.id,
+                positionTitle: `End Sub Test ${randomUUID().slice(0, 6)}`,
+                grantedSystemRole: "OFFICER",
+            }),
+            { params: Promise.resolve({ id: activeTermId }) },
+        );
+        expect(endApptRes.status).toBe(201);
+        const endApptId = (await endApptRes.json()).data.appointment.id as string;
+
+        const keepApptRes = await appointmentsPost(
+            makeRequest(`/api/admin/terms/${activeTermId}/appointments`, "POST", {
+                userId: officerToKeep.id,
+                positionTitle: `Keep Sub Test ${randomUUID().slice(0, 6)}`,
+                grantedSystemRole: "OFFICER",
+            }),
+            { params: Promise.resolve({ id: activeTermId }) },
+        );
+        expect(keepApptRes.status).toBe(201);
+
+        // Promotion via appointment preserves existing push subscription
+        expect(await listUserEndpoints(officerToEnd.id)).toEqual([endSub]);
+        expect(await listUserEndpoints(officerToKeep.id)).toEqual([keepSub]);
+
+        const endedRes = await endAppointmentPatch(
+            makeRequest(
+                `/api/admin/terms/${activeTermId}/appointments/${endApptId}`,
+                "PATCH",
+                { action: "END" },
+            ),
+            { params: Promise.resolve({ id: activeTermId, appointmentId: endApptId }) },
+        );
+        expect(endedRes.status).toBe(200);
+        expect(await listUserEndpoints(officerToEnd.id)).toEqual([]);
+        expect(await listUserEndpoints(officerToKeep.id)).toEqual([keepSub]);
+
+        // 3. Term rollover and close
+        try {
+            const termOutCode = `PO-${randomUUID().slice(0, 6).toUpperCase()}`;
+            const termOutRes = await termsPost(
+                makeRequest("/api/admin/terms", "POST", {
+                    code: termOutCode,
+                    name: `Term ${termOutCode}`,
+                    startDate: "2033-01-01",
+                    endDate: "2033-05-01",
+                }),
+            );
+            expect(termOutRes.status).toBe(201);
+            const termOut = (await termOutRes.json()).data.term as { id: string };
+            createdTermIds.push(termOut.id);
+
+            expect(
+                (
+                    await activateTermPost(
+                        makeRequest(`/api/admin/terms/${termOut.id}/activate`, "POST", {}),
+                        { params: Promise.resolve({ id: termOut.id }) },
+                    )
+                ).status,
+            ).toBe(200);
+
+            const outgoingDrop = await createTestUser("MEMBER");
+            const reappointed = await createTestUser("MEMBER");
+            const preStaged = await createTestUser("MEMBER");
+
+            await appointmentsPost(
+                makeRequest(`/api/admin/terms/${termOut.id}/appointments`, "POST", {
+                    userId: outgoingDrop.id,
+                    positionTitle: "Outgoing Officer",
+                    grantedSystemRole: "OFFICER",
+                }),
+                { params: Promise.resolve({ id: termOut.id }) },
+            );
+            await appointmentsPost(
+                makeRequest(`/api/admin/terms/${termOut.id}/appointments`, "POST", {
+                    userId: reappointed.id,
+                    positionTitle: "Continuing Exec",
+                    grantedSystemRole: "EXECUTIVE",
+                }),
+                { params: Promise.resolve({ id: termOut.id }) },
+            );
+
+            await createTestPushSubscription(outgoingDrop.id, "Outgoing Phone");
+            const reappointedSub = await createTestPushSubscription(reappointed.id, "Reappointed Phone");
+            const preStagedSub = await createTestPushSubscription(preStaged.id, "PreStaged Phone");
+
+            const dropSess = await createSession(conn.db, {
+                userId: outgoingDrop.id,
+                roleTierSnapshot: "OFFICER",
+            });
+            const keepSess = await createSession(conn.db, {
+                userId: reappointed.id,
+                roleTierSnapshot: "EXECUTIVE",
+            });
+
+            const termNextCode = `PN-${randomUUID().slice(0, 6).toUpperCase()}`;
+            const termNextRes = await termsPost(
+                makeRequest("/api/admin/terms", "POST", {
+                    code: termNextCode,
+                    name: `Term ${termNextCode}`,
+                    startDate: "2033-06-01",
+                    endDate: "2033-10-01",
+                }),
+            );
+            expect(termNextRes.status).toBe(201);
+            const termNext = (await termNextRes.json()).data.term as { id: string };
+            createdTermIds.push(termNext.id);
+
+            await appointmentsPost(
+                makeRequest(`/api/admin/terms/${termNext.id}/appointments`, "POST", {
+                    userId: reappointed.id,
+                    positionTitle: "President",
+                    grantedSystemRole: "EXECUTIVE",
+                }),
+                { params: Promise.resolve({ id: termNext.id }) },
+            );
+            await appointmentsPost(
+                makeRequest(`/api/admin/terms/${termNext.id}/appointments`, "POST", {
+                    userId: preStaged.id,
+                    positionTitle: "Auditor",
+                    grantedSystemRole: "OFFICER",
+                }),
+                { params: Promise.resolve({ id: termNext.id }) },
+            );
+
+            const rolloverRes = await activateTermPost(
+                makeRequest(`/api/admin/terms/${termNext.id}/activate`, "POST", {}),
+                { params: Promise.resolve({ id: termNext.id }) },
+            );
+            expect(rolloverRes.status).toBe(200);
+
+            expect(await getSessionFromToken(conn.db, dropSess.token)).toBeNull();
+            expect(await listUserEndpoints(outgoingDrop.id)).toEqual([]);
+            expect(await getSessionFromToken(conn.db, keepSess.token)).not.toBeNull();
+            expect(await listUserEndpoints(reappointed.id)).toEqual([reappointedSub]);
+            expect(await listUserEndpoints(preStaged.id)).toEqual([preStagedSub]);
+
+            const closeRes = await closeTermPost(
+                makeRequest(`/api/admin/terms/${termNext.id}/close`, "POST", {}),
+                { params: Promise.resolve({ id: termNext.id }) },
+            );
+            expect(closeRes.status).toBe(200);
+
+            expect(await getSessionFromToken(conn.db, keepSess.token)).toBeNull();
+            expect(await listUserEndpoints(reappointed.id)).toEqual([]);
+            expect(await listUserEndpoints(preStaged.id)).toEqual([]);
+        } finally {
+            await restoreOriginalActiveTerm();
+        }
+    });
 });
