@@ -1170,7 +1170,9 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
     it("seeds database idempotently across repeated seedDatabase() runs", async () => {
         await withDisposableDb("sycomp_seed", async (dbUrl) => {
             const verifyConn = createDb(dbUrl, { max: 1 });
+            const previousSeedIncludeDemo = process.env.SEED_INCLUDE_DEMO;
             try {
+                delete process.env.SEED_INCLUDE_DEMO;
                 await migrate(verifyConn.db, { migrationsFolder: "./drizzle" });
 
                 await seedDatabase(dbUrl);
@@ -1207,6 +1209,11 @@ describe.skipIf(!directUrl)("M1 real-PostgreSQL schema, RLS, triggers, and secur
                     await verifyPassword(normalizeDefaultPassword("Adviser", "ADMIN-0001"), admin!.passwordHash),
                 ).toBe(true);
             } finally {
+                if (previousSeedIncludeDemo === undefined) {
+                    delete process.env.SEED_INCLUDE_DEMO;
+                } else {
+                    process.env.SEED_INCLUDE_DEMO = previousSeedIncludeDemo;
+                }
                 await verifyConn.client.end({ timeout: 5 });
             }
         });
