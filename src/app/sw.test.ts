@@ -259,4 +259,37 @@ it("handles notificationclick by focusing and navigating a same-origin client or
         notification: { close, data: { actionUrl: "/portal/announcements" } },
     });
     expect(openWindow).toHaveBeenLastCalledWith("https://example.test/portal/announcements");
+
+    // Falls back to openWindow when client.focus rejects
+    const failingFocus = vi.fn().mockRejectedValueOnce(new Error("cannot focus"));
+    const skippedNavigate = vi.fn();
+    matchAll.mockResolvedValueOnce([
+        { url: "https://example.test/portal", focus: failingFocus, navigate: skippedNavigate },
+    ]);
+    await dispatchSwEvent("notificationclick", {
+        notification: { close, data: { actionUrl: "/tasks" } },
+    });
+    expect(skippedNavigate).not.toHaveBeenCalled();
+    expect(openWindow).toHaveBeenLastCalledWith("https://example.test/tasks");
+
+    // Falls back to openWindow when client.navigate is absent on a different route
+    const focusNoNav = vi.fn().mockResolvedValue(undefined);
+    matchAll.mockResolvedValueOnce([{ url: "https://example.test/dashboard", focus: focusNoNav }]);
+    await dispatchSwEvent("notificationclick", {
+        notification: { close, data: { actionUrl: "/portal/calendar" } },
+    });
+    expect(focusNoNav).toHaveBeenCalledTimes(1);
+    expect(openWindow).toHaveBeenLastCalledWith("https://example.test/portal/calendar");
+
+    // Stays focused without openWindow when already on targetUrl (even without navigate)
+    const openWindowCallsBefore = openWindow.mock.calls.length;
+    const focusSameUrl = vi.fn().mockResolvedValue(undefined);
+    matchAll.mockResolvedValueOnce([
+        { url: "https://example.test/portal/calendar", focus: focusSameUrl },
+    ]);
+    await dispatchSwEvent("notificationclick", {
+        notification: { close, data: { actionUrl: "/portal/calendar" } },
+    });
+    expect(focusSameUrl).toHaveBeenCalledTimes(1);
+    expect(openWindow).toHaveBeenCalledTimes(openWindowCallsBefore);
 });

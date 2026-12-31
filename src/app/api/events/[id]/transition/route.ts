@@ -22,6 +22,7 @@ import {
 } from "@/lib/notifications/recipients";
 import { createNotificationsInTx } from "@/lib/notifications/service";
 import type { PendingPushBatch } from "@/lib/notifications/types";
+import { notifyProposalSubmittedInTx } from "../../_lib/notifications";
 import { loadEventDetailByIdOrSlug, loadEventProposalReviews } from "../../_lib/queries";
 import {
     ALLOWED_EVENT_TRANSITIONS,
@@ -304,30 +305,13 @@ export async function POST(
                         })),
                     });
                 } else if (input.action === "SUBMIT" || input.action === "RESUBMIT") {
-                    const eligible = await resolveEligibleRecipients(tx, {
-                        audience: "EXECUTIVES_ONLY",
-                        excludeActorId: actor.id,
-                    });
-                    pendingPush = await createNotificationsInTx(tx, {
+                    pendingPush = await notifyProposalSubmittedInTx(tx, {
                         academicTermId: existing.academicTermId,
-                        category: "PROPOSAL_SUBMITTED",
-                        visibility: "OFFICERS_ONLY",
-                        title:
-                            input.action === "RESUBMIT"
-                                ? "Event proposal resubmitted"
-                                : "Event proposal submitted",
-                        body: existing.title,
-                        entityType: "event",
-                        entityId: existing.id,
+                        eventId: existing.id,
+                        slug: existing.slug,
+                        eventTitle: existing.title,
                         actorId: actor.id,
-                        recipients: eligible.map((recipient) => ({
-                            userId: recipient.userId,
-                            actionUrl: resolveNotificationActionUrl(recipient.systemRole, {
-                                kind: "event",
-                                slug: existing.slug,
-                                tab: "overview",
-                            }),
-                        })),
+                        resubmitted: input.action === "RESUBMIT",
                     });
                 } else if (
                     input.action === "APPROVE" ||

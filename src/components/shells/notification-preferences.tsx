@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { Bell, BellOff, BellRing, Info, Loader2, Smartphone, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { ROUTES } from "@/config/routes";
@@ -23,6 +23,7 @@ import {
     isPushSupportedInBrowser,
     sha256Hex,
     urlBase64ToUint8Array,
+    waitForServiceWorkerActivation,
 } from "./push-client";
 
 export type PushEnvironmentState =
@@ -72,18 +73,18 @@ export function NotificationPreferencesView({
     let statusBadge = <Badge variant="neutral">In-app only</Badge>;
     if (loading) {
         statusBadge = <Skeleton className="h-6 w-24 rounded-full" />;
-    } else if (status?.pushEnabled && isEnabledHere) {
-        statusBadge = (
-            <Badge variant="success">
-                <BellRing className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                Enabled on this device
-            </Badge>
-        );
-    } else if (status?.pushEnabled && envState === "denied") {
+    } else if (status?.pushEnabled && (envState === "denied" || permission === "denied")) {
         statusBadge = (
             <Badge variant="warning">
                 <BellOff className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
                 Blocked
+            </Badge>
+        );
+    } else if (status?.pushEnabled && envState === "ready" && isEnabledHere) {
+        statusBadge = (
+            <Badge variant="success">
+                <BellRing className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                Enabled on this device
             </Badge>
         );
     }
@@ -182,18 +183,29 @@ export function NotificationPreferencesView({
                         ) : envState === "no_sw" ? (
                             <div
                                 role="status"
-                                className="flex items-start gap-2.5 rounded-md border border-border bg-muted px-4 py-3 text-sm text-muted-foreground"
+                                className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-border bg-muted px-4 py-3 text-sm text-muted-foreground"
                             >
-                                <Info
-                                    className="mt-0.5 size-4 shrink-0"
-                                    strokeWidth={1.75}
-                                    aria-hidden="true"
-                                />
-                                <p>
-                                    No active Service Worker is registered for this session (for
-                                    example, in local development or restricted browsing modes).
-                                    Your in-app notification feed remains active.
-                                </p>
+                                <div className="flex min-w-0 flex-1 basis-56 items-start gap-2.5">
+                                    <Info
+                                        className="mt-0.5 size-4 shrink-0"
+                                        strokeWidth={1.75}
+                                        aria-hidden="true"
+                                    />
+                                    <p>
+                                        No active Service Worker is registered for this session yet.
+                                        First-time setup may still be finishing (or unavailable in
+                                        local development or restricted browsing modes). Your in-app
+                                        notification feed remains active.
+                                    </p>
+                                </div>
+                                <Button
+                                    variant="secondary"
+                                    size="sm"
+                                    disabled={busy}
+                                    onClick={onRetry}
+                                >
+                                    Retry
+                                </Button>
                             </div>
                         ) : envState === "denied" || permission === "denied" ? (
                             <div
@@ -398,24 +410,83 @@ function isInvalidStateError(error: unknown): boolean {
     return false;
 }
 
-export function NotificationPreferences() {
-    const [loading, setLoading] = useState(true);
-    const [error, setError] = useState<string | null>(null);
-    const [status, setStatus] = useState<PushSubscriptionStatusDto | null>(null);
-    const [envState, setEnvState] = useState<PushEnvironmentState>("checking");
-    const [permission, setPermission] = useState<NotificationPermission | "unsupported">(
-        "unsupported",
-    );
-    const [localEndpointHash, setLocalEndpointHash] = useState<string | null>(null);
-    const [submittingAction, setSubmittingAction] = useState<string | null>(null);
+export interface NotificationPreferencesCallbacks {
+    setLoading: (loading: boolean) => void;
+    setError: (error: string | null) => void;
+    setStatus: (status: PushSubscriptionStatusDto | null) => void;
+    setEnvState: (envState: PushEnvironmentState) => void;
+    setPermission: (permission: NotificationPermission | "unsupported") => void;
+    setLocalEndpointHash: (hash: string | null) => void;
+    setSubmittingAction: (action: string | null) => void;
+}
 
-    const loadState = useCallback(async (showSpinner = false) => {
+export interface NotificationPreferencesDeps {
+    fetchImpl?: typeof fetch;
+    notify?: {
+        success: (message: string) => void;
+        error: (message: string) => void;
+    };
+    isIosNonStandalone?: () => boolean;
+    isPushSupportedInBrowser?: () => boolean;
+    getNotificationPermission?: () => NotificationPermission;
+    requestNotificationPermission?: () => Promise<NotificationPermission>;
+    getServiceWorkerRegistration?: () => Promise<ServiceWorkerRegistration | undefined>;
+    waitForActivation?: (
+        registration: ServiceWorkerRegistration,
+        timeoutMs?: number,
+    ) => Promise<boolean>;
+    getCurrentSubscription?: (timeoutMs?: number) => Promise<PushSubscription | null>;
+    hashEndpoint?: (value: string) => Promise<string | null>;
+    sleep?: (ms: number) => Promise<void>;
+    swRetryDelayMs?: number;
+    activationTimeoutMs?: number;
+}
+
+export function createNotificationPreferencesController(
+    callbacks: NotificationPreferencesCallbacks,
+    deps: NotificationPreferencesDeps = {},
+) {
+    const fetchImpl = deps.fetchImpl ?? ((...args) => globalThis.fetch(...args));
+    const notify = deps.notify ?? { success: toast.success, error: toast.error };
+    const checkIosNonStandalone = deps.isIosNonStandalone ?? isIosNonStandalone;
+    const checkPushSupported = deps.isPushSupportedInBrowser ?? isPushSupportedInBrowser;
+    const getNotificationPermission =
+        deps.getNotificationPermission ?? (() => Notification.permission);
+    const requestNotificationPermission =
+        deps.requestNotificationPermission ?? (() => Notification.requestPermission());
+    const getServiceWorkerRegistration =
+        deps.getServiceWorkerRegistration ?? (() => navigator.serviceWorker.getRegistration("/"));
+    const waitForActivation = deps.waitForActivation ?? waitForServiceWorkerActivation;
+    const getCurrentSubscription =
+        deps.getCurrentSubscription ?? getCurrentPushSubscriptionWithTimeout;
+    const hashEndpoint = deps.hashEndpoint ?? sha256Hex;
+    const sleep =
+        deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+    const swRetryDelayMs = deps.swRetryDelayMs ?? 350;
+    const activationTimeoutMs = deps.activationTimeoutMs ?? 4_000;
+
+    let currentStatus: PushSubscriptionStatusDto | null = null;
+    let currentLocalEndpointHash: string | null = null;
+    let loadSeq = 0;
+
+    function applyStatus(next: PushSubscriptionStatusDto | null) {
+        currentStatus = next;
+        callbacks.setStatus(next);
+    }
+
+    function applyLocalEndpointHash(next: string | null) {
+        currentLocalEndpointHash = next;
+        callbacks.setLocalEndpointHash(next);
+    }
+
+    async function loadState(showSpinner = false): Promise<void> {
+        const seq = ++loadSeq;
         if (showSpinner) {
-            setLoading(true);
-            setError(null);
+            callbacks.setLoading(true);
+            callbacks.setError(null);
         }
         try {
-            const response = await fetch(ROUTES.api.notifications.subscriptions, {
+            const response = await fetchImpl(ROUTES.api.notifications.subscriptions, {
                 method: "GET",
                 credentials: "same-origin",
                 cache: "no-store",
@@ -424,111 +495,143 @@ export function NotificationPreferences() {
                 throw new Error("Could not load notification settings.");
             }
             const payload = (await response.json()) as { data?: PushSubscriptionStatusDto };
+            if (seq !== loadSeq) {
+                return;
+            }
             if (!payload.data) {
                 throw new Error("Invalid notification settings response.");
             }
-            setStatus(payload.data);
-            setError(null);
+            applyStatus(payload.data);
+            callbacks.setError(null);
 
-            if (isIosNonStandalone()) {
-                setPermission("unsupported");
-                setEnvState("ios_non_standalone");
-                setLocalEndpointHash(null);
+            if (checkIosNonStandalone()) {
+                callbacks.setPermission("unsupported");
+                callbacks.setEnvState("ios_non_standalone");
+                applyLocalEndpointHash(null);
                 return;
             }
 
-            if (!isPushSupportedInBrowser()) {
-                setPermission("unsupported");
-                setEnvState("unsupported");
-                setLocalEndpointHash(null);
+            if (!checkPushSupported()) {
+                callbacks.setPermission("unsupported");
+                callbacks.setEnvState("unsupported");
+                applyLocalEndpointHash(null);
                 return;
             }
 
-            const currentPermission = Notification.permission;
-            setPermission(currentPermission);
+            const currentPermission = getNotificationPermission();
+            callbacks.setPermission(currentPermission);
 
-            const registration = await navigator.serviceWorker
-                .getRegistration("/")
-                .catch(() => undefined);
+            let registration = await getServiceWorkerRegistration().catch(() => undefined);
+            if (seq !== loadSeq) {
+                return;
+            }
+            if (!registration && swRetryDelayMs > 0) {
+                await sleep(swRetryDelayMs);
+                if (seq !== loadSeq) {
+                    return;
+                }
+                registration = await getServiceWorkerRegistration().catch(() => undefined);
+                if (seq !== loadSeq) {
+                    return;
+                }
+            }
 
             if (!registration || !registration.pushManager) {
-                setEnvState("no_sw");
-                setLocalEndpointHash(null);
+                callbacks.setEnvState("no_sw");
+                applyLocalEndpointHash(null);
                 return;
             }
 
             const localSub = await registration.pushManager.getSubscription().catch(() => null);
-            const hash = localSub?.endpoint ? await sha256Hex(localSub.endpoint) : null;
-            setLocalEndpointHash(hash);
-
-            setEnvState(currentPermission === "denied" ? "denied" : "ready");
-        } catch {
-            setError("Could not load push notification settings. Check your connection and retry.");
-        } finally {
-            setLoading(false);
-        }
-    }, []);
-
-    useEffect(() => {
-        const timer = window.setTimeout(() => {
-            void loadState(false);
-        }, 0);
-        return () => window.clearTimeout(timer);
-    }, [loadState]);
-
-    async function handleEnable() {
-        if (!status?.pushEnabled || !status.vapidPublicKey) {
-            return;
-        }
-        setSubmittingAction("enable");
-        try {
-            const registration = await navigator.serviceWorker.getRegistration("/");
-            if (!registration || !registration.pushManager) {
-                setEnvState("no_sw");
-                toast.error("No active Service Worker is available for push alerts.");
+            if (seq !== loadSeq) {
                 return;
             }
-
-            let nextPermission = Notification.permission;
-            if (nextPermission === "default") {
-                nextPermission = await Notification.requestPermission();
+            const hash = localSub?.endpoint ? await hashEndpoint(localSub.endpoint) : null;
+            if (seq !== loadSeq) {
+                return;
             }
-            setPermission(nextPermission);
+            applyLocalEndpointHash(hash);
+
+            callbacks.setEnvState(currentPermission === "denied" ? "denied" : "ready");
+        } catch {
+            if (seq !== loadSeq) {
+                return;
+            }
+            callbacks.setError(
+                "Could not load push notification settings. Check your connection and retry.",
+            );
+        } finally {
+            if (seq === loadSeq) {
+                callbacks.setLoading(false);
+            }
+        }
+    }
+
+    async function enable(): Promise<void> {
+        if (!currentStatus?.pushEnabled || !currentStatus.vapidPublicKey) {
+            return;
+        }
+        callbacks.setSubmittingAction("enable");
+        try {
+            // Request permission before awaiting SW activation to preserve browser user-gesture activation.
+            let nextPermission = getNotificationPermission();
+            if (nextPermission === "default") {
+                nextPermission = await requestNotificationPermission();
+            }
+            callbacks.setPermission(nextPermission);
             if (nextPermission === "denied") {
-                setEnvState("denied");
-                toast.error("Notification permission was blocked in browser settings.");
+                callbacks.setEnvState("denied");
+                notify.error("Notification permission was blocked in browser settings.");
                 return;
             }
             if (nextPermission !== "granted") {
                 return;
             }
 
+            const registration = await getServiceWorkerRegistration();
+            if (!registration || !registration.pushManager) {
+                callbacks.setEnvState("no_sw");
+                notify.error("No active Service Worker is available for push alerts.");
+                return;
+            }
+
+            const activated = await waitForActivation(registration, activationTimeoutMs);
+            if (!activated) {
+                notify.error(
+                    "Background setup is still finishing. Please wait a moment and try again.",
+                );
+                return;
+            }
+
             const subscribeOptions: PushSubscriptionOptionsInit = {
                 userVisibleOnly: true,
-                applicationServerKey: urlBase64ToUint8Array(status.vapidPublicKey),
+                applicationServerKey: urlBase64ToUint8Array(currentStatus.vapidPublicKey),
             };
 
             let subscription: PushSubscription;
             try {
                 subscription = await registration.pushManager.subscribe(subscribeOptions);
             } catch (subscribeError) {
-                // Retry once after clearing an existing subscription tied to a rotated VAPID key.
+                // Retry once only when an existing subscription conflicts with a rotated VAPID key.
                 if (!isInvalidStateError(subscribeError)) {
                     throw subscribeError;
                 }
                 const existing = await registration.pushManager.getSubscription();
-                await existing?.unsubscribe().catch(() => {});
+                if (!existing) {
+                    throw subscribeError;
+                }
+                await existing.unsubscribe().catch(() => {});
                 subscription = await registration.pushManager.subscribe(subscribeOptions);
             }
 
             const keys = extractPushSubscriptionKeys(subscription);
             if (!keys) {
                 await subscription.unsubscribe().catch(() => {});
-                toast.error("Could not read browser push encryption keys.");
+                notify.error("Could not read browser push encryption keys.");
                 return;
             }
 
-            const response = await fetch(ROUTES.api.notifications.subscriptions, {
+            const response = await fetchImpl(ROUTES.api.notifications.subscriptions, {
                 method: "POST",
                 credentials: "same-origin",
                 headers: { "Content-Type": "application/json" },
@@ -540,7 +643,7 @@ export function NotificationPreferences() {
 
             if (response.status === 503) {
                 await subscription.unsubscribe().catch(() => {});
-                toast.error("Web Push is not configured on this server.");
+                notify.error("Web Push is not configured on this server.");
                 await loadState();
                 return;
             }
@@ -548,25 +651,66 @@ export function NotificationPreferences() {
                 const body = (await response.json().catch(() => null)) as {
                     error?: { message?: string };
                 } | null;
-                toast.error(body?.error?.message ?? "Could not enable push notifications.");
+                notify.error(body?.error?.message ?? "Could not enable push notifications.");
                 return;
             }
 
-            toast.success("Push notifications enabled on this device.");
+            notify.success("Push notifications enabled on this device.");
             await loadState();
         } catch {
-            toast.error("Could not enable push notifications on this device.");
+            notify.error("Could not enable push notifications on this device.");
         } finally {
-            setSubmittingAction(null);
+            callbacks.setSubmittingAction(null);
         }
     }
 
-    async function handleDisableThisDevice() {
-        setSubmittingAction("disable_this");
+    async function deletePushSubscription(
+        actionKey: string,
+        selector: { endpoint: string } | { subscriptionId: string } | { allDevices: true },
+        options: {
+            unsubscribeLocal: boolean;
+            localSubscription?: PushSubscription | null;
+            successMessage: string;
+            errorMessage: string;
+        },
+    ): Promise<void> {
+        callbacks.setSubmittingAction(actionKey);
         try {
-            const localSub = await getCurrentPushSubscriptionWithTimeout(500);
-            const matchedDevice = localEndpointHash
-                ? status?.devices.find((device) => device.endpointHash === localEndpointHash)
+            const response = await fetchImpl(ROUTES.api.notifications.subscriptions, {
+                method: "DELETE",
+                credentials: "same-origin",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(selector),
+            });
+            if (!response.ok) {
+                notify.error(options.errorMessage);
+                return;
+            }
+            if (options.unsubscribeLocal) {
+                const localSub =
+                    options.localSubscription !== undefined
+                        ? options.localSubscription
+                        : await getCurrentSubscription(500);
+                await localSub?.unsubscribe().catch(() => {});
+            }
+            notify.success(options.successMessage);
+            await loadState();
+        } catch {
+            notify.error(options.errorMessage);
+        } finally {
+            callbacks.setSubmittingAction(null);
+        }
+    }
+
+    async function disableThisDevice(): Promise<void> {
+        callbacks.setSubmittingAction("disable_this");
+        let delegated = false;
+        try {
+            const localSub = await getCurrentSubscription(500).catch(() => null);
+            const matchedDevice = currentLocalEndpointHash
+                ? currentStatus?.devices.find(
+                      (device) => device.endpointHash === currentLocalEndpointHash,
+                  )
                 : undefined;
 
             const selector = localSub?.endpoint
@@ -580,76 +724,92 @@ export function NotificationPreferences() {
                 return;
             }
 
-            const response = await fetch(ROUTES.api.notifications.subscriptions, {
-                method: "DELETE",
-                credentials: "same-origin",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(selector),
+            delegated = true;
+            await deletePushSubscription("disable_this", selector, {
+                unsubscribeLocal: true,
+                localSubscription: localSub,
+                successMessage: "Future push dispatches stopped for this device.",
+                errorMessage: "Could not disable push notifications on this device.",
             });
-            if (!response.ok) {
-                toast.error("Could not disable push notifications on this device.");
-                return;
-            }
-
-            await localSub?.unsubscribe().catch(() => {});
-            toast.success("Future push dispatches stopped for this device.");
-            await loadState();
         } catch {
-            toast.error("Could not disable push notifications on this device.");
+            notify.error("Could not disable push notifications on this device.");
         } finally {
-            setSubmittingAction(null);
+            if (!delegated) {
+                callbacks.setSubmittingAction(null);
+            }
         }
     }
 
-    async function handleRemoveDevice(subscriptionId: string, isCurrentDevice: boolean) {
-        setSubmittingAction(subscriptionId);
-        try {
-            const response = await fetch(ROUTES.api.notifications.subscriptions, {
-                method: "DELETE",
-                credentials: "same-origin",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ subscriptionId }),
-            });
-            if (!response.ok) {
-                toast.error("Could not remove device.");
-                return;
-            }
-            if (isCurrentDevice) {
-                const localSub = await getCurrentPushSubscriptionWithTimeout(500);
-                await localSub?.unsubscribe().catch(() => {});
-            }
-            toast.success("Device removed from future push dispatches.");
-            await loadState();
-        } catch {
-            toast.error("Could not remove device.");
-        } finally {
-            setSubmittingAction(null);
-        }
+    async function removeDevice(subscriptionId: string, isCurrentDevice: boolean): Promise<void> {
+        await deletePushSubscription(
+            subscriptionId,
+            { subscriptionId },
+            {
+                unsubscribeLocal: isCurrentDevice,
+                successMessage: "Device removed from future push dispatches.",
+                errorMessage: "Could not remove device.",
+            },
+        );
     }
 
-    async function handleDisableAllDevices() {
-        setSubmittingAction("disable_all");
-        try {
-            const response = await fetch(ROUTES.api.notifications.subscriptions, {
-                method: "DELETE",
-                credentials: "same-origin",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ allDevices: true }),
-            });
-            if (!response.ok) {
-                toast.error("Could not disable push notifications on all devices.");
-                return;
-            }
-            const localSub = await getCurrentPushSubscriptionWithTimeout(500);
-            await localSub?.unsubscribe().catch(() => {});
-            toast.success("Future push dispatches stopped for all devices.");
-            await loadState();
-        } catch {
-            toast.error("Could not disable push notifications on all devices.");
-        } finally {
-            setSubmittingAction(null);
-        }
+    async function disableAllDevices(): Promise<void> {
+        await deletePushSubscription(
+            "disable_all",
+            { allDevices: true },
+            {
+                unsubscribeLocal: true,
+                successMessage: "Future push dispatches stopped for all devices.",
+                errorMessage: "Could not disable push notifications on all devices.",
+            },
+        );
     }
+
+    return {
+        loadState,
+        enable,
+        disableThisDevice,
+        removeDevice,
+        disableAllDevices,
+    };
+}
+
+export function NotificationPreferences() {
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState<string | null>(null);
+    const [status, setStatus] = useState<PushSubscriptionStatusDto | null>(null);
+    const [envState, setEnvState] = useState<PushEnvironmentState>("checking");
+    const [permission, setPermission] = useState<NotificationPermission | "unsupported">(
+        "unsupported",
+    );
+    const [localEndpointHash, setLocalEndpointHash] = useState<string | null>(null);
+    const [submittingAction, setSubmittingAction] = useState<string | null>(null);
+
+    const [controller] = useState(() =>
+        createNotificationPreferencesController({
+            setLoading,
+            setError,
+            setStatus,
+            setEnvState,
+            setPermission,
+            setLocalEndpointHash,
+            setSubmittingAction,
+        }),
+    );
+
+    useEffect(() => {
+        const timer = window.setTimeout(() => {
+            void controller.loadState(false);
+        }, 0);
+        const sw = "serviceWorker" in navigator ? navigator.serviceWorker : null;
+        const onControllerChange = () => {
+            void controller.loadState(false);
+        };
+        sw?.addEventListener("controllerchange", onControllerChange);
+        return () => {
+            window.clearTimeout(timer);
+            sw?.removeEventListener("controllerchange", onControllerChange);
+        };
+    }, [controller]);
 
     return (
         <NotificationPreferencesView
@@ -660,11 +820,11 @@ export function NotificationPreferences() {
             permission={permission}
             localEndpointHash={localEndpointHash}
             submittingAction={submittingAction}
-            onRetry={() => void loadState(true)}
-            onEnable={() => void handleEnable()}
-            onDisableThisDevice={() => void handleDisableThisDevice()}
-            onRemoveDevice={(id, isCurrent) => void handleRemoveDevice(id, isCurrent)}
-            onDisableAllDevices={() => void handleDisableAllDevices()}
+            onRetry={() => void controller.loadState(true)}
+            onEnable={() => void controller.enable()}
+            onDisableThisDevice={() => void controller.disableThisDevice()}
+            onRemoveDevice={(id, isCurrent) => void controller.removeDevice(id, isCurrent)}
+            onDisableAllDevices={() => void controller.disableAllDevices()}
         />
     );
 }

@@ -1,7 +1,7 @@
 import { and, eq } from "drizzle-orm";
 import { ROUTES } from "@/config/routes";
 import { getDb } from "@/db";
-import { announcements } from "@/db/schema";
+import { announcements, notifications } from "@/db/schema";
 import { writeAuditLog } from "@/lib/audit";
 import { authorize, AuthorizationError, createDrizzleAuthorizeDeps } from "@/lib/auth/authorize";
 import {
@@ -17,6 +17,7 @@ import { schedulePushDispatch } from "@/lib/notifications/push";
 import { resolveEligibleRecipients, visibilityForAudience } from "@/lib/notifications/recipients";
 import { createNotificationsInTx } from "@/lib/notifications/service";
 import type { PendingPushBatch } from "@/lib/notifications/types";
+import { htmlToPlainTextSummary } from "@/lib/notifications/validation";
 import {
     announcementAuditState,
     announcementDto,
@@ -243,12 +244,45 @@ export async function PATCH(request: Request, context: Context) {
                 });
 
                 let pendingPush: PendingPushBatch = { items: [] };
+                const narrowedToOfficersOnly =
+                    input.action === "EDIT" &&
+                    row.status === "PUBLISHED" &&
+                    row.audience === "ALL_MEMBERS" &&
+                    result.audience === "OFFICERS_ONLY";
                 const widenedToAllMembers =
                     input.action === "EDIT" &&
                     row.status === "PUBLISHED" &&
                     row.audience === "OFFICERS_ONLY" &&
                     result.audience === "ALL_MEMBERS";
-                if (input.action === "PUBLISH" || widenedToAllMembers) {
+                if (narrowedToOfficersOnly) {
+                    await tx
+                        .update(notifications)
+                        .set({ visibility: "OFFICERS_ONLY" })
+                        .where(
+                            and(
+                                eq(notifications.entityType, "announcement"),
+                                eq(notifications.entityId, result.id),
+                            ),
+                        );
+                } else if (input.action === "PUBLISH" || widenedToAllMembers) {
+                    if (widenedToAllMembers) {
+                        // Refresh copy alongside visibility so previously redacted text cannot reappear.
+                        await tx
+                            .update(notifications)
+                            .set({
+                                visibility: "ALL_MEMBERS",
+                                title:
+                                    htmlToPlainTextSummary(result.title, 160) ||
+                                    "ANNOUNCEMENT_PUBLISHED",
+                                body: htmlToPlainTextSummary(result.bodyHtml, 320),
+                            })
+                            .where(
+                                and(
+                                    eq(notifications.entityType, "announcement"),
+                                    eq(notifications.entityId, result.id),
+                                ),
+                            );
+                    }
                     const targetAudience = widenedToAllMembers ? "ALL_MEMBERS" : result.audience;
                     const eligible = await resolveEligibleRecipients(tx, {
                         audience: targetAudience,

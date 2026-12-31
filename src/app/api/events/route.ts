@@ -14,13 +14,9 @@ import {
 } from "@/lib/auth/server";
 import { runAuthorizedTransaction } from "@/lib/auth/tx-guards";
 import { schedulePushDispatch } from "@/lib/notifications/push";
-import {
-    resolveEligibleRecipients,
-    resolveNotificationActionUrl,
-} from "@/lib/notifications/recipients";
-import { createNotificationsInTx } from "@/lib/notifications/service";
 import type { PendingPushBatch } from "@/lib/notifications/types";
 import { sanitizeRichText } from "@/lib/security/sanitize";
+import { notifyProposalSubmittedInTx } from "./_lib/notifications";
 import {
     generateUniqueEventSlug,
     hasEventSlugConflict,
@@ -172,27 +168,12 @@ export async function POST(request: Request) {
 
                 let pendingPush: PendingPushBatch = { items: [] };
                 if (input.submitImmediately) {
-                    const eligible = await resolveEligibleRecipients(tx, {
-                        audience: "EXECUTIVES_ONLY",
-                        excludeActorId: auth.actor.id,
-                    });
-                    pendingPush = await createNotificationsInTx(tx, {
+                    pendingPush = await notifyProposalSubmittedInTx(tx, {
                         academicTermId: activeTerm.id,
-                        category: "PROPOSAL_SUBMITTED",
-                        visibility: "OFFICERS_ONLY",
-                        title: "Event proposal submitted",
-                        body: input.title,
-                        entityType: "event",
-                        entityId: inserted.id,
+                        eventId: inserted.id,
+                        slug,
+                        eventTitle: input.title,
                         actorId: auth.actor.id,
-                        recipients: eligible.map((recipient) => ({
-                            userId: recipient.userId,
-                            actionUrl: resolveNotificationActionUrl(recipient.systemRole, {
-                                kind: "event",
-                                slug,
-                                tab: "overview",
-                            }),
-                        })),
                     });
                 }
 

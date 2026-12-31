@@ -22,15 +22,17 @@ vi.mock("next-themes", () => ({
 import type { SessionActorDto } from "@/lib/auth/dto";
 import type { NotificationDto, PushSubscriptionStatusDto } from "@/lib/notifications/types";
 import {
-    createNotificationFeedFetcher,
+    createNotificationFeedController,
     formatNotificationTimestamp,
     formatUnreadBadge,
     NotificationCenter,
     NotificationPanelView,
 } from "./notification-center";
 import {
+    createNotificationPreferencesController,
     NotificationPreferences,
     NotificationPreferencesView,
+    type PushEnvironmentState,
 } from "./notification-preferences";
 import {
     arrayBufferToBase64Url,
@@ -39,6 +41,7 @@ import {
     sanitizeClientActionUrl,
     sha256Hex,
     urlBase64ToUint8Array,
+    waitForServiceWorkerActivation,
 } from "./push-client";
 import { ShellA } from "./shell-a";
 import { ShellB } from "./shell-b";
@@ -188,6 +191,65 @@ describe("push-client helpers", () => {
         await vi.advanceTimersByTimeAsync(60);
         expect(await pending).toBeNull();
     });
+
+    it("waits for service worker activation with bounded timeout and redundancy handling", async () => {
+        // Immediately resolves true when active worker is already activated.
+        expect(
+            await waitForServiceWorkerActivation({
+                active: { state: "activated" },
+            } as unknown as ServiceWorkerRegistration),
+        ).toBe(true);
+
+        // Resolves true when installing worker transitions to activated.
+        const listeners = new Map<string, Set<() => void>>();
+        const installingWorker = {
+            state: "installing" as ServiceWorkerState,
+            addEventListener: (event: string, fn: () => void) => {
+                if (!listeners.has(event)) listeners.set(event, new Set());
+                listeners.get(event)!.add(fn);
+            },
+            removeEventListener: (event: string, fn: () => void) => {
+                listeners.get(event)?.delete(fn);
+            },
+        };
+        const activatingPromise = waitForServiceWorkerActivation(
+            { active: null, installing: installingWorker } as unknown as ServiceWorkerRegistration,
+            1_000,
+        );
+        installingWorker.state = "activated";
+        for (const fn of listeners.get("statechange") ?? []) fn();
+        expect(await activatingPromise).toBe(true);
+
+        // Resolves false when installing worker becomes redundant without an active worker.
+        const redundantListeners = new Set<() => void>();
+        const redundantWorker = {
+            state: "installing" as ServiceWorkerState,
+            addEventListener: (_event: string, fn: () => void) => redundantListeners.add(fn),
+            removeEventListener: (_event: string, fn: () => void) => redundantListeners.delete(fn),
+        };
+        const redundantPromise = waitForServiceWorkerActivation(
+            { active: null, installing: redundantWorker } as unknown as ServiceWorkerRegistration,
+            1_000,
+        );
+        redundantWorker.state = "redundant";
+        for (const fn of redundantListeners) fn();
+        expect(await redundantPromise).toBe(false);
+
+        // Resolves false on timeout without hanging.
+        vi.useFakeTimers();
+        const stalledWorker = {
+            state: "installing" as ServiceWorkerState,
+            addEventListener: vi.fn(),
+            removeEventListener: vi.fn(),
+        };
+        const stalledPromise = waitForServiceWorkerActivation(
+            { active: null, installing: stalledWorker } as unknown as ServiceWorkerRegistration,
+            100,
+        );
+        await vi.advanceTimersByTimeAsync(110);
+        expect(await stalledPromise).toBe(false);
+        expect(stalledWorker.removeEventListener).toHaveBeenCalledTimes(1);
+    });
 });
 
 describe("notifications UI SSR safety and states", () => {
@@ -307,14 +369,39 @@ describe("notifications UI SSR safety and states", () => {
         expect(
             renderToStaticMarkup(<NotificationPreferencesView {...base} envState="unsupported" />),
         ).toContain("does not support Web Push");
-        expect(
-            renderToStaticMarkup(<NotificationPreferencesView {...base} envState="no_sw" />),
-        ).toContain("No active Service Worker");
+        const noSwHtml = renderToStaticMarkup(
+            <NotificationPreferencesView {...base} envState="no_sw" />,
+        );
+        expect(noSwHtml).toContain("No active Service Worker");
+        expect(noSwHtml).toContain("Retry");
         expect(
             renderToStaticMarkup(
                 <NotificationPreferencesView {...base} envState="denied" permission="denied" />,
             ),
         ).toContain("Notifications are blocked for this site");
+
+        // Blocked permission takes precedence over a stale matching local subscription hash.
+        const blockedWithSubHtml = renderToStaticMarkup(
+            <NotificationPreferencesView
+                {...base}
+                envState="ready"
+                permission="denied"
+                localEndpointHash="abc123"
+            />,
+        );
+        expect(blockedWithSubHtml).toContain("Blocked");
+        expect(blockedWithSubHtml).not.toContain("Enabled on this device");
+
+        const blockedEnvWithSubHtml = renderToStaticMarkup(
+            <NotificationPreferencesView
+                {...base}
+                envState="denied"
+                permission="granted"
+                localEndpointHash="abc123"
+            />,
+        );
+        expect(blockedEnvWithSubHtml).toContain("Blocked");
+        expect(blockedEnvWithSubHtml).not.toContain("Enabled on this device");
 
         const readyHtml = renderToStaticMarkup(<NotificationPreferencesView {...base} />);
         expect(readyHtml).toContain("Enable Push Notifications");
@@ -379,10 +466,11 @@ function createFeedHarness(fetchImpl: typeof fetch) {
         unreadCount: 1,
         loading: false,
         loadingMore: false,
+        markingAll: false,
         error: null as string | null,
     };
 
-    const fetcher = createNotificationFeedFetcher(
+    const controller = createNotificationFeedController(
         {
             setItems: (updater) => {
                 state.items = updater(state.items);
@@ -390,8 +478,8 @@ function createFeedHarness(fetchImpl: typeof fetch) {
             setNextCursor: (next) => {
                 state.nextCursor = next;
             },
-            setUnreadCount: (count) => {
-                state.unreadCount = count;
+            setUnreadCount: (next) => {
+                state.unreadCount = typeof next === "function" ? next(state.unreadCount) : next;
             },
             setLoading: (loading) => {
                 state.loading = loading;
@@ -399,17 +487,27 @@ function createFeedHarness(fetchImpl: typeof fetch) {
             setLoadingMore: (loadingMore) => {
                 state.loadingMore = loadingMore;
             },
+            setMarkingAll: (markingAll) => {
+                state.markingAll = markingAll;
+            },
             setError: (error) => {
                 state.error = error;
             },
         },
-        fetchImpl,
+        { fetchImpl, notifyError: vi.fn() },
     );
 
-    return { state, fetcher };
+    return { state, controller };
 }
 
-describe("notification feed fetcher concurrency and pagination", () => {
+function makeMarkReadResponse(unreadCount: number): Response {
+    return new Response(JSON.stringify({ data: { unreadCount } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+    });
+}
+
+describe("notification feed controller concurrency, background refresh, and mark-all-read", () => {
     it("clears loadingMore and ignores stale append when superseded by a visible refresh", async () => {
         const appendDeferred = createDeferred<Response>();
         const refreshDeferred = createDeferred<Response>();
@@ -417,17 +515,17 @@ describe("notification feed fetcher concurrency and pagination", () => {
             .fn<typeof fetch>()
             .mockReturnValueOnce(appendDeferred.promise)
             .mockReturnValueOnce(refreshDeferred.promise);
-        const { state, fetcher } = createFeedHarness(fetchMock);
+        const { state, controller } = createFeedHarness(fetchMock);
 
-        const appendPromise = fetcher({
+        const appendPromise = controller.fetchFeed({
             targetFilter: "all",
             cursor: "cursor-1",
-            append: true,
+            mode: "append",
         });
         expect(state.loadingMore).toBe(true);
         expect(state.loading).toBe(false);
 
-        const refreshPromise = fetcher({ targetFilter: "all" });
+        const refreshPromise = controller.fetchFeed({ targetFilter: "all", mode: "replace" });
         expect(state.loadingMore).toBe(false);
         expect(state.loading).toBe(true);
 
@@ -455,42 +553,90 @@ describe("notification feed fetcher concurrency and pagination", () => {
         expect(state.items.map((item) => item.id)).toEqual(["n-fresh"]);
     });
 
-    it("clears loading and loadingMore when superseded by a silent refresh", async () => {
+    it("lets badge refresh update unreadCount without cancelling an in-flight append", async () => {
         const appendDeferred = createDeferred<Response>();
-        const silentDeferred = createDeferred<Response>();
+        const badgeDeferred = createDeferred<Response>();
         const fetchMock = vi
             .fn<typeof fetch>()
             .mockReturnValueOnce(appendDeferred.promise)
-            .mockReturnValueOnce(silentDeferred.promise);
-        const { state, fetcher } = createFeedHarness(fetchMock);
+            .mockReturnValueOnce(badgeDeferred.promise);
+        const { state, controller } = createFeedHarness(fetchMock);
+        controller.setOpenState(true);
 
-        const appendPromise = fetcher({
+        const appendPromise = controller.fetchFeed({
             targetFilter: "all",
             cursor: "cursor-1",
-            append: true,
+            mode: "append",
         });
         expect(state.loadingMore).toBe(true);
 
-        const silentPromise = fetcher({ targetFilter: "all", silent: true });
+        const badgePromise = controller.refreshBackground();
+        expect(String(fetchMock.mock.calls[1]?.[0])).toContain("limit=1");
         expect(state.loading).toBe(false);
-        expect(state.loadingMore).toBe(false);
+        expect(state.loadingMore).toBe(true);
 
-        silentDeferred.resolve(makeFeedResponse([], 5, null));
-        await silentPromise;
+        badgeDeferred.resolve(makeFeedResponse([], 5, null));
+        await badgePromise;
 
-        expect(state.loading).toBe(false);
-        expect(state.loadingMore).toBe(false);
         expect(state.unreadCount).toBe(5);
-        expect(state.items.map((item) => item.id)).toEqual(["n-1"]);
+        expect(state.loadingMore).toBe(true);
 
-        appendDeferred.resolve(makeFeedResponse([SAMPLE_NOTIFICATIONS[1]], 1, "cursor-stale"));
+        appendDeferred.resolve(makeFeedResponse([SAMPLE_NOTIFICATIONS[1]], 2, "cursor-2"));
         await appendPromise;
 
         expect(state.loading).toBe(false);
         expect(state.loadingMore).toBe(false);
         expect(state.unreadCount).toBe(5);
-        expect(state.nextCursor).toBe("cursor-1");
+        expect(state.nextCursor).toBe("cursor-2");
+        expect(state.items.map((item) => item.id)).toEqual(["n-1", "n-2"]);
+    });
+
+    it("refreshes open page 1 in place without flashing loading or overwriting on error", async () => {
+        const refreshDeferred = createDeferred<Response>();
+        const fetchMock = vi
+            .fn<typeof fetch>()
+            .mockReturnValueOnce(refreshDeferred.promise)
+            .mockRejectedValueOnce(new Error("offline"));
+        const { state, controller } = createFeedHarness(fetchMock);
+        controller.setOpenState(true);
+
+        const refreshPromise = controller.refreshBackground();
+        expect(state.loading).toBe(false);
+        expect(state.loadingMore).toBe(false);
         expect(state.items.map((item) => item.id)).toEqual(["n-1"]);
+
+        refreshDeferred.resolve(makeFeedResponse([SAMPLE_NOTIFICATIONS[1]], 4, "cursor-bg"));
+        await refreshPromise;
+
+        expect(state.loading).toBe(false);
+        expect(state.error).toBeNull();
+        expect(state.unreadCount).toBe(4);
+        expect(state.nextCursor).toBe("cursor-bg");
+        expect(state.items.map((item) => item.id)).toEqual(["n-2"]);
+
+        await controller.refreshBackground();
+        expect(state.error).toBeNull();
+        expect(state.items.map((item) => item.id)).toEqual(["n-2"]);
+        expect(state.nextCursor).toBe("cursor-bg");
+    });
+
+    it("preserves paginated items and nextCursor on background refresh after Load more", async () => {
+        const fetchMock = vi
+            .fn<typeof fetch>()
+            .mockResolvedValueOnce(makeFeedResponse([SAMPLE_NOTIFICATIONS[1]], 2, "cursor-2"))
+            .mockResolvedValueOnce(makeFeedResponse([], 7, null));
+        const { state, controller } = createFeedHarness(fetchMock);
+        controller.setOpenState(true);
+
+        await controller.fetchFeed({ targetFilter: "all", cursor: "cursor-1", mode: "append" });
+        expect(state.items.map((item) => item.id)).toEqual(["n-1", "n-2"]);
+        expect(state.nextCursor).toBe("cursor-2");
+
+        await controller.refreshBackground();
+        expect(String(fetchMock.mock.calls[1]?.[0])).toContain("limit=1");
+        expect(state.unreadCount).toBe(7);
+        expect(state.nextCursor).toBe("cursor-2");
+        expect(state.items.map((item) => item.id)).toEqual(["n-1", "n-2"]);
     });
 
     it("appends deduplicated items and clears loadingMore on normal pagination", async () => {
@@ -499,9 +645,9 @@ describe("notification feed fetcher concurrency and pagination", () => {
             .mockResolvedValueOnce(
                 makeFeedResponse([SAMPLE_NOTIFICATIONS[0], SAMPLE_NOTIFICATIONS[1]], 2, "cursor-2"),
             );
-        const { state, fetcher } = createFeedHarness(fetchMock);
+        const { state, controller } = createFeedHarness(fetchMock);
 
-        await fetcher({ targetFilter: "all", cursor: "cursor-1", append: true });
+        await controller.fetchFeed({ targetFilter: "all", cursor: "cursor-1", mode: "append" });
 
         expect(state.loadingMore).toBe(false);
         expect(state.loading).toBe(false);
@@ -518,10 +664,14 @@ describe("notification feed fetcher concurrency and pagination", () => {
             .fn<typeof fetch>()
             .mockReturnValueOnce(staleDeferred.promise)
             .mockReturnValueOnce(activeDeferred.promise);
-        const { state, fetcher } = createFeedHarness(fetchMock);
+        const { state, controller } = createFeedHarness(fetchMock);
 
-        const stalePromise = fetcher({ targetFilter: "all", cursor: "cursor-1", append: true });
-        const activePromise = fetcher({ targetFilter: "unread" });
+        const stalePromise = controller.fetchFeed({
+            targetFilter: "all",
+            cursor: "cursor-1",
+            mode: "append",
+        });
+        const activePromise = controller.fetchFeed({ targetFilter: "unread", mode: "replace" });
 
         staleDeferred.reject(new Error("Network reset"));
         await stalePromise;
@@ -538,5 +688,453 @@ describe("notification feed fetcher concurrency and pagination", () => {
         expect(state.loadingMore).toBe(false);
         expect(state.nextCursor).toBeNull();
         expect(state.items.map((item) => item.id)).toEqual(["n-1"]);
+    });
+
+    it("preserves All items and nextCursor when switching Unread -> All during markAllRead", async () => {
+        // Case 1: GET ?filter=all resolves before PATCH completes.
+        const patchDeferred1 = createDeferred<Response>();
+        const getDeferred1 = createDeferred<Response>();
+        const fetchMock1 = vi
+            .fn<typeof fetch>()
+            .mockReturnValueOnce(patchDeferred1.promise)
+            .mockReturnValueOnce(getDeferred1.promise);
+        const harness1 = createFeedHarness(fetchMock1);
+        harness1.controller.setFilterState("unread");
+
+        const markPromise1 = harness1.controller.markAllRead(1);
+        harness1.controller.setFilterState("all");
+        const getPromise1 = harness1.controller.fetchFeed({ targetFilter: "all", mode: "replace" });
+
+        getDeferred1.resolve(makeFeedResponse(SAMPLE_NOTIFICATIONS, 1, "cursor-all"));
+        await getPromise1;
+        patchDeferred1.resolve(makeMarkReadResponse(0));
+        await markPromise1;
+
+        expect(harness1.state.unreadCount).toBe(0);
+        expect(harness1.state.nextCursor).toBe("cursor-all");
+        expect(harness1.state.items.map((item) => item.id)).toEqual(["n-1", "n-2"]);
+        expect(harness1.state.items.every((item) => item.readAt !== null)).toBe(true);
+
+        // Case 2: PATCH completes before GET ?filter=all resolves.
+        const patchDeferred2 = createDeferred<Response>();
+        const getDeferred2 = createDeferred<Response>();
+        const fetchMock2 = vi
+            .fn<typeof fetch>()
+            .mockReturnValueOnce(patchDeferred2.promise)
+            .mockReturnValueOnce(getDeferred2.promise);
+        const harness2 = createFeedHarness(fetchMock2);
+        harness2.controller.setFilterState("unread");
+
+        const markPromise2 = harness2.controller.markAllRead(1);
+        harness2.controller.setFilterState("all");
+        const getPromise2 = harness2.controller.fetchFeed({ targetFilter: "all", mode: "replace" });
+
+        patchDeferred2.resolve(makeMarkReadResponse(0));
+        await markPromise2;
+        getDeferred2.resolve(makeFeedResponse(SAMPLE_NOTIFICATIONS, 1, "cursor-all-2"));
+        await getPromise2;
+
+        expect(harness2.state.unreadCount).toBe(0);
+        expect(harness2.state.nextCursor).toBe("cursor-all-2");
+        expect(harness2.state.items.map((item) => item.id)).toEqual(["n-1", "n-2"]);
+        expect(harness2.state.items.every((item) => item.readAt !== null)).toBe(true);
+    });
+
+    it("clears Unread list and drops stale GET ?filter=unread when switching All -> Unread during markAllRead", async () => {
+        const patchDeferred = createDeferred<Response>();
+        const staleGetDeferred = createDeferred<Response>();
+        const fetchMock = vi
+            .fn<typeof fetch>()
+            .mockReturnValueOnce(patchDeferred.promise)
+            .mockReturnValueOnce(staleGetDeferred.promise);
+        const { state, controller } = createFeedHarness(fetchMock);
+        controller.setFilterState("all");
+
+        const markPromise = controller.markAllRead(2);
+        controller.setFilterState("unread");
+        const staleGetPromise = controller.fetchFeed({ targetFilter: "unread", mode: "replace" });
+        expect(state.loading).toBe(true);
+
+        patchDeferred.resolve(makeMarkReadResponse(0));
+        await markPromise;
+
+        expect(state.loading).toBe(false);
+        expect(state.loadingMore).toBe(false);
+        expect(state.unreadCount).toBe(0);
+        expect(state.items).toEqual([]);
+        expect(state.nextCursor).toBeNull();
+
+        staleGetDeferred.resolve(makeFeedResponse([SAMPLE_NOTIFICATIONS[0]], 1, "cursor-stale"));
+        await staleGetPromise;
+
+        expect(state.unreadCount).toBe(0);
+        expect(state.items).toEqual([]);
+        expect(state.nextCursor).toBeNull();
+    });
+
+    it("does not poll on a background interval in notification-center.tsx", () => {
+        const source = readFileSync(
+            path.resolve(process.cwd(), "src/components/shells/notification-center.tsx"),
+            "utf8",
+        );
+        expect(source).not.toContain("POLL_INTERVAL_MS");
+        expect(source).not.toContain("setInterval");
+    });
+});
+
+function createPreferencesHarness(
+    overrides: Partial<Parameters<typeof createNotificationPreferencesController>[1]> = {},
+) {
+    const state = {
+        loading: true,
+        error: null as string | null,
+        status: null as PushSubscriptionStatusDto | null,
+        envState: "checking" as PushEnvironmentState,
+        permission: "unsupported" as NotificationPermission | "unsupported",
+        localEndpointHash: null as string | null,
+        submittingAction: null as string | null,
+    };
+    const notify = {
+        success: vi.fn(),
+        error: vi.fn(),
+    };
+    const defaultFetch = vi.fn<typeof fetch>().mockResolvedValue(
+        new Response(JSON.stringify({ data: SAMPLE_STATUS }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+        }),
+    );
+
+    const controller = createNotificationPreferencesController(
+        {
+            setLoading: (v) => {
+                state.loading = v;
+            },
+            setError: (v) => {
+                state.error = v;
+            },
+            setStatus: (v) => {
+                state.status = v;
+            },
+            setEnvState: (v) => {
+                state.envState = v;
+            },
+            setPermission: (v) => {
+                state.permission = v;
+            },
+            setLocalEndpointHash: (v) => {
+                state.localEndpointHash = v;
+            },
+            setSubmittingAction: (v) => {
+                state.submittingAction = v;
+            },
+        },
+        {
+            fetchImpl: defaultFetch,
+            notify,
+            isIosNonStandalone: () => false,
+            isPushSupportedInBrowser: () => true,
+            getNotificationPermission: () => "granted",
+            requestNotificationPermission: vi.fn().mockResolvedValue("granted"),
+            waitForActivation: vi.fn().mockResolvedValue(true),
+            hashEndpoint: vi.fn().mockResolvedValue("abc123"),
+            sleep: vi.fn().mockResolvedValue(undefined),
+            swRetryDelayMs: 10,
+            activationTimeoutMs: 50,
+            ...overrides,
+        },
+    );
+
+    return { state, notify, controller, defaultFetch };
+}
+
+function makeFakeSubscription(endpoint = "https://fcm.googleapis.com/fcm/send/device-1") {
+    return {
+        endpoint,
+        getKey: (name: "p256dh" | "auth") =>
+            name === "p256dh" ? new Uint8Array(65).fill(1).buffer : new Uint8Array(16).fill(2).buffer,
+        toJSON: () => ({}),
+        unsubscribe: vi.fn().mockResolvedValue(true),
+    } as unknown as PushSubscription & { unsubscribe: ReturnType<typeof vi.fn> };
+}
+
+describe("notification preferences controller behavior", () => {
+    it("retries getRegistration('/') once on first visit and settles on no_sw if still missing", async () => {
+        const fakeSub = makeFakeSubscription();
+        const reg = {
+            active: { state: "activated" },
+            pushManager: { getSubscription: vi.fn().mockResolvedValue(fakeSub) },
+        } as unknown as ServiceWorkerRegistration;
+        const getReg = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce(reg);
+        const sleep = vi.fn().mockResolvedValue(undefined);
+
+        const recovering = createPreferencesHarness({ getServiceWorkerRegistration: getReg, sleep });
+        await recovering.controller.loadState(true);
+        expect(getReg).toHaveBeenCalledTimes(2);
+        expect(sleep).toHaveBeenCalledTimes(1);
+        expect(recovering.state.envState).toBe("ready");
+        expect(recovering.state.localEndpointHash).toBe("abc123");
+
+        const missingReg = vi.fn().mockResolvedValue(undefined);
+        const missing = createPreferencesHarness({ getServiceWorkerRegistration: missingReg });
+        await missing.controller.loadState(true);
+        expect(missingReg).toHaveBeenCalledTimes(2);
+        expect(missing.state.envState).toBe("no_sw");
+        expect(missing.state.localEndpointHash).toBeNull();
+    });
+
+    it("requests permission before waiting for SW activation and handles denied/default cleanly", async () => {
+        const order: string[] = [];
+        const requestPermission = vi.fn(async () => {
+            order.push("permission");
+            return "denied" as NotificationPermission;
+        });
+        const getReg = vi.fn(async () => {
+            order.push("getReg");
+            return undefined;
+        });
+        const waitForActivation = vi.fn(async () => {
+            order.push("wait");
+            return true;
+        });
+
+        const denied = createPreferencesHarness({
+            getNotificationPermission: () => "default",
+            requestNotificationPermission: requestPermission,
+            getServiceWorkerRegistration: getReg,
+            waitForActivation,
+        });
+        await denied.controller.loadState(false);
+        order.length = 0;
+        getReg.mockClear();
+
+        await denied.controller.enable();
+        expect(order).toEqual(["permission"]);
+        expect(waitForActivation).not.toHaveBeenCalled();
+        expect(getReg).not.toHaveBeenCalled();
+        expect(denied.state.envState).toBe("denied");
+        expect(denied.notify.error).toHaveBeenCalledTimes(1);
+
+        const dismissed = createPreferencesHarness({
+            getNotificationPermission: () => "default",
+            requestNotificationPermission: vi.fn().mockResolvedValue("default"),
+            waitForActivation,
+        });
+        await dismissed.controller.loadState(false);
+        await dismissed.controller.enable();
+        expect(dismissed.notify.error).not.toHaveBeenCalled();
+        expect(dismissed.state.submittingAction).toBeNull();
+    });
+
+    it("aborts enable without calling subscribe when SW activation does not complete", async () => {
+        const subscribe = vi.fn();
+        const reg = {
+            active: null,
+            pushManager: { getSubscription: vi.fn().mockResolvedValue(null), subscribe },
+        } as unknown as ServiceWorkerRegistration;
+        const callOrder: string[] = [];
+        const requestPermission = vi.fn(async () => {
+            callOrder.push("permission");
+            return "granted" as NotificationPermission;
+        });
+        const waitForActivation = vi.fn(async () => {
+            callOrder.push("wait");
+            return false;
+        });
+
+        const harness = createPreferencesHarness({
+            getNotificationPermission: () => "default",
+            requestNotificationPermission: requestPermission,
+            getServiceWorkerRegistration: vi.fn().mockResolvedValue(reg),
+            waitForActivation,
+        });
+        await harness.controller.loadState(false);
+        await harness.controller.enable();
+
+        expect(callOrder).toEqual(["permission", "wait"]);
+        expect(subscribe).not.toHaveBeenCalled();
+        expect(harness.notify.error).toHaveBeenCalledWith(
+            expect.stringContaining("Background setup is still finishing"),
+        );
+    });
+
+    it("retries InvalidStateError only when an existing subscription is present and handles 503 cleanup", async () => {
+        const existingSub = makeFakeSubscription("https://fcm.googleapis.com/fcm/send/old");
+        const freshSub = makeFakeSubscription("https://fcm.googleapis.com/fcm/send/new");
+        const invalidStateErr = Object.assign(new Error("key mismatch"), {
+            name: "InvalidStateError",
+        });
+
+        const subscribeWithExisting = vi
+            .fn()
+            .mockRejectedValueOnce(invalidStateErr)
+            .mockResolvedValueOnce(freshSub);
+        const regWithExisting = {
+            active: { state: "activated" },
+            pushManager: {
+                getSubscription: vi
+                    .fn()
+                    .mockResolvedValueOnce(null)
+                    .mockResolvedValueOnce(existingSub),
+                subscribe: subscribeWithExisting,
+            },
+        } as unknown as ServiceWorkerRegistration;
+
+        const fetchRetry = vi
+            .fn<typeof fetch>()
+            .mockResolvedValueOnce(
+                new Response(JSON.stringify({ data: SAMPLE_STATUS }), { status: 200 }),
+            )
+            .mockResolvedValueOnce(new Response(JSON.stringify({ data: { id: "sub-new" } }), { status: 201 }))
+            .mockResolvedValueOnce(
+                new Response(JSON.stringify({ data: SAMPLE_STATUS }), { status: 200 }),
+            );
+
+        const retryHarness = createPreferencesHarness({
+            fetchImpl: fetchRetry,
+            getServiceWorkerRegistration: vi.fn().mockResolvedValue(regWithExisting),
+        });
+        await retryHarness.controller.loadState(false);
+        await retryHarness.controller.enable();
+
+        expect(existingSub.unsubscribe).toHaveBeenCalledTimes(1);
+        expect(subscribeWithExisting).toHaveBeenCalledTimes(2);
+        expect(retryHarness.notify.success).toHaveBeenCalledTimes(1);
+
+        // No existing subscription -> do not blindly retry subscribe.
+        const subscribeWithoutExisting = vi.fn().mockRejectedValueOnce(invalidStateErr);
+        const regWithoutExisting = {
+            active: { state: "activated" },
+            pushManager: {
+                getSubscription: vi.fn().mockResolvedValue(null),
+                subscribe: subscribeWithoutExisting,
+            },
+        } as unknown as ServiceWorkerRegistration;
+        const noRetryHarness = createPreferencesHarness({
+            getServiceWorkerRegistration: vi.fn().mockResolvedValue(regWithoutExisting),
+        });
+        await noRetryHarness.controller.loadState(false);
+        await noRetryHarness.controller.enable();
+        expect(subscribeWithoutExisting).toHaveBeenCalledTimes(1);
+        expect(noRetryHarness.notify.error).toHaveBeenCalledTimes(1);
+
+        // 503 POST unsubscribes locally and reloads state.
+        const sub503 = makeFakeSubscription();
+        const reg503 = {
+            active: { state: "activated" },
+            pushManager: {
+                getSubscription: vi.fn().mockResolvedValue(null),
+                subscribe: vi.fn().mockResolvedValueOnce(sub503),
+            },
+        } as unknown as ServiceWorkerRegistration;
+        const fetch503 = vi
+            .fn<typeof fetch>()
+            .mockResolvedValueOnce(
+                new Response(JSON.stringify({ data: SAMPLE_STATUS }), { status: 200 }),
+            )
+            .mockResolvedValueOnce(new Response(JSON.stringify({ error: {} }), { status: 503 }))
+            .mockResolvedValueOnce(
+                new Response(JSON.stringify({ data: SAMPLE_STATUS }), { status: 200 }),
+            );
+        const harness503 = createPreferencesHarness({
+            fetchImpl: fetch503,
+            getServiceWorkerRegistration: vi.fn().mockResolvedValue(reg503),
+        });
+        await harness503.controller.loadState(false);
+        await harness503.controller.enable();
+        expect(sub503.unsubscribe).toHaveBeenCalledTimes(1);
+        expect(harness503.notify.error).toHaveBeenCalledWith(
+            "Web Push is not configured on this server.",
+        );
+        expect(fetch503).toHaveBeenCalledTimes(3);
+    });
+
+    it("enforces server-first DELETE before local unsubscribe across all removal actions", async () => {
+        const localSub = makeFakeSubscription();
+        const reg = {
+            active: { state: "activated" },
+            pushManager: { getSubscription: vi.fn().mockResolvedValue(localSub) },
+        } as unknown as ServiceWorkerRegistration;
+
+        // Server DELETE failure preserves local subscription.
+        const fetchFail = vi
+            .fn<typeof fetch>()
+            .mockResolvedValueOnce(
+                new Response(JSON.stringify({ data: SAMPLE_STATUS }), { status: 200 }),
+            )
+            .mockResolvedValueOnce(new Response(JSON.stringify({ error: {} }), { status: 500 }));
+        const failHarness = createPreferencesHarness({
+            fetchImpl: fetchFail,
+            getServiceWorkerRegistration: vi.fn().mockResolvedValue(reg),
+            getCurrentSubscription: vi.fn().mockResolvedValue(localSub),
+        });
+        await failHarness.controller.loadState(false);
+        await failHarness.controller.disableThisDevice();
+        expect(localSub.unsubscribe).not.toHaveBeenCalled();
+        expect(failHarness.notify.error).toHaveBeenCalledTimes(1);
+
+        // disableThisDevice success unsubscribes locally and reloads.
+        const okJson = () => new Response(JSON.stringify({ data: SAMPLE_STATUS }), { status: 200 });
+        const fetchThisOk = vi
+            .fn<typeof fetch>()
+            .mockResolvedValueOnce(okJson())
+            .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+            .mockResolvedValueOnce(okJson());
+        const thisOkHarness = createPreferencesHarness({
+            fetchImpl: fetchThisOk,
+            getServiceWorkerRegistration: vi.fn().mockResolvedValue(reg),
+            getCurrentSubscription: vi.fn().mockResolvedValue(localSub),
+        });
+        await thisOkHarness.controller.loadState(false);
+        await thisOkHarness.controller.disableThisDevice();
+        expect(localSub.unsubscribe).toHaveBeenCalledTimes(1);
+        expect(fetchThisOk).toHaveBeenCalledTimes(3);
+
+        // removeDevice(id, false) leaves local subscription untouched.
+        localSub.unsubscribe.mockClear();
+        const fetchOtherOk = vi
+            .fn<typeof fetch>()
+            .mockResolvedValueOnce(okJson())
+            .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+            .mockResolvedValueOnce(okJson());
+        const otherHarness = createPreferencesHarness({
+            fetchImpl: fetchOtherOk,
+            getServiceWorkerRegistration: vi.fn().mockResolvedValue(reg),
+            getCurrentSubscription: vi.fn().mockResolvedValue(localSub),
+        });
+        await otherHarness.controller.loadState(false);
+        await otherHarness.controller.removeDevice("sub-2", false);
+        expect(localSub.unsubscribe).not.toHaveBeenCalled();
+
+        // removeDevice(id, true) unsubscribes locally.
+        const fetchCurrentOk = vi
+            .fn<typeof fetch>()
+            .mockResolvedValueOnce(okJson())
+            .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+            .mockResolvedValueOnce(okJson());
+        const currentHarness = createPreferencesHarness({
+            fetchImpl: fetchCurrentOk,
+            getServiceWorkerRegistration: vi.fn().mockResolvedValue(reg),
+            getCurrentSubscription: vi.fn().mockResolvedValue(localSub),
+        });
+        await currentHarness.controller.loadState(false);
+        await currentHarness.controller.removeDevice("sub-1", true);
+        expect(localSub.unsubscribe).toHaveBeenCalledTimes(1);
+
+        // disableAllDevices unsubscribes locally.
+        localSub.unsubscribe.mockClear();
+        const fetchAllOk = vi
+            .fn<typeof fetch>()
+            .mockResolvedValueOnce(okJson())
+            .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+            .mockResolvedValueOnce(okJson());
+        const allHarness = createPreferencesHarness({
+            fetchImpl: fetchAllOk,
+            getServiceWorkerRegistration: vi.fn().mockResolvedValue(reg),
+            getCurrentSubscription: vi.fn().mockResolvedValue(localSub),
+        });
+        await allHarness.controller.loadState(false);
+        await allHarness.controller.disableAllDevices();
+        expect(localSub.unsubscribe).toHaveBeenCalledTimes(1);
     });
 });

@@ -148,6 +148,57 @@ export async function getCurrentPushSubscriptionWithTimeout(
     }
 }
 
+export async function waitForServiceWorkerActivation(
+    registration: ServiceWorkerRegistration,
+    timeoutMs = 4_000,
+): Promise<boolean> {
+    const activeWorker = registration.active;
+    if (activeWorker && activeWorker.state !== "redundant") {
+        if (!activeWorker.state || activeWorker.state === "activated") {
+            return true;
+        }
+    }
+
+    const pendingWorker =
+        (activeWorker && activeWorker.state !== "redundant" ? activeWorker : null) ??
+        registration.installing ??
+        registration.waiting;
+    if (!pendingWorker) {
+        return false;
+    }
+    if (pendingWorker.state === "activated") {
+        return true;
+    }
+    if (pendingWorker.state === "redundant") {
+        return false;
+    }
+
+    return new Promise<boolean>((resolve) => {
+        let settled = false;
+
+        const finish = (result: boolean) => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            clearTimeout(timer);
+            pendingWorker.removeEventListener("statechange", onStateChange);
+            resolve(result);
+        };
+
+        const onStateChange = () => {
+            if (pendingWorker.state === "activated") {
+                finish(true);
+            } else if (pendingWorker.state === "redundant") {
+                finish(Boolean(registration.active && registration.active.state !== "redundant"));
+            }
+        };
+
+        const timer = setTimeout(() => finish(false), timeoutMs);
+        pendingWorker.addEventListener("statechange", onStateChange);
+    });
+}
+
 export function extractPushSubscriptionKeys(
     subscription: PushSubscription,
 ): { p256dh: string; auth: string } | null {

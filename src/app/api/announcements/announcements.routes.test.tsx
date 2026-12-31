@@ -20,6 +20,7 @@ import { loadPortalHomeData } from "@/app/(portal)/portal/_lib/queries";
 import { createSession } from "@/lib/auth/session";
 import type { SystemRole } from "@/config/permissions";
 import { toSessionActorDto } from "@/lib/auth/dto";
+import { queryUserNotifications } from "@/lib/notifications/service";
 import { loadAnnouncement, queryAnnouncements } from "./_lib/queries";
 
 const jar = vi.hoisted(() => ({ token: "" }));
@@ -1308,5 +1309,92 @@ describe.skipIf(!directUrl)("announcement governance on disposable PostgreSQL", 
         );
         expect(publicRows.some((n) => n.userId === executive.user.id)).toBe(false);
         expect(publicRows.some((n) => n.userId === held.user.id)).toBe(false);
+    });
+
+    it("hides member notifications on narrowing and restores updated copy on re-widening", async () => {
+        const id = await freshDraft(officer);
+        expect(
+            (
+                await patch(id, "EDIT", officer, {
+                    title: "Open townhall",
+                    bodyHtml: "<p>Initial public summary.</p>",
+                    audience: "ALL_MEMBERS",
+                })
+            ).status,
+        ).toBe(200);
+        expect((await patch(id, "PUBLISH", executive)).status).toBe(200);
+
+        const memberActor = toSessionActorDto(member.user);
+        const officerActor = toSessionActorDto(officer.user);
+
+        const memberAfterPublish = await queryUserNotifications(conn.db, memberActor, {
+            filter: "unread",
+            limit: 20,
+        });
+        const officerAfterPublish = await queryUserNotifications(conn.db, officerActor, {
+            filter: "unread",
+            limit: 20,
+        });
+        expect(memberAfterPublish.items.some((n) => n.entityId === id)).toBe(true);
+        expect(officerAfterPublish.items.some((n) => n.entityId === id)).toBe(true);
+        const memberUnreadBeforeNarrow = memberAfterPublish.unreadCount;
+
+        // Narrow ALL_MEMBERS -> OFFICERS_ONLY: member inbox drops the notice immediately.
+        expect(
+            (
+                await patch(id, "EDIT", executive, {
+                    title: "Internal officers review",
+                    bodyHtml: "<p>Confidential draft notes.</p>",
+                    audience: "OFFICERS_ONLY",
+                })
+            ).status,
+        ).toBe(200);
+
+        const memberAfterNarrow = await queryUserNotifications(conn.db, memberActor, {
+            filter: "all",
+            limit: 20,
+        });
+        const officerAfterNarrow = await queryUserNotifications(conn.db, officerActor, {
+            filter: "all",
+            limit: 20,
+        });
+        expect(memberAfterNarrow.items.some((n) => n.entityId === id)).toBe(false);
+        expect(memberAfterNarrow.unreadCount).toBe(memberUnreadBeforeNarrow - 1);
+        expect(officerAfterNarrow.items.some((n) => n.entityId === id)).toBe(true);
+
+        // Re-widen OFFICERS_ONLY -> ALL_MEMBERS with new copy: restores visibility without duplicates.
+        expect(
+            (
+                await patch(id, "EDIT", executive, {
+                    title: "Updated open townhall",
+                    bodyHtml: "<p>Approved public summary.</p>",
+                    audience: "ALL_MEMBERS",
+                })
+            ).status,
+        ).toBe(200);
+
+        const memberAfterRewiden = await queryUserNotifications(conn.db, memberActor, {
+            filter: "unread",
+            limit: 20,
+        });
+        const memberNotice = memberAfterRewiden.items.find((n) => n.entityId === id);
+        expect(memberNotice).toMatchObject({
+            title: "Updated open townhall",
+            body: "Approved public summary.",
+            visibility: "ALL_MEMBERS",
+        });
+        expect(memberAfterRewiden.unreadCount).toBe(memberUnreadBeforeNarrow);
+
+        const persistedRows = await conn.db
+            .select()
+            .from(notifications)
+            .where(eq(notifications.entityId, id));
+        expect(persistedRows.filter((n) => n.userId === member.user.id)).toHaveLength(1);
+        expect(persistedRows.filter((n) => n.userId === officer.user.id)).toHaveLength(1);
+        expect(persistedRows.find((n) => n.userId === officer.user.id)).toMatchObject({
+            title: "Updated open townhall",
+            body: "Approved public summary.",
+            visibility: "ALL_MEMBERS",
+        });
     });
 });

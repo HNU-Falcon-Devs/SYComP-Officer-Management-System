@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -30,7 +30,6 @@ import { Button, buttonVariants } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { sanitizeClientActionUrl } from "./push-client";
 
-const POLL_INTERVAL_MS = 60_000;
 const NOTIFICATION_MESSAGE_TYPE = "SYCOMP_NOTIFICATION_RECEIVED";
 
 const manilaDateFormatter = new Intl.DateTimeFormat("en-CA", {
@@ -294,37 +293,102 @@ export function NotificationPanelView({
     );
 }
 
+export type NotificationFeedMode = "replace" | "append" | "background" | "badge";
+
 export interface NotificationFeedStateCallbacks {
     setItems: (updater: (prev: NotificationDto[]) => NotificationDto[]) => void;
     setNextCursor: (next: string | null) => void;
-    setUnreadCount: (count: number) => void;
+    setUnreadCount: (count: number | ((prev: number) => number)) => void;
     setLoading: (loading: boolean) => void;
     setLoadingMore: (loadingMore: boolean) => void;
+    setMarkingAll: (markingAll: boolean) => void;
     setError: (error: string | null) => void;
 }
 
 export interface NotificationFeedRequestOptions {
     targetFilter: NotificationFeedFilter;
+    mode?: NotificationFeedMode;
     cursor?: string;
-    silent?: boolean;
-    append?: boolean;
 }
 
-export function createNotificationFeedFetcher(
-    callbacks: NotificationFeedStateCallbacks,
-    fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
-) {
-    let seqCounter = 0;
+export interface NotificationFeedControllerDeps {
+    fetchImpl?: typeof fetch;
+    notifyError?: (message: string) => void;
+}
 
-    return async (options: NotificationFeedRequestOptions): Promise<void> => {
-        const seq = ++seqCounter;
-        if (options.append) {
+export function createNotificationFeedController(
+    callbacks: NotificationFeedStateCallbacks,
+    deps: NotificationFeedControllerDeps = {},
+) {
+    const fetchImpl = deps.fetchImpl ?? ((...args) => globalThis.fetch(...args));
+    const notifyError = deps.notifyError ?? toast.error;
+
+    let listSeq = 0;
+    let unreadSeq = 0;
+    let visibleListInFlight = false;
+    let paginated = false;
+    let currentFilter: NotificationFeedFilter = "all";
+    let panelOpen = false;
+    let markingAllInFlight = false;
+    let markAllZeroSeq = 0;
+    let markAllZeroIso: string | null = null;
+
+    function applyReadStampIfCleared(
+        items: NotificationDto[],
+        targetFilter: NotificationFeedFilter,
+        startedMarkAllSeq: number,
+    ): NotificationDto[] {
+        if (startedMarkAllSeq !== markAllZeroSeq && markAllZeroIso && targetFilter === "all") {
+            return items.map((entry) => (entry.readAt ? entry : { ...entry, readAt: markAllZeroIso }));
+        }
+        return items;
+    }
+
+    async function fetchFeed(options: NotificationFeedRequestOptions): Promise<void> {
+        const mode: NotificationFeedMode = options.mode ?? (options.cursor ? "append" : "replace");
+
+        if (mode === "badge") {
+            const reqUnreadSeq = ++unreadSeq;
+            try {
+                const params = new URLSearchParams({
+                    filter: options.targetFilter,
+                    limit: "1",
+                });
+                const response = await fetchImpl(
+                    `${ROUTES.api.notifications.root}?${params.toString()}`,
+                    {
+                        method: "GET",
+                        credentials: "same-origin",
+                        cache: "no-store",
+                    },
+                );
+                if (!response.ok) {
+                    return;
+                }
+                const payload = (await response.json()) as {
+                    data?: NotificationFeedResponseDto;
+                };
+                if (reqUnreadSeq !== unreadSeq || !payload.data) {
+                    return;
+                }
+                callbacks.setUnreadCount(payload.data.unreadCount);
+            } catch {
+                // Silent badge refresh preserves existing state on transient errors.
+            }
+            return;
+        }
+
+        const reqListSeq = ++listSeq;
+        const reqUnreadSeq = ++unreadSeq;
+        const startedMarkAllSeq = markAllZeroSeq;
+
+        if (mode === "append") {
+            visibleListInFlight = true;
             callbacks.setLoading(false);
             callbacks.setLoadingMore(true);
-        } else if (options.silent) {
-            callbacks.setLoading(false);
-            callbacks.setLoadingMore(false);
-        } else {
+        } else if (mode === "replace") {
+            visibleListInFlight = true;
+            paginated = false;
             callbacks.setLoadingMore(false);
             callbacks.setLoading(true);
             callbacks.setError(null);
@@ -333,7 +397,7 @@ export function createNotificationFeedFetcher(
         try {
             const params = new URLSearchParams({
                 filter: options.targetFilter,
-                limit: options.silent ? "1" : "20",
+                limit: "20",
             });
             if (options.cursor) {
                 params.set("cursor", options.cursor);
@@ -352,39 +416,162 @@ export function createNotificationFeedFetcher(
             const payload = (await response.json()) as {
                 data?: NotificationFeedResponseDto;
             };
-            if (seq !== seqCounter) {
-                return;
-            }
             const data = payload.data;
             if (!data) {
                 throw new Error("Invalid notifications response.");
             }
 
-            callbacks.setUnreadCount(data.unreadCount);
-            if (options.silent) {
+            if (reqUnreadSeq === unreadSeq) {
+                callbacks.setUnreadCount(data.unreadCount);
+            }
+            if (reqListSeq !== listSeq) {
                 return;
             }
 
+            const resolvedItems = applyReadStampIfCleared(
+                data.items,
+                options.targetFilter,
+                startedMarkAllSeq,
+            );
             callbacks.setNextCursor(data.nextCursor);
             callbacks.setItems((prev) => {
-                if (!options.append) {
-                    return data.items;
+                if (mode !== "append") {
+                    return resolvedItems;
                 }
                 const seen = new Set(prev.map((entry) => entry.id));
-                return [...prev, ...data.items.filter((entry) => !seen.has(entry.id))];
+                return [...prev, ...resolvedItems.filter((entry) => !seen.has(entry.id))];
             });
             callbacks.setError(null);
+            if (mode === "append") {
+                paginated = true;
+            } else if (mode === "replace") {
+                paginated = false;
+            }
         } catch {
-            if (seq !== seqCounter || options.silent) {
+            if (reqListSeq !== listSeq || mode === "background") {
                 return;
             }
             callbacks.setError("Could not load notifications. Check your connection and try again.");
         } finally {
-            if (seq === seqCounter) {
+            if (reqListSeq === listSeq && mode !== "background") {
+                visibleListInFlight = false;
                 callbacks.setLoading(false);
                 callbacks.setLoadingMore(false);
             }
         }
+    }
+
+    function setOpenState(open: boolean) {
+        panelOpen = open;
+    }
+
+    function setFilterState(next: NotificationFeedFilter) {
+        currentFilter = next;
+    }
+
+    function refreshBackground(): Promise<void> {
+        if (!panelOpen || paginated || visibleListInFlight) {
+            return fetchFeed({ targetFilter: currentFilter, mode: "badge" });
+        }
+        return fetchFeed({ targetFilter: currentFilter, mode: "background" });
+    }
+
+    async function markAllRead(currentUnreadCount: number): Promise<void> {
+        if (markingAllInFlight || currentUnreadCount <= 0) {
+            return;
+        }
+        markingAllInFlight = true;
+        callbacks.setMarkingAll(true);
+        try {
+            const response = await fetchImpl(ROUTES.api.notifications.read, {
+                method: "PATCH",
+                credentials: "same-origin",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ mode: "all" }),
+            });
+            if (!response.ok) {
+                notifyError("Could not mark notifications as read.");
+                return;
+            }
+            const payload = (await response.json()) as {
+                data?: { unreadCount?: number };
+            };
+            const nextUnread = payload.data?.unreadCount ?? 0;
+            const nowIso = new Date().toISOString();
+            unreadSeq += 1;
+            callbacks.setUnreadCount(nextUnread);
+            if (nextUnread === 0) {
+                markAllZeroSeq += 1;
+                markAllZeroIso = nowIso;
+            }
+
+            if (currentFilter === "unread") {
+                if (nextUnread === 0) {
+                    listSeq += 1;
+                    visibleListInFlight = false;
+                    paginated = false;
+                    callbacks.setLoading(false);
+                    callbacks.setLoadingMore(false);
+                    callbacks.setError(null);
+                    callbacks.setItems(() => []);
+                    callbacks.setNextCursor(null);
+                } else {
+                    void fetchFeed({ targetFilter: "unread", mode: "background" });
+                }
+            } else {
+                callbacks.setItems((prev) =>
+                    prev.map((entry) => (entry.readAt ? entry : { ...entry, readAt: nowIso })),
+                );
+            }
+        } catch {
+            notifyError("Could not mark notifications as read.");
+        } finally {
+            markingAllInFlight = false;
+            callbacks.setMarkingAll(false);
+        }
+    }
+
+    function markSingleRead(item: NotificationDto): void {
+        if (item.readAt !== null) {
+            return;
+        }
+        const nowIso = new Date().toISOString();
+        const reqUnreadSeq = ++unreadSeq;
+        callbacks.setUnreadCount((prev) => Math.max(0, prev - 1));
+        callbacks.setItems((prev) =>
+            currentFilter === "unread"
+                ? prev.filter((entry) => entry.id !== item.id)
+                : prev.map((entry) => (entry.id === item.id ? { ...entry, readAt: nowIso } : entry)),
+        );
+
+        void fetchImpl(ROUTES.api.notifications.read, {
+            method: "PATCH",
+            credentials: "same-origin",
+            keepalive: true,
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ mode: "single", notificationId: item.id }),
+        })
+            .then(async (res) => {
+                if (!res.ok) {
+                    return;
+                }
+                const payload = (await res.json()) as { data?: { unreadCount?: number } };
+                if (reqUnreadSeq === unreadSeq && typeof payload.data?.unreadCount === "number") {
+                    callbacks.setUnreadCount(payload.data.unreadCount);
+                }
+            })
+            .catch(() => {
+                // Navigation continues; next refresh reconciles unread state.
+            });
+    }
+
+    return {
+        fetchFeed,
+        setOpenState,
+        setFilterState,
+        refreshBackground,
+        markAllRead,
+        markSingleRead,
     };
 }
 
@@ -392,8 +579,6 @@ export function NotificationCenter({ settingsHref }: { settingsHref: string }) {
     const router = useRouter();
     const wrapperRef = useRef<HTMLDivElement | null>(null);
     const triggerRef = useRef<HTMLButtonElement | null>(null);
-    const openRef = useRef(false);
-    const filterRef = useRef<NotificationFeedFilter>("all");
 
     const [open, setOpen] = useState(false);
     const [filter, setFilter] = useState<NotificationFeedFilter>("all");
@@ -405,48 +590,34 @@ export function NotificationCenter({ settingsHref }: { settingsHref: string }) {
     const [markingAll, setMarkingAll] = useState(false);
     const [error, setError] = useState<string | null>(null);
 
-    useEffect(() => {
-        openRef.current = open;
-    }, [open]);
-
-    useEffect(() => {
-        filterRef.current = filter;
-    }, [filter]);
-
-    const [fetchFeed] = useState(() =>
-        createNotificationFeedFetcher({
+    const [controller] = useState(() =>
+        createNotificationFeedController({
             setItems,
             setNextCursor,
             setUnreadCount,
             setLoading,
             setLoadingMore,
+            setMarkingAll,
             setError,
         }),
     );
 
-    const refreshCurrent = useCallback(() => {
-        void fetchFeed({
-            targetFilter: filterRef.current,
-            silent: !openRef.current,
-        });
-    }, [fetchFeed]);
-
-    // Mount badge fetch + visibility, online, SW message, and conservative 60s poll.
+    // Mount badge fetch + event-driven visibility, online, and SW push refreshes (no idle polling).
     useEffect(() => {
-        refreshCurrent();
+        void controller.refreshBackground();
 
         const onVisibilityChange = () => {
             if (document.visibilityState === "visible") {
-                refreshCurrent();
+                void controller.refreshBackground();
             }
         };
         const onOnline = () => {
-            refreshCurrent();
+            void controller.refreshBackground();
         };
         const onSwMessage = (event: MessageEvent) => {
             const data = event.data as { type?: unknown } | null | undefined;
             if (data?.type === NOTIFICATION_MESSAGE_TYPE) {
-                refreshCurrent();
+                void controller.refreshBackground();
             }
         };
 
@@ -455,19 +626,12 @@ export function NotificationCenter({ settingsHref }: { settingsHref: string }) {
         const sw = "serviceWorker" in navigator ? navigator.serviceWorker : null;
         sw?.addEventListener("message", onSwMessage);
 
-        const intervalId = window.setInterval(() => {
-            if (document.visibilityState === "visible" && navigator.onLine !== false) {
-                refreshCurrent();
-            }
-        }, POLL_INTERVAL_MS);
-
         return () => {
             document.removeEventListener("visibilitychange", onVisibilityChange);
             window.removeEventListener("online", onOnline);
             sw?.removeEventListener("message", onSwMessage);
-            window.clearInterval(intervalId);
         };
-    }, [refreshCurrent]);
+    }, [controller]);
 
     useEffect(() => {
         if (!open) {
@@ -475,6 +639,7 @@ export function NotificationCenter({ settingsHref }: { settingsHref: string }) {
         }
         const onKeyDown = (event: KeyboardEvent) => {
             if (event.key === "Escape") {
+                controller.setOpenState(false);
                 setOpen(false);
                 triggerRef.current?.focus();
             }
@@ -482,6 +647,7 @@ export function NotificationCenter({ settingsHref }: { settingsHref: string }) {
         const onPointerDown = (event: PointerEvent) => {
             const target = event.target as Node | null;
             if (wrapperRef.current && target && !wrapperRef.current.contains(target)) {
+                controller.setOpenState(false);
                 setOpen(false);
             }
         };
@@ -491,17 +657,19 @@ export function NotificationCenter({ settingsHref }: { settingsHref: string }) {
             window.removeEventListener("keydown", onKeyDown);
             document.removeEventListener("pointerdown", onPointerDown);
         };
-    }, [open]);
+    }, [open, controller]);
 
     function handleToggle() {
         const next = !open;
+        controller.setOpenState(next);
         setOpen(next);
         if (next) {
-            void fetchFeed({ targetFilter: filter });
+            void controller.fetchFeed({ targetFilter: filter, mode: "replace" });
         }
     }
 
     function handleClose() {
+        controller.setOpenState(false);
         setOpen(false);
         triggerRef.current?.focus();
     }
@@ -510,79 +678,15 @@ export function NotificationCenter({ settingsHref }: { settingsHref: string }) {
         if (next === filter) {
             return;
         }
+        controller.setFilterState(next);
         setFilter(next);
-        void fetchFeed({ targetFilter: next });
-    }
-
-    async function handleMarkAllRead() {
-        if (markingAll || unreadCount <= 0) {
-            return;
-        }
-        setMarkingAll(true);
-        try {
-            const response = await fetch(ROUTES.api.notifications.read, {
-                method: "PATCH",
-                credentials: "same-origin",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ mode: "all" }),
-            });
-            if (!response.ok) {
-                toast.error("Could not mark notifications as read.");
-                return;
-            }
-            const payload = (await response.json()) as {
-                data?: { unreadCount?: number };
-            };
-            const nowIso = new Date().toISOString();
-            setUnreadCount(payload.data?.unreadCount ?? 0);
-            setItems((prev) =>
-                filter === "unread"
-                    ? []
-                    : prev.map((entry) => (entry.readAt ? entry : { ...entry, readAt: nowIso })),
-            );
-            if (filter === "unread") {
-                setNextCursor(null);
-            }
-        } catch {
-            toast.error("Could not mark notifications as read.");
-        } finally {
-            setMarkingAll(false);
-        }
+        void controller.fetchFeed({ targetFilter: next, mode: "replace" });
     }
 
     function handleItemClick(item: NotificationDto) {
         const target = sanitizeClientActionUrl(item.actionUrl, "/");
-
-        if (item.readAt === null) {
-            const nowIso = new Date().toISOString();
-            setUnreadCount((prev) => Math.max(0, prev - 1));
-            setItems((prev) =>
-                filter === "unread"
-                    ? prev.filter((entry) => entry.id !== item.id)
-                    : prev.map((entry) => (entry.id === item.id ? { ...entry, readAt: nowIso } : entry)),
-            );
-
-            void fetch(ROUTES.api.notifications.read, {
-                method: "PATCH",
-                credentials: "same-origin",
-                keepalive: true,
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ mode: "single", notificationId: item.id }),
-            })
-                .then(async (res) => {
-                    if (!res.ok) {
-                        return;
-                    }
-                    const payload = (await res.json()) as { data?: { unreadCount?: number } };
-                    if (typeof payload.data?.unreadCount === "number") {
-                        setUnreadCount(payload.data.unreadCount);
-                    }
-                })
-                .catch(() => {
-                    // Navigation continues; next refresh reconciles unread state.
-                });
-        }
-
+        controller.markSingleRead(item);
+        controller.setOpenState(false);
         setOpen(false);
         router.push(target);
     }
@@ -642,14 +746,14 @@ export function NotificationCenter({ settingsHref }: { settingsHref: string }) {
                             hasMore={Boolean(nextCursor)}
                             onClose={handleClose}
                             onFilterChange={handleFilterChange}
-                            onMarkAllRead={handleMarkAllRead}
-                            onRetry={() => void fetchFeed({ targetFilter: filter })}
+                            onMarkAllRead={() => void controller.markAllRead(unreadCount)}
+                            onRetry={() => void controller.fetchFeed({ targetFilter: filter, mode: "replace" })}
                             onLoadMore={() => {
                                 if (nextCursor && !loadingMore) {
-                                    void fetchFeed({
+                                    void controller.fetchFeed({
                                         targetFilter: filter,
                                         cursor: nextCursor,
-                                        append: true,
+                                        mode: "append",
                                     });
                                 }
                             }}

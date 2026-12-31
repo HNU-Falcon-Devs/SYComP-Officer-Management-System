@@ -157,17 +157,18 @@ self.addEventListener("notificationclick", (event) => {
             });
 
             if (sameOriginClient) {
-                await sameOriginClient.focus();
-                if (typeof sameOriginClient.navigate === "function") {
-                    try {
-                        await sameOriginClient.navigate(targetUrl);
-                        return;
-                    } catch {
-                        await self.clients.openWindow(targetUrl);
+                try {
+                    await sameOriginClient.focus();
+                    if (sameOriginClient.url === targetUrl) {
                         return;
                     }
+                    if (typeof sameOriginClient.navigate === "function") {
+                        await sameOriginClient.navigate(targetUrl);
+                        return;
+                    }
+                } catch {
+                    // Fall through to openWindow when focus or navigate fails.
                 }
-                return;
             }
 
             await self.clients.openWindow(targetUrl);
