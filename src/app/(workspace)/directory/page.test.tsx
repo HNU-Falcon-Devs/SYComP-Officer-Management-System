@@ -116,6 +116,10 @@ vi.mock("@/db", () => ({
     getDb: () => ({ select: selectMock }),
 }));
 
+import {
+    buildDirectoryHref,
+    buildDirectoryQueryParams,
+} from "@/components/admin/directory-table";
 import DirectoryPage from "./page";
 
 const pgDialect = new PgDialect();
@@ -303,6 +307,7 @@ describe("DirectoryPage initial status filter", () => {
         expectSelectedRoleOption(html, "OFFICER");
         expectSelectedTermOption(html, previousTermId);
         expect(html).toContain('value="50%_test"');
+        expect(html).toContain('maxLength="100"');
         expect(html).toContain(
             `href="/api/admin/directory/export?q=50%25_test&amp;role=OFFICER&amp;termId=${previousTermId}"`,
         );
@@ -378,5 +383,62 @@ describe("DirectoryPage initial status filter", () => {
 
         expect(html).toContain(">1</span> account");
         expect(html).not.toContain(">1</span> accounts");
+    });
+});
+
+describe("directory URL helpers", () => {
+    const activeTermId = "11111111-1111-4111-8111-111111111111";
+    const historicalTermId = "33333333-3333-4333-8333-333333333333";
+
+    it("omits default active termId from browser href while keeping it for export params", () => {
+        const filters = {
+            q: "  juan  ",
+            status: "ACTIVE" as AccountStatus,
+            role: "OFFICER" as SystemRole,
+            termId: activeTermId,
+            defaultTermId: activeTermId,
+        };
+
+        expect(buildDirectoryHref(filters)).toBe("/directory?q=juan&status=ACTIVE&role=OFFICER");
+        expect(
+            buildDirectoryQueryParams({ ...filters, includeDefaultTerm: true }).toString(),
+        ).toBe(`q=juan&status=ACTIVE&role=OFFICER&termId=${activeTermId}`);
+    });
+
+    it("preserves historical termId in both browser href and export params", () => {
+        const filters = {
+            q: "50%_test",
+            status: "NEEDS_REVIEW" as AccountStatus,
+            role: "MEMBER" as SystemRole,
+            termId: historicalTermId,
+            defaultTermId: activeTermId,
+        };
+
+        const expectedQs = `q=50%25_test&status=NEEDS_REVIEW&role=MEMBER&termId=${historicalTermId}`;
+        expect(buildDirectoryHref(filters)).toBe(`/directory?${expectedQs}`);
+        expect(
+            buildDirectoryQueryParams({ ...filters, includeDefaultTerm: true }).toString(),
+        ).toBe(expectedQs);
+    });
+
+    it("returns bare /directory with no trailing question mark when filters are cleared", () => {
+        expect(
+            buildDirectoryHref({
+                q: "   ",
+                status: "",
+                role: "",
+                termId: activeTermId,
+                defaultTermId: activeTermId,
+            }),
+        ).toBe("/directory");
+        expect(
+            buildDirectoryHref({
+                q: "",
+                status: "",
+                role: "",
+                termId: "",
+                defaultTermId: activeTermId,
+            }),
+        ).toBe("/directory");
     });
 });

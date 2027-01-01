@@ -1,4 +1,4 @@
-import { and, asc, count, desc, eq, ilike, inArray, or } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray } from "drizzle-orm";
 import {
     ACCOUNT_STATUSES,
     SYSTEM_ROLES,
@@ -7,7 +7,7 @@ import {
 } from "@/config/permissions";
 import { getDb } from "@/db";
 import { academicTerms, officerAppointments, users } from "@/db/schema";
-import { escapeLikePattern } from "@/lib/admin/audit-logs";
+import { buildDirectoryUserWhere } from "@/lib/admin/directory";
 import { requireServerAuth } from "@/lib/auth/server";
 import {
     DirectoryTable,
@@ -52,24 +52,11 @@ export default async function DirectoryPage({ searchParams }: DirectoryPageProps
     const initialRoleFilter = parseInitialRoleFilter(resolvedSearchParams.role);
     const requestedTermId = firstParam(resolvedSearchParams.termId);
 
-    const conditions = [];
-    if (initialQ) {
-        const pattern = `%${escapeLikePattern(initialQ)}%`;
-        conditions.push(
-            or(
-                ilike(users.studentIdNumber, pattern),
-                ilike(users.fullName, pattern),
-                ilike(users.universityEmail, pattern),
-            ),
-        );
-    }
-    if (initialStatusFilter) {
-        conditions.push(eq(users.accountStatus, initialStatusFilter));
-    }
-    if (initialRoleFilter) {
-        conditions.push(eq(users.systemRole, initialRoleFilter));
-    }
-    const userWhereClause = conditions.length > 0 ? and(...conditions) : undefined;
+    const userWhereClause = buildDirectoryUserWhere({
+        q: initialQ,
+        status: initialStatusFilter,
+        role: initialRoleFilter,
+    });
     const db = getDb();
 
     const [termsRows, [{ total }], userRows] = await Promise.all([
