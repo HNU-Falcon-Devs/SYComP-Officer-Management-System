@@ -1,9 +1,9 @@
-import { and, asc, count, eq, ilike, inArray, or } from "drizzle-orm";
+import { and, asc, count, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { ACCOUNT_STATUSES, SYSTEM_ROLES } from "@/config/permissions";
 import { getDb } from "@/db";
 import { academicTerms, officerAppointments, users } from "@/db/schema";
-import { escapeLikePattern } from "@/lib/admin/audit-logs";
+import { buildDirectoryUserWhere } from "@/lib/admin/directory";
 import { authorize, createDrizzleAuthorizeDeps } from "@/lib/auth/authorize";
 import { toSafeUserDto } from "@/lib/auth/dto";
 import { apiErrorResponse, apiJson, getServerSession } from "@/lib/auth/server";
@@ -38,25 +38,7 @@ export async function GET(request: Request) {
             limit: url.searchParams.get("limit") || undefined,
         });
 
-        const conditions = [];
-        if (parsed.q) {
-            const pattern = `%${escapeLikePattern(parsed.q)}%`;
-            conditions.push(
-                or(
-                    ilike(users.studentIdNumber, pattern),
-                    ilike(users.fullName, pattern),
-                    ilike(users.universityEmail, pattern),
-                ),
-            );
-        }
-        if (parsed.status) {
-            conditions.push(eq(users.accountStatus, parsed.status));
-        }
-        if (parsed.role) {
-            conditions.push(eq(users.systemRole, parsed.role));
-        }
-
-        const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+        const whereClause = buildDirectoryUserWhere(parsed);
         const offset = (parsed.page - 1) * parsed.limit;
 
         const [[{ total }], userRows, activeTerms] = await Promise.all([

@@ -415,7 +415,8 @@ export function QrScannerWorkspace({
                         <div className="flex items-center gap-2">
                             {selectedCheckpoint ? (
                                 <Badge variant="brand" className="font-mono">
-                                    {selectedCheckpoint.recordCount} logs
+                                    {selectedCheckpoint.recordCount}{" "}
+                                    {selectedCheckpoint.recordCount === 1 ? "log" : "logs"}
                                 </Badge>
                             ) : null}
                             <Button

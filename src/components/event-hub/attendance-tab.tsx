@@ -647,7 +647,8 @@ export function EventAttendanceTab({
                                             <CheckpointBadge status={cp.status} />
                                             <Badge variant="neutral">{cp.audienceScope}</Badge>
                                             <span className="font-mono text-xs text-muted-foreground">
-                                                {cp.recordCount} logs
+                                                {cp.recordCount}{" "}
+                                                {cp.recordCount === 1 ? "log" : "logs"}
                                             </span>
                                         </div>
 
@@ -922,7 +923,8 @@ export function EventAttendanceTab({
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted px-4 py-2.5 text-xs font-medium text-muted-foreground">
                     <span>
                         Showing <span className="font-mono text-foreground">{records.length}</span>{" "}
-                        of <span className="font-mono text-foreground">{total}</span> records
+                        of <span className="font-mono text-foreground">{total}</span>{" "}
+                        {total === 1 ? "record" : "records"}
                     </span>
                     <a
                         href={exportHref}

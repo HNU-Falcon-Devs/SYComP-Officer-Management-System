@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useState, useTransition, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import {
     AlertCircle,
@@ -47,7 +47,9 @@ interface DirectoryTableProps {
     initialTotal: number;
     terms: TermOption[];
     initialTermId: string;
+    initialQ?: string;
     initialStatusFilter?: AccountStatus | "";
+    initialRoleFilter?: SystemRole | "";
 }
 
 function StatusBadge({ status }: { status: AccountStatus }) {
@@ -75,22 +77,58 @@ function StatusBadge({ status }: { status: AccountStatus }) {
     );
 }
 
+export interface DirectoryFilterValues {
+    q?: string;
+    status?: AccountStatus | "";
+    role?: SystemRole | "";
+    termId?: string;
+    defaultTermId?: string;
+    includeDefaultTerm?: boolean;
+}
+
+export function buildDirectoryQueryParams({
+    q = "",
+    status = "",
+    role = "",
+    termId = "",
+    defaultTermId = "",
+    includeDefaultTerm = true,
+}: DirectoryFilterValues): URLSearchParams {
+    const params = new URLSearchParams();
+    const trimmedQ = q.trim();
+    if (trimmedQ) params.set("q", trimmedQ);
+    if (status) params.set("status", status);
+    if (role) params.set("role", role);
+    if (termId && (includeDefaultTerm || termId !== defaultTermId)) {
+        params.set("termId", termId);
+    }
+    return params;
+}
+
+export function buildDirectoryHref(
+    filters: Omit<DirectoryFilterValues, "includeDefaultTerm">,
+): string {
+    const qs = buildDirectoryQueryParams({ ...filters, includeDefaultTerm: false }).toString();
+    return qs ? `${ROUTES.workspace.directory}?${qs}` : ROUTES.workspace.directory;
+}
+
 export function DirectoryTable({
     isSuperAdmin,
     initialItems,
     initialTotal,
     terms,
     initialTermId,
+    initialQ = "",
     initialStatusFilter = "",
+    initialRoleFilter = "",
 }: DirectoryTableProps) {
     const router = useRouter();
-    const [items, setItems] = useState<DirectoryUserItem[]>(initialItems);
-    const [total, setTotal] = useState(initialTotal);
-    const [q, setQ] = useState("");
+    const [isPending, startTransition] = useTransition();
+    const defaultTermId = terms.find((t) => t.status === "ACTIVE")?.id ?? terms[0]?.id ?? "";
+    const [q, setQ] = useState(initialQ);
     const [statusFilter, setStatusFilter] = useState<AccountStatus | "">(initialStatusFilter);
-    const [roleFilter, setRoleFilter] = useState("");
+    const [roleFilter, setRoleFilter] = useState<SystemRole | "">(initialRoleFilter);
     const [termId, setTermId] = useState(initialTermId);
-    const [loading, setLoading] = useState(false);
 
     // Selected user for Super Admin lifecycle actions
     const [managedUser, setManagedUser] = useState<DirectoryUserItem | null>(null);
@@ -99,35 +137,27 @@ export function DirectoryTable({
     const [savingAction, setSavingAction] = useState(false);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-    function buildQueryParams() {
-        const params = new URLSearchParams();
-        if (q.trim()) params.set("q", q.trim());
-        if (statusFilter) params.set("status", statusFilter);
-        if (roleFilter) params.set("role", roleFilter);
-        if (termId) params.set("termId", termId);
-        return params;
-    }
-
-    async function fetchDirectory(event?: FormEvent<HTMLFormElement>) {
-        event?.preventDefault();
-        setLoading(true);
+    function handleFilterSubmit(event: FormEvent<HTMLFormElement>) {
+        event.preventDefault();
         setErrorMsg(null);
-        try {
-            const params = buildQueryParams();
-            const res = await fetch(`${ROUTES.api.adminDirectory}?${params.toString()}`);
-            const payload = (await res.json()) as {
-                data?: { items: DirectoryUserItem[]; pagination: { total: number } };
-                error?: { message?: string };
-            };
-            if (!res.ok || !payload.data) {
-                setErrorMsg(payload.error?.message ?? "Failed to search directory.");
-                return;
+        const nextUrl = buildDirectoryHref({
+            q,
+            status: statusFilter,
+            role: roleFilter,
+            termId,
+            defaultTermId,
+        });
+        const currentUrl =
+            typeof window !== "undefined"
+                ? `${window.location.pathname}${window.location.search}`
+                : "";
+        startTransition(() => {
+            if (currentUrl === nextUrl) {
+                router.refresh();
+            } else {
+                router.replace(nextUrl, { scroll: false });
             }
-            setItems(payload.data.items);
-            setTotal(payload.data.pagination.total);
-        } finally {
-            setLoading(false);
-        }
+        });
     }
 
     async function handleStatusUpdate(event: FormEvent<HTMLFormElement>) {
@@ -152,7 +182,6 @@ export function DirectoryTable({
             toast.success(`${managedUser.studentIdNumber} updated to ${nextStatus}.`);
             setManagedUser(null);
             setReason("");
-            await fetchDirectory();
             router.refresh();
         } finally {
             setSavingAction(false);
@@ -187,7 +216,17 @@ export function DirectoryTable({
         }
     }
 
-    const exportHref = `${ROUTES.api.adminDirectory}/export?${buildQueryParams().toString()}`;
+    const exportQuery = buildDirectoryQueryParams({
+        q: initialQ,
+        status: initialStatusFilter,
+        role: initialRoleFilter,
+        termId: initialTermId,
+        defaultTermId,
+        includeDefaultTerm: true,
+    }).toString();
+    const exportHref = exportQuery
+        ? `${ROUTES.api.adminDirectory}/export?${exportQuery}`
+        : `${ROUTES.api.adminDirectory}/export`;
 
     return (
         <div className="flex flex-col gap-6">
@@ -208,7 +247,7 @@ export function DirectoryTable({
 
             <Card>
                 <CardContent className="p-4">
-                    <form onSubmit={fetchDirectory} className="grid gap-3 md:grid-cols-5">
+                    <form onSubmit={handleFilterSubmit} className="grid gap-3 md:grid-cols-5">
                         <div className="relative md:col-span-2">
                             <Search
                                 className="pointer-events-none absolute top-3 left-3 size-4 text-muted-foreground"
@@ -219,6 +258,7 @@ export function DirectoryTable({
                                 aria-label="Search Student ID, name, or email"
                                 placeholder="Search Student ID, name, or email..."
                                 className="pl-9"
+                                maxLength={100}
                                 value={q}
                                 onChange={(e) => setQ(e.target.value)}
                             />
@@ -237,7 +277,7 @@ export function DirectoryTable({
                         <select
                             aria-label="Filter by system role"
                             value={roleFilter}
-                            onChange={(e) => setRoleFilter(e.target.value)}
+                            onChange={(e) => setRoleFilter(e.target.value as SystemRole | "")}
                             className="min-h-11 rounded-md border border-border bg-muted px-3 text-sm sm:min-h-10"
                         >
                             <option value="">All Roles</option>
@@ -259,8 +299,8 @@ export function DirectoryTable({
                                     </option>
                                 ))}
                             </select>
-                            <Button type="submit" disabled={loading}>
-                                {loading ? (
+                            <Button type="submit" disabled={isPending}>
+                                {isPending ? (
                                     <Loader2
                                         className="size-4 animate-spin"
                                         strokeWidth={1.75}
@@ -348,8 +388,10 @@ export function DirectoryTable({
             <div className="overflow-hidden rounded-lg border border-border bg-card">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted px-4 py-2.5 text-xs font-medium text-muted-foreground">
                     <span>
-                        Showing <span className="font-mono text-foreground">{items.length}</span> of{" "}
-                        <span className="font-mono text-foreground">{total}</span> accounts
+                        Showing{" "}
+                        <span className="font-mono text-foreground">{initialItems.length}</span> of{" "}
+                        <span className="font-mono text-foreground">{initialTotal}</span>{" "}
+                        {initialTotal === 1 ? "account" : "accounts"}
                     </span>
                     <a
                         href={exportHref}
@@ -374,7 +416,7 @@ export function DirectoryTable({
                             </tr>
                         </thead>
                         <tbody className="divide-y divide-border">
-                            {items.length === 0 ? (
+                            {initialItems.length === 0 ? (
                                 <tr>
                                     <td
                                         colSpan={isSuperAdmin ? 6 : 5}
@@ -384,7 +426,7 @@ export function DirectoryTable({
                                     </td>
                                 </tr>
                             ) : (
-                                items.map((u) => (
+                                initialItems.map((u) => (
                                     <tr key={u.id}>
                                         <td className="px-4 py-3 font-mono text-xs font-medium">
                                             {u.studentIdNumber}
@@ -406,7 +448,9 @@ export function DirectoryTable({
                                                 ? u.appointments
                                                       .map((a) => a.positionTitle)
                                                       .join(", ")
-                                                : "General Member"}
+                                                : u.systemRole === "MEMBER"
+                                                  ? "General Member"
+                                                  : "—"}
                                         </td>
                                         {isSuperAdmin ? (
                                             <td className="px-4 py-3 text-right">

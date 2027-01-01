@@ -875,7 +875,8 @@ export function MeetingDetailWorkspace({
                                             <CheckpointBadge status={cp.status} />
                                             <Badge variant="neutral">OFFICERS ONLY</Badge>
                                             <span className="font-mono text-xs text-muted-foreground">
-                                                {cp.recordCount} logs
+                                                {cp.recordCount}{" "}
+                                                {cp.recordCount === 1 ? "log" : "logs"}
                                             </span>
                                         </div>
                                         <div className="flex flex-wrap items-center gap-2">

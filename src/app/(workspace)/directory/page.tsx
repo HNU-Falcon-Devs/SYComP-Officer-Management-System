@@ -1,7 +1,13 @@
 import { and, asc, count, desc, eq, inArray } from "drizzle-orm";
-import { ACCOUNT_STATUSES, type AccountStatus } from "@/config/permissions";
+import {
+    ACCOUNT_STATUSES,
+    SYSTEM_ROLES,
+    type AccountStatus,
+    type SystemRole,
+} from "@/config/permissions";
 import { getDb } from "@/db";
 import { academicTerms, officerAppointments, users } from "@/db/schema";
+import { buildDirectoryUserWhere } from "@/lib/admin/directory";
 import { requireServerAuth } from "@/lib/auth/server";
 import {
     DirectoryTable,
@@ -13,21 +19,44 @@ interface DirectoryPageProps {
     searchParams: Promise<Record<string, string | string[] | undefined>>;
 }
 
+function firstParam(raw: string | string[] | undefined): string | undefined {
+    return Array.isArray(raw) ? raw[0] : raw;
+}
+
 function parseInitialStatusFilter(raw: string | string[] | undefined): AccountStatus | "" {
-    const candidate = Array.isArray(raw) ? raw[0] : raw;
+    const candidate = firstParam(raw);
     if (candidate && (ACCOUNT_STATUSES as readonly string[]).includes(candidate)) {
         return candidate as AccountStatus;
     }
     return "";
 }
 
+function parseInitialRoleFilter(raw: string | string[] | undefined): SystemRole | "" {
+    const candidate = firstParam(raw);
+    if (candidate && (SYSTEM_ROLES as readonly string[]).includes(candidate)) {
+        return candidate as SystemRole;
+    }
+    return "";
+}
+
+function parseInitialSearchQuery(raw: string | string[] | undefined): string {
+    const candidate = firstParam(raw)?.trim() ?? "";
+    return candidate.length <= 100 ? candidate : "";
+}
+
 export default async function DirectoryPage({ searchParams }: DirectoryPageProps) {
     const { actor } = await requireServerAuth("directory:view");
     const resolvedSearchParams = await searchParams;
+    const initialQ = parseInitialSearchQuery(resolvedSearchParams.q);
     const initialStatusFilter = parseInitialStatusFilter(resolvedSearchParams.status);
-    const userWhereClause = initialStatusFilter
-        ? eq(users.accountStatus, initialStatusFilter)
-        : undefined;
+    const initialRoleFilter = parseInitialRoleFilter(resolvedSearchParams.role);
+    const requestedTermId = firstParam(resolvedSearchParams.termId);
+
+    const userWhereClause = buildDirectoryUserWhere({
+        q: initialQ,
+        status: initialStatusFilter,
+        role: initialRoleFilter,
+    });
     const db = getDb();
 
     const [termsRows, [{ total }], userRows] = await Promise.all([
@@ -57,10 +86,13 @@ export default async function DirectoryPage({ searchParams }: DirectoryPageProps
     ]);
 
     const activeTerm = termsRows.find((t) => t.status === "ACTIVE") ?? termsRows[0] ?? null;
+    const selectedTerm =
+        (requestedTermId ? termsRows.find((t) => t.id === requestedTermId) : undefined) ??
+        activeTerm;
     const userIds = userRows.map((u) => u.id);
 
     const appts =
-        activeTerm && userIds.length > 0
+        selectedTerm && userIds.length > 0
             ? await db
                   .select({
                       userId: officerAppointments.userId,
@@ -71,7 +103,7 @@ export default async function DirectoryPage({ searchParams }: DirectoryPageProps
                   .from(officerAppointments)
                   .where(
                       and(
-                          eq(officerAppointments.academicTermId, activeTerm.id),
+                          eq(officerAppointments.academicTermId, selectedTerm.id),
                           inArray(officerAppointments.userId, userIds),
                       ),
                   )
@@ -107,13 +139,15 @@ export default async function DirectoryPage({ searchParams }: DirectoryPageProps
                 </p>
             </div>
             <DirectoryTable
-                key={initialStatusFilter}
+                key={`${initialQ}|${initialStatusFilter}|${initialRoleFilter}|${selectedTerm?.id ?? ""}`}
                 isSuperAdmin={actor.systemRole === "SUPER_ADMIN"}
                 initialItems={initialItems}
                 initialTotal={Number(total)}
                 terms={termOptions}
-                initialTermId={activeTerm?.id ?? ""}
+                initialTermId={selectedTerm?.id ?? ""}
+                initialQ={initialQ}
                 initialStatusFilter={initialStatusFilter}
+                initialRoleFilter={initialRoleFilter}
             />
         </div>
     );

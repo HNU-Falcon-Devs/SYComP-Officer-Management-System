@@ -295,7 +295,8 @@ export function AuditLogsLedger({
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted px-4 py-2.5 text-xs font-medium text-muted-foreground">
                     <span>
                         Showing <span className="font-mono text-foreground">{items.length}</span> of{" "}
-                        <span className="font-mono text-foreground">{total}</span> audit entries
+                        <span className="font-mono text-foreground">{total}</span>{" "}
+                        {total === 1 ? "audit entry" : "audit entries"}
                     </span>
                     <a
                         href={exportHref}
