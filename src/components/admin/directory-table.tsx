@@ -47,7 +47,9 @@ interface DirectoryTableProps {
     initialTotal: number;
     terms: TermOption[];
     initialTermId: string;
+    initialQ?: string;
     initialStatusFilter?: AccountStatus | "";
+    initialRoleFilter?: SystemRole | "";
 }
 
 function StatusBadge({ status }: { status: AccountStatus }) {
@@ -81,14 +83,17 @@ export function DirectoryTable({
     initialTotal,
     terms,
     initialTermId,
+    initialQ = "",
     initialStatusFilter = "",
+    initialRoleFilter = "",
 }: DirectoryTableProps) {
     const router = useRouter();
+    const defaultTermId = terms.find((t) => t.status === "ACTIVE")?.id ?? terms[0]?.id ?? "";
     const [items, setItems] = useState<DirectoryUserItem[]>(initialItems);
     const [total, setTotal] = useState(initialTotal);
-    const [q, setQ] = useState("");
+    const [q, setQ] = useState(initialQ);
     const [statusFilter, setStatusFilter] = useState<AccountStatus | "">(initialStatusFilter);
-    const [roleFilter, setRoleFilter] = useState("");
+    const [roleFilter, setRoleFilter] = useState<SystemRole | "">(initialRoleFilter);
     const [termId, setTermId] = useState(initialTermId);
     const [loading, setLoading] = useState(false);
 
@@ -99,12 +104,14 @@ export function DirectoryTable({
     const [savingAction, setSavingAction] = useState(false);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-    function buildQueryParams() {
+    function buildQueryParams(includeDefaultTerm = true) {
         const params = new URLSearchParams();
         if (q.trim()) params.set("q", q.trim());
         if (statusFilter) params.set("status", statusFilter);
         if (roleFilter) params.set("role", roleFilter);
-        if (termId) params.set("termId", termId);
+        if (termId && (includeDefaultTerm || termId !== defaultTermId)) {
+            params.set("termId", termId);
+        }
         return params;
     }
 
@@ -125,6 +132,14 @@ export function DirectoryTable({
             }
             setItems(payload.data.items);
             setTotal(payload.data.pagination.total);
+            if (event && typeof window !== "undefined") {
+                const qs = buildQueryParams(false).toString();
+                window.history.replaceState(
+                    null,
+                    "",
+                    qs ? `${ROUTES.workspace.directory}?${qs}` : ROUTES.workspace.directory,
+                );
+            }
         } finally {
             setLoading(false);
         }
@@ -237,7 +252,7 @@ export function DirectoryTable({
                         <select
                             aria-label="Filter by system role"
                             value={roleFilter}
-                            onChange={(e) => setRoleFilter(e.target.value)}
+                            onChange={(e) => setRoleFilter(e.target.value as SystemRole | "")}
                             className="min-h-11 rounded-md border border-border bg-muted px-3 text-sm sm:min-h-10"
                         >
                             <option value="">All Roles</option>
@@ -349,7 +364,8 @@ export function DirectoryTable({
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted px-4 py-2.5 text-xs font-medium text-muted-foreground">
                     <span>
                         Showing <span className="font-mono text-foreground">{items.length}</span> of{" "}
-                        <span className="font-mono text-foreground">{total}</span> accounts
+                        <span className="font-mono text-foreground">{total}</span>{" "}
+                        {total === 1 ? "account" : "accounts"}
                     </span>
                     <a
                         href={exportHref}
@@ -406,7 +422,9 @@ export function DirectoryTable({
                                                 ? u.appointments
                                                       .map((a) => a.positionTitle)
                                                       .join(", ")
-                                                : "General Member"}
+                                                : u.systemRole === "MEMBER"
+                                                  ? "General Member"
+                                                  : "—"}
                                         </td>
                                         {isSuperAdmin ? (
                                             <td className="px-4 py-3 text-right">

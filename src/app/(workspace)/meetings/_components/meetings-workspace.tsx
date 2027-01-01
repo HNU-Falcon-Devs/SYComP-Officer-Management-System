@@ -315,7 +315,10 @@ export function MeetingsWorkspace({
                                         <td className="px-4 py-3">
                                             <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                                                 <span className="font-mono">
-                                                    {meeting.checkpointCount} checkpoints
+                                                    {meeting.checkpointCount}{" "}
+                                                    {meeting.checkpointCount === 1
+                                                        ? "checkpoint"
+                                                        : "checkpoints"}
                                                     {meeting.openCheckpointCount > 0
                                                         ? ` (${meeting.openCheckpointCount} OPEN)`
                                                         : ""}
@@ -326,7 +329,8 @@ export function MeetingsWorkspace({
                                                 </span>
                                                 <span>&bull;</span>
                                                 <span className="font-mono">
-                                                    {meeting.documentCount} files
+                                                    {meeting.documentCount}{" "}
+                                                    {meeting.documentCount === 1 ? "file" : "files"}
                                                 </span>
                                             </div>
                                         </td>
