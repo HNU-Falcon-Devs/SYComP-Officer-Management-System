@@ -3,6 +3,7 @@ import { sanitizeRichText } from "@/lib/security/sanitize";
 import {
     ALLOWED_MEETING_TRANSITIONS,
     createMeetingSchema,
+    evaluateMeetingTermWindow,
     isoToManilaDateTimeLocal,
     manilaDateTimeLocalToIso,
     meetingsListQuerySchema,
@@ -71,5 +72,55 @@ describe("Officer Meetings validation, state transitions, Manila helpers, and XS
         expect(clean).toContain("<h2>Minutes</h2>");
         expect(clean).toContain('href="https://hnu.edu.ph"');
         expect(clean).toContain('rel="noopener noreferrer"');
+    });
+
+    it("evaluates meeting schedules against inclusive active term windows", () => {
+        const window = {
+            code: "AY2026-2027-S1",
+            startDate: "2026-08-01",
+            endDate: "2026-12-31",
+        };
+
+        expect(
+            evaluateMeetingTermWindow(window, {
+                startLocal: "2026-08-01T00:00",
+                endLocal: "2026-12-31T23:59",
+            }),
+        ).toEqual({ outside: false, startOutside: false, endOutside: false });
+
+        expect(
+            evaluateMeetingTermWindow(window, {
+                startLocal: "2026-07-31T23:59",
+                endLocal: "2026-08-02T09:00",
+            }),
+        ).toEqual({ outside: true, startOutside: true, endOutside: false });
+
+        expect(
+            evaluateMeetingTermWindow(window, {
+                startLocal: "2026-12-31T22:00",
+                endLocal: "2027-01-01T00:30",
+            }),
+        ).toEqual({ outside: true, startOutside: false, endOutside: true });
+
+        expect(
+            evaluateMeetingTermWindow(window, {
+                startLocal: "2027-01-05T09:00",
+                endLocal: "2027-01-05T11:00",
+            }),
+        ).toEqual({ outside: true, startOutside: true, endOutside: true });
+
+        expect(
+            evaluateMeetingTermWindow(window, {
+                startLocal: "2026-10-18T09:00",
+                endLocal: "",
+            }),
+        ).toEqual({ outside: false, startOutside: false, endOutside: false });
+
+        expect(
+            evaluateMeetingTermWindow(null, {
+                startLocal: "2027-01-05T09:00",
+                endLocal: "2027-01-05T11:00",
+            }),
+        ).toEqual({ outside: false, startOutside: false, endOutside: false });
     });
 });

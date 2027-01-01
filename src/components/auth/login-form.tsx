@@ -1,15 +1,17 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { AlertCircle, Eye, EyeOff, Loader2, LogIn } from "lucide-react";
+import { AlertCircle, Loader2, LogIn } from "lucide-react";
 import { toast } from "sonner";
 import { ROUTES } from "@/config/routes";
 import { BrandMark } from "@/components/shells/brand-mark";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { PasswordInput } from "./password-input";
+import { validateLoginForm } from "./validation";
 
 interface LoginFormProps {
     nextPath?: string | null;
@@ -17,15 +19,28 @@ interface LoginFormProps {
 
 export function LoginForm({ nextPath }: LoginFormProps) {
     const router = useRouter();
+    const formRef = useRef<HTMLFormElement>(null);
     const [studentIdNumber, setStudentIdNumber] = useState("");
     const [password, setPassword] = useState("");
-    const [showPassword, setShowPassword] = useState(false);
     const [submitting, setSubmitting] = useState(false);
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
+    const [fieldErrors, setFieldErrors] = useState<
+        Partial<Record<"studentIdNumber" | "password", string>>
+    >({});
 
     async function handleSubmit(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
         setErrorMessage(null);
+
+        const validation = validateLoginForm({ studentIdNumber, password });
+        if (validation) {
+            setFieldErrors(validation.fieldErrors);
+            setErrorMessage(validation.summary);
+            formRef.current?.querySelector<HTMLInputElement>(`#${validation.firstInvalidId}`)?.focus();
+            return;
+        }
+
+        setFieldErrors({});
         setSubmitting(true);
 
         try {
@@ -73,7 +88,7 @@ export function LoginForm({ nextPath }: LoginFormProps) {
                 </CardDescription>
             </CardHeader>
             <CardContent>
-                <form onSubmit={handleSubmit} className="flex flex-col gap-4" noValidate>
+                <form ref={formRef} onSubmit={handleSubmit} className="flex flex-col gap-4" noValidate>
                     {errorMessage ? (
                         <div
                             role="alert"
@@ -96,9 +111,26 @@ export function LoginForm({ nextPath }: LoginFormProps) {
                             placeholder="2024-01234"
                             className="font-mono"
                             value={studentIdNumber}
-                            onChange={(e) => setStudentIdNumber(e.target.value)}
+                            onChange={(e) => {
+                                setStudentIdNumber(e.target.value);
+                                if (fieldErrors.studentIdNumber) {
+                                    setFieldErrors((prev) => ({
+                                        ...prev,
+                                        studentIdNumber: undefined,
+                                    }));
+                                }
+                            }}
+                            aria-invalid={Boolean(fieldErrors.studentIdNumber)}
+                            aria-describedby={
+                                fieldErrors.studentIdNumber ? "student-id-error" : undefined
+                            }
                             required
                         />
+                        {fieldErrors.studentIdNumber ? (
+                            <p id="student-id-error" className="text-xs font-medium text-destructive">
+                                {fieldErrors.studentIdNumber}
+                            </p>
+                        ) : null}
                     </div>
 
                     <div className="flex flex-col gap-1.5">
@@ -113,30 +145,31 @@ export function LoginForm({ nextPath }: LoginFormProps) {
                                 Forgot password?
                             </Link>
                         </div>
-                        <div className="relative">
-                            <Input
-                                id="password"
-                                name="password"
-                                type={showPassword ? "text" : "password"}
-                                autoComplete="current-password"
-                                className="pr-11"
-                                value={password}
-                                onChange={(e) => setPassword(e.target.value)}
-                                required
-                            />
-                            <button
-                                type="button"
-                                aria-label={showPassword ? "Hide password" : "Show password"}
-                                onClick={() => setShowPassword((prev) => !prev)}
-                                className="absolute inset-y-0 right-0 flex w-11 items-center justify-center text-muted-foreground hover:text-foreground"
-                            >
-                                {showPassword ? (
-                                    <EyeOff className="size-4" strokeWidth={1.75} aria-hidden="true" />
-                                ) : (
-                                    <Eye className="size-4" strokeWidth={1.75} aria-hidden="true" />
-                                )}
-                            </button>
-                        </div>
+                        <PasswordInput
+                            id="password"
+                            name="password"
+                            fieldLabel="password"
+                            autoComplete="current-password"
+                            value={password}
+                            onChange={(e) => {
+                                setPassword(e.target.value);
+                                if (fieldErrors.password) {
+                                    setFieldErrors((prev) => ({
+                                        ...prev,
+                                        password: undefined,
+                                    }));
+                                }
+                            }}
+                            disabled={submitting}
+                            aria-invalid={Boolean(fieldErrors.password)}
+                            aria-describedby={fieldErrors.password ? "password-error" : undefined}
+                            required
+                        />
+                        {fieldErrors.password ? (
+                            <p id="password-error" className="text-xs font-medium text-destructive">
+                                {fieldErrors.password}
+                            </p>
+                        ) : null}
                     </div>
 
                     <Button type="submit" disabled={submitting} className="mt-1 w-full">
