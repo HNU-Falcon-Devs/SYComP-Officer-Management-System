@@ -93,3 +93,61 @@ export function toManilaDateTimeLocal(iso: string | null | undefined): string {
     const hour = map.hour === "24" ? "00" : map.hour;
     return `${map.year}-${map.month}-${map.day}T${hour}:${map.minute}`;
 }
+
+export interface TermDateWindow {
+    code: string;
+    startDate: string;
+    endDate: string;
+}
+
+const CALENDAR_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function isRealCalendarDate(value: string): boolean {
+    if (!CALENDAR_DATE_RE.test(value)) {
+        return false;
+    }
+    const [yearStr, monthStr, dayStr] = value.split("-");
+    const year = Number(yearStr);
+    const month = Number(monthStr);
+    const day = Number(dayStr);
+    const utc = new Date(Date.UTC(year, month - 1, day));
+    return (
+        utc.getUTCFullYear() === year &&
+        utc.getUTCMonth() === month - 1 &&
+        utc.getUTCDate() === day
+    );
+}
+
+export function evaluateEventTermWindow(
+    termWindow: TermDateWindow | null | undefined,
+    input: { startAt?: string; endAt?: string },
+): { outside: boolean; startOutside: boolean; endOutside: boolean } {
+    if (
+        !termWindow ||
+        !isRealCalendarDate(termWindow.startDate) ||
+        !isRealCalendarDate(termWindow.endDate)
+    ) {
+        return { outside: false, startOutside: false, endOutside: false };
+    }
+
+    const extractDate = (value: string | undefined): string | null => {
+        if (!value) return null;
+        const candidate = value.trim().slice(0, 10);
+        return isRealCalendarDate(candidate) ? candidate : null;
+    };
+
+    const startDate = extractDate(input.startAt);
+    const endDate = extractDate(input.endAt);
+    const startOutside = Boolean(
+        startDate && (startDate < termWindow.startDate || startDate > termWindow.endDate),
+    );
+    const endOutside = Boolean(
+        endDate && (endDate < termWindow.startDate || endDate > termWindow.endDate),
+    );
+
+    return {
+        outside: startOutside || endOutside,
+        startOutside,
+        endOutside,
+    };
+}
