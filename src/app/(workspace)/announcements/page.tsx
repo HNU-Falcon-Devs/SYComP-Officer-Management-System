@@ -148,7 +148,7 @@ export default async function AnnouncementsPage({
                 className="flex flex-wrap items-center justify-between gap-3"
             >
                 <p className="text-sm text-muted-foreground">
-                    {result.total} notices · Page {query.page}
+                    {result.total} {result.total === 1 ? "notice" : "notices"} · Page {query.page}
                 </p>
                 <div className="flex gap-2">
                     {query.page > 1 ? (
