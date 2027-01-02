@@ -89,7 +89,7 @@ export function AnnouncementEditor({
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({
                         ...payload,
-                        ...(reason ? { break_glass: true, reason } : {}),
+                        ...(reason ? { breakGlass: true, reason } : {}),
                     }),
                 },
             );

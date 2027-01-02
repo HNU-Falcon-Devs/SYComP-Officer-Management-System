@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { AlertCircle, ShieldAlert, X } from "lucide-react";
+import { AlertCircle, X } from "lucide-react";
 import { toast } from "sonner";
 import type { SystemRole } from "@/config/permissions";
 import { ROUTES } from "@/config/routes";
@@ -16,6 +16,7 @@ import {
     type TaskWorkspaceEventOption,
 } from "@/app/api/tasks/_lib/validation";
 import { toManilaDateTimeLocal } from "@/components/event-hub/manila-date";
+import { BreakGlassModal } from "@/components/ui/break-glass-modal";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
@@ -123,19 +124,22 @@ function TaskFormModalBody({
     const [assigneeIds, setAssigneeIds] = useState<string[]>(
         initialTask?.assignees.map((a) => a.userId) ?? [],
     );
-    const [breakGlassReason, setBreakGlassReason] = useState("");
     const [saving, setSaving] = useState(false);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
+    const [pendingBreakGlass, setPendingBreakGlass] = useState<{
+        actionLabel: "TASK_CREATED" | "TASK_UPDATED";
+        payloadBody: Record<string, unknown>;
+    } | null>(null);
 
     useEffect(() => {
         const onKeyDown = (e: KeyboardEvent) => {
-            if (e.key === "Escape" && !saving) {
+            if (e.key === "Escape" && !saving && !pendingBreakGlass) {
                 onClose();
             }
         };
         window.addEventListener("keydown", onKeyDown);
         return () => window.removeEventListener("keydown", onKeyDown);
-    }, [onClose, saving]);
+    }, [onClose, pendingBreakGlass, saving]);
 
     const availableCommittees = useMemo(() => {
         const scoped = committees.filter((c) => c.eventId === selectedEventId);
@@ -205,14 +209,49 @@ function TaskFormModalBody({
         );
     }
 
+    async function submitTask(
+        payloadBody: Record<string, unknown>,
+        breakGlassReason?: string,
+    ) {
+        setErrorMsg(null);
+        setSaving(true);
+        try {
+            const url = isEdit
+                ? `${ROUTES.api.tasks}/${initialTask!.id}`
+                : ROUTES.api.tasks;
+            const method = isEdit ? "PATCH" : "POST";
+
+            const res = await fetch(url, {
+                method,
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    ...payloadBody,
+                    ...(breakGlassReason
+                        ? { breakGlass: true, reason: breakGlassReason }
+                        : {}),
+                }),
+            });
+            const data = (await res.json()) as {
+                data?: { task: TaskDto; eventSummary?: EventTaskProgressSummary };
+                error?: { message?: string };
+            };
+            if (!res.ok || !data.data?.task) {
+                setErrorMsg(data.error?.message ?? "Failed to save task.");
+                return;
+            }
+            toast.success(isEdit ? "Task updated." : "Task created.");
+            setPendingBreakGlass(null);
+            onSaved(data.data.task, data.data.eventSummary);
+        } catch {
+            setErrorMsg("Network error while saving task. Please try again.");
+        } finally {
+            setSaving(false);
+        }
+    }
+
     async function handleSubmit(e: FormEvent<HTMLFormElement>) {
         e.preventDefault();
         setErrorMsg(null);
-
-        if (isSuperAdmin && breakGlassReason.trim().length < 10) {
-            setErrorMsg("Super Admin break-glass changes require at least 10 characters.");
-            return;
-        }
 
         const matchingSelectedCommittee = resolveTaskCommitteeId(
             selectedCommitteeId,
@@ -229,71 +268,48 @@ function TaskFormModalBody({
             return;
         }
 
-        setSaving(true);
-        try {
-            const url = isEdit
-                ? `${ROUTES.api.tasks}/${initialTask!.id}`
-                : ROUTES.api.tasks;
-            const method = isEdit ? "PATCH" : "POST";
+        const payloadBody = isEdit
+            ? {
+                  title: title.trim(),
+                  description: description.trim() || null,
+                  priority,
+                  dueAt: dueAt ? `${dueAt}:00+08:00` : null,
+                  linkedDocumentId: linkedDocumentId || null,
+                  assigneeIds,
+                  ...(isExecutiveOrAdmin && initialTask?.event
+                      ? { committeeId: effectiveCommitteeId || null }
+                      : {}),
+              }
+            : {
+                  title: title.trim(),
+                  description: description.trim() || null,
+                  eventId: selectedEventId || null,
+                  committeeId: effectiveCommitteeId || null,
+                  priority,
+                  dueAt: dueAt ? `${dueAt}:00+08:00` : null,
+                  linkedDocumentId: linkedDocumentId || null,
+                  assigneeIds,
+              };
 
-            const payloadBody = isEdit
-                ? {
-                      title: title.trim(),
-                      description: description.trim() || null,
-                      priority,
-                      dueAt: dueAt ? `${dueAt}:00+08:00` : null,
-                      linkedDocumentId: linkedDocumentId || null,
-                      assigneeIds,
-                      ...(isExecutiveOrAdmin && initialTask?.event
-                          ? { committeeId: effectiveCommitteeId || null }
-                          : {}),
-                      ...(isSuperAdmin
-                          ? { breakGlass: true, reason: breakGlassReason.trim() }
-                          : {}),
-                  }
-                : {
-                      title: title.trim(),
-                      description: description.trim() || null,
-                      eventId: selectedEventId || null,
-                      committeeId: effectiveCommitteeId || null,
-                      priority,
-                      dueAt: dueAt ? `${dueAt}:00+08:00` : null,
-                      linkedDocumentId: linkedDocumentId || null,
-                      assigneeIds,
-                      ...(isSuperAdmin
-                          ? { breakGlass: true, reason: breakGlassReason.trim() }
-                          : {}),
-                  };
-
-            const res = await fetch(url, {
-                method,
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(payloadBody),
+        if (isSuperAdmin) {
+            setPendingBreakGlass({
+                actionLabel: isEdit ? "TASK_UPDATED" : "TASK_CREATED",
+                payloadBody,
             });
-            const data = (await res.json()) as {
-                data?: { task: TaskDto; eventSummary?: EventTaskProgressSummary };
-                error?: { message?: string };
-            };
-            if (!res.ok || !data.data?.task) {
-                setErrorMsg(data.error?.message ?? "Failed to save task.");
-                return;
-            }
-            toast.success(isEdit ? "Task updated." : "Task created.");
-            onSaved(data.data.task, data.data.eventSummary);
-        } catch {
-            setErrorMsg("Network error while saving task. Please try again.");
-        } finally {
-            setSaving(false);
+            return;
         }
+
+        await submitTask(payloadBody);
     }
 
     return (
-        <div
-            className="fixed inset-0 z-50 flex items-end justify-center bg-foreground/30 p-0 md:items-center md:p-4"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="task-modal-title"
-        >
+        <>
+            <div
+                className="fixed inset-0 z-50 flex items-end justify-center bg-foreground/30 p-0 md:items-center md:p-4"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="task-modal-title"
+            >
             <div
                 className="max-h-[92vh] w-full max-w-xl overflow-y-auto rounded-t-[14px] border border-border bg-card p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom))] md:rounded-[14px] md:pb-5"
                 style={{ boxShadow: "var(--shadow-overlay-md)" }}
@@ -321,7 +337,7 @@ function TaskFormModalBody({
                     </Button>
                 </div>
 
-                {errorMsg ? (
+                {errorMsg && !pendingBreakGlass ? (
                     <div
                         role="alert"
                         aria-live="polite"
@@ -546,37 +562,13 @@ function TaskFormModalBody({
                         )}
                     </div>
 
-                    {isSuperAdmin ? (
-                        <div className="flex flex-col gap-1.5 rounded-md border border-warning/40 bg-warning/10 p-3">
-                            <label
-                                htmlFor="task-modal-bg-reason"
-                                className="flex items-center gap-1.5 text-xs font-medium text-warning"
-                            >
-                                <ShieldAlert className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                                Super Admin Break-Glass Audit Reason (min 10 chars)
-                            </label>
-                            <Input
-                                id="task-modal-bg-reason"
-                                required
-                                disabled={saving}
-                                value={breakGlassReason}
-                                onChange={(e) => setBreakGlassReason(e.target.value)}
-                                placeholder="Document why Super Admin is creating or editing this task..."
-                            />
-                        </div>
-                    ) : null}
-
                     <div className="flex flex-wrap justify-end gap-2 border-t border-border pt-3">
                         <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>
                             Cancel
                         </Button>
                         <Button
                             type="submit"
-                            disabled={
-                                saving ||
-                                title.trim().length < 3 ||
-                                (isSuperAdmin && breakGlassReason.trim().length < 10)
-                            }
+                            disabled={saving || title.trim().length < 3}
                         >
                             {saving ? "Saving..." : isEdit ? "Save Changes" : "Create Task"}
                         </Button>
@@ -584,5 +576,24 @@ function TaskFormModalBody({
                 </form>
             </div>
         </div>
+            <BreakGlassModal
+                open={Boolean(pendingBreakGlass)}
+                actionLabel={pendingBreakGlass?.actionLabel ?? ""}
+                targetLabel={title.trim() || initialTask?.title || "New Task"}
+                submitting={saving}
+                error={pendingBreakGlass ? errorMsg : null}
+                onCancel={() => {
+                    if (!saving) {
+                        setErrorMsg(null);
+                        setPendingBreakGlass(null);
+                    }
+                }}
+                onConfirm={(reason) =>
+                    pendingBreakGlass
+                        ? submitTask(pendingBreakGlass.payloadBody, reason)
+                        : undefined
+                }
+            />
+        </>
     );
 }

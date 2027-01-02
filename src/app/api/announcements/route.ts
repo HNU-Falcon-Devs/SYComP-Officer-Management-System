@@ -11,7 +11,11 @@ import {
 } from "@/lib/auth/server";
 import { runAuthorizedTransaction } from "@/lib/auth/tx-guards";
 import { announcementAuditState, announcementDto, queryAnnouncements } from "./_lib/queries";
-import { announcementListSchema, createAnnouncementSchema } from "./_lib/validation";
+import {
+    announcementListSchema,
+    createAnnouncementSchema,
+    resolveBreakGlassFlag,
+} from "./_lib/validation";
 
 export async function GET(request: Request) {
     try {
@@ -54,7 +58,7 @@ export async function POST(request: Request) {
                 academicTermId: input.academicTermId,
                 eventId: input.eventId ?? undefined,
                 resource: { eventStatus: null },
-                breakGlass: input.break_glass,
+                breakGlass: resolveBreakGlassFlag(input),
                 reason: input.reason,
             },
             async (tx, { actor, term, event, auth }) => {

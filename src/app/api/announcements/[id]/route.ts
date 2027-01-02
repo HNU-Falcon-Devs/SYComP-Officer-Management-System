@@ -27,7 +27,11 @@ import {
     announcementMutationVisibility,
     loadAnnouncement,
 } from "../_lib/queries";
-import { announcementIdSchema, updateAnnouncementSchema } from "../_lib/validation";
+import {
+    announcementIdSchema,
+    resolveBreakGlassFlag,
+    updateAnnouncementSchema,
+} from "../_lib/validation";
 
 type Context = { params: Promise<{ id: string }> };
 
@@ -114,7 +118,11 @@ export async function PATCH(request: Request, context: Context) {
                 }
                 const editingDraft = input.action === "EDIT" && row.status === "DRAFT";
                 const auth = await authorize(
-                    { actor: lockedActor, breakGlass: input.break_glass, reason: input.reason },
+                    {
+                        actor: lockedActor,
+                        breakGlass: resolveBreakGlassFlag(input),
+                        reason: input.reason,
+                    },
                     editingDraft ? "announcement:draft" : "announcement:publish",
                     {
                         academicTermId: row.academicTermId,
