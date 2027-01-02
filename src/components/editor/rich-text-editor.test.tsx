@@ -1,8 +1,11 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import {
+    buildRichTextExtensions,
     extractSafeHref,
+    normalizeEditorHtml,
     parseSafeHref,
+    RichTextEditor,
     SafeHtmlDisplay,
     serializeSafeLinkOpenTag,
 } from "./rich-text-editor";
@@ -87,5 +90,111 @@ describe("rich-text link parsing, serialization, and safe rendering", () => {
         expect(html).toContain(
             '<a href="mailto:sycomp@hnu.edu.ph" target="_blank" rel="noopener noreferrer"',
         );
+    });
+
+    it("renders emptyLabel for empty or whitespace-only paragraph HTML in SafeHtmlDisplay", () => {
+        expect(renderToStaticMarkup(<SafeHtmlDisplay html="<p></p>" emptyLabel="Empty" />)).toBe(
+            '<p class="text-sm text-muted-foreground">Empty</p>',
+        );
+        expect(
+            renderToStaticMarkup(<SafeHtmlDisplay html="<p>   </p>" emptyLabel="Empty" />),
+        ).toBe('<p class="text-sm text-muted-foreground">Empty</p>');
+        expect(renderToStaticMarkup(<SafeHtmlDisplay html="<hr>" emptyLabel="Empty" />)).toContain(
+            "<hr",
+        );
+    });
+});
+
+describe("Tiptap RichTextEditor helpers and SSR rendering", () => {
+    it("normalizes empty editor HTML to an empty string while preserving hr and formatted content", () => {
+        expect(normalizeEditorHtml("<p></p>", true, "")).toBe("");
+        expect(normalizeEditorHtml("<p>   </p>", false, "   ")).toBe("");
+        expect(normalizeEditorHtml("<hr>", false, "")).toBe("<hr>");
+        expect(normalizeEditorHtml("<p><strong>Hello</strong></p>", false, "Hello")).toBe(
+            "<p><strong>Hello</strong></p>",
+        );
+    });
+
+    it("configures StarterKit heading/link allowlist and Placeholder extension", () => {
+        const extensions = buildRichTextExtensions("Write event details...");
+        const starterKit = extensions.find((ext) => ext.name === "starterKit") as
+            | {
+                  options: {
+                      heading: { levels: number[] };
+                      link: {
+                          openOnClick: boolean;
+                          isAllowedUri: (url: string, ctx: unknown) => boolean;
+                          shouldAutoLink: (url: string) => boolean;
+                      };
+                  };
+              }
+            | undefined;
+        const placeholderExt = extensions.find((ext) => ext.name === "placeholder") as
+            | { options: { placeholder: string } }
+            | undefined;
+
+        expect(starterKit).toBeDefined();
+        expect(placeholderExt?.options.placeholder).toBe("Write event details...");
+        expect(starterKit?.options.heading.levels).toEqual([2, 3]);
+        expect(starterKit?.options.link.openOnClick).toBe(false);
+
+        const link = starterKit!.options.link;
+        expect(link.isAllowedUri("https://hnu.edu.ph/sycomp", {})).toBe(true);
+        expect(link.isAllowedUri("mailto:sycomp@hnu.edu.ph", {})).toBe(true);
+        expect(link.shouldAutoLink("https://hnu.edu.ph/sycomp")).toBe(true);
+        expect(link.shouldAutoLink("mailto:sycomp@hnu.edu.ph")).toBe(true);
+
+        for (const blocked of [
+            "http://hnu.edu.ph",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "//evil.example/path",
+        ]) {
+            expect(link.isAllowedUri(blocked, {})).toBe(false);
+            expect(link.shouldAutoLink(blocked)).toBe(false);
+        }
+    });
+
+    it("renders accessible toolbar, label association, disabled state, and zero emojis during SSR", () => {
+        const html = renderToStaticMarkup(
+            <RichTextEditor
+                id="proposal-body"
+                label="Proposal Body"
+                value=""
+                onChange={() => undefined}
+                disabled={true}
+                placeholder="Write proposal details..."
+            />,
+        );
+
+        expect(html).toContain('for="proposal-body"');
+        expect(html).toContain('id="proposal-body"');
+        expect(html).toContain('role="toolbar"');
+        expect(html).toContain('aria-label="Proposal Body formatting"');
+        expect(html).toContain('aria-disabled="true"');
+        expect(html).toContain("Write proposal details...");
+        expect(html).toContain(
+            "Rich-text content is sanitized server-side against the SYComP allowlist before storage.",
+        );
+        expect(html).not.toMatch(/\p{Extended_Pictographic}/u);
+
+        const expectedButtons = [
+            "Insert heading 2",
+            "Insert heading 3",
+            "Bold text",
+            "Italic text",
+            "Underline text",
+            "Insert bulleted list",
+            "Insert numbered list",
+            "Insert quote",
+            "Insert link",
+            "Undo edit",
+            "Redo edit",
+        ];
+        for (const label of expectedButtons) {
+            const match = html.match(new RegExp(`<button\\b[^>]*aria-label="${label}"[^>]*>`));
+            expect(match?.[0]).toBeDefined();
+            expect(match?.[0]).toMatch(/\sdisabled(?:=|[\s>])/);
+        }
     });
 });
