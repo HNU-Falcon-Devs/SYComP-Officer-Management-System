@@ -101,6 +101,7 @@ export interface TermDateWindow {
 }
 
 const CALENDAR_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const TIMEZONE_SUFFIX_RE = /(?:Z|[+-]\d{2}:?\d{2})$/i;
 
 function isRealCalendarDate(value: string): boolean {
     if (!CALENDAR_DATE_RE.test(value)) {
@@ -112,9 +113,7 @@ function isRealCalendarDate(value: string): boolean {
     const day = Number(dayStr);
     const utc = new Date(Date.UTC(year, month - 1, day));
     return (
-        utc.getUTCFullYear() === year &&
-        utc.getUTCMonth() === month - 1 &&
-        utc.getUTCDate() === day
+        utc.getUTCFullYear() === year && utc.getUTCMonth() === month - 1 && utc.getUTCDate() === day
     );
 }
 
@@ -132,8 +131,15 @@ export function evaluateEventTermWindow(
 
     const extractDate = (value: string | undefined): string | null => {
         if (!value) return null;
-        const candidate = value.trim().slice(0, 10);
-        return isRealCalendarDate(candidate) ? candidate : null;
+        const trimmed = value.trim();
+        const candidate = trimmed.slice(0, 10);
+        if (!isRealCalendarDate(candidate)) {
+            return null;
+        }
+        if (TIMEZONE_SUFFIX_RE.test(trimmed)) {
+            return Number.isNaN(Date.parse(trimmed)) ? null : getManilaDayKey(trimmed);
+        }
+        return candidate;
     };
 
     const startDate = extractDate(input.startAt);
