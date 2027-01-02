@@ -12,9 +12,9 @@ import {
     type MeetingDetailDto,
     type TermDateWindow,
 } from "@/app/api/meetings/_lib/validation";
+import { RichTextEditor } from "@/components/editor/rich-text-editor";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { MeetingRichTextEditor } from "./meeting-rich-text-editor";
 
 export interface MeetingFormDialogProps {
     open: boolean;
@@ -69,7 +69,7 @@ function MeetingFormDialogBody({
 
     useEffect(() => {
         const onKeyDown = (event: KeyboardEvent) => {
-            if (event.key === "Escape" && !saving) {
+            if (event.key === "Escape" && !event.defaultPrevented && !saving) {
                 onClose();
             }
         };
@@ -283,13 +283,13 @@ function MeetingFormDialogBody({
                         />
                     </div>
 
-                    <MeetingRichTextEditor
+                    <RichTextEditor
                         id="meeting-agenda-editor"
                         label="Meeting Agenda (Optional)"
                         value={agendaHtml}
                         onChange={setAgendaHtml}
                         disabled={saving}
-                        placeholder="<p>1. Call to Order...</p>"
+                        placeholder="Outline meeting agenda items and discussion topics..."
                     />
 
                     {isSuperAdmin ? (
