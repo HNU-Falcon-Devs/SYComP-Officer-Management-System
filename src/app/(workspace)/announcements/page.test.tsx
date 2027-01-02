@@ -45,4 +45,27 @@ describe("AnnouncementsPage notice count copy", () => {
             expect(html).not.toContain("1 notices");
         }
     });
+
+    it("labels draft creation triggers as Break-Glass for SUPER_ADMIN only", async () => {
+        queryAnnouncementsMock.mockResolvedValue({ items: [], total: 0 });
+
+        requireServerAuthMock.mockResolvedValue({
+            actor: { id: "sa-1", systemRole: "SUPER_ADMIN" },
+        });
+        const saHtml = renderToStaticMarkup(
+            await AnnouncementsPage({ searchParams: Promise.resolve({ status: "DRAFT" }) }),
+        );
+        expect(saHtml).toContain("New draft (Break-Glass)");
+        expect(saHtml).toContain("Create your first draft (Break-Glass)");
+
+        requireServerAuthMock.mockResolvedValue({
+            actor: { id: "exec-1", systemRole: "EXECUTIVE" },
+        });
+        const execHtml = renderToStaticMarkup(
+            await AnnouncementsPage({ searchParams: Promise.resolve({ status: "DRAFT" }) }),
+        );
+        expect(execHtml).toContain("New draft");
+        expect(execHtml).toContain("Create your first draft");
+        expect(execHtml).not.toContain("(Break-Glass)");
+    });
 });

@@ -13,6 +13,7 @@ import {
     Plus,
     Radio,
     Search,
+    ShieldAlert,
     Users,
 } from "lucide-react";
 import { ROUTES } from "@/config/routes";
@@ -49,6 +50,7 @@ interface EventsWorkspaceProps {
     initialTotal: number;
     terms: TermOption[];
     activeTerm: TermOption | null;
+    requiresBreakGlass?: boolean;
     initialFilters?: Partial<EventsFilterState>;
 }
 
@@ -264,6 +266,7 @@ export function EventsWorkspace({
     initialTotal,
     terms,
     activeTerm,
+    requiresBreakGlass = false,
     initialFilters,
 }: EventsWorkspaceProps) {
     const startView: EventsFilterView = initialFilters?.view ?? "all";
@@ -523,8 +526,18 @@ export function EventsWorkspace({
                             href={ROUTES.workspace.eventNew}
                             className="inline-flex min-h-11 items-center gap-1.5 rounded-md border border-primary bg-primary px-3.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 sm:min-h-9"
                         >
-                            <Plus className="size-4" strokeWidth={1.75} aria-hidden="true" />
-                            <span>New Proposal</span>
+                            {requiresBreakGlass ? (
+                                <ShieldAlert
+                                    className="size-4"
+                                    strokeWidth={1.75}
+                                    aria-hidden="true"
+                                />
+                            ) : (
+                                <Plus className="size-4" strokeWidth={1.75} aria-hidden="true" />
+                            )}
+                            <span>
+                                {requiresBreakGlass ? "New Proposal (Break-Glass)" : "New Proposal"}
+                            </span>
                         </Link>
                     ) : null}
                 </div>
@@ -623,8 +636,24 @@ export function EventsWorkspace({
                                     href={ROUTES.workspace.eventNew}
                                     className="mt-1 inline-flex min-h-11 items-center gap-1.5 rounded-md border border-primary bg-primary px-3.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 sm:min-h-9"
                                 >
-                                    <Plus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                                    <span>Draft First Proposal</span>
+                                    {requiresBreakGlass ? (
+                                        <ShieldAlert
+                                            className="size-3.5"
+                                            strokeWidth={1.75}
+                                            aria-hidden="true"
+                                        />
+                                    ) : (
+                                        <Plus
+                                            className="size-3.5"
+                                            strokeWidth={1.75}
+                                            aria-hidden="true"
+                                        />
+                                    )}
+                                    <span>
+                                        {requiresBreakGlass
+                                            ? "Draft First Proposal (Break-Glass)"
+                                            : "Draft First Proposal"}
+                                    </span>
                                 </Link>
                             ) : null}
                         </div>

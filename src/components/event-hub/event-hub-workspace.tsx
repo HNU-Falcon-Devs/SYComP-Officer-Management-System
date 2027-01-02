@@ -21,7 +21,6 @@ import {
     Pencil,
     RotateCcw,
     Send,
-    ShieldAlert,
     Users,
     X,
     XCircle,
@@ -135,7 +134,6 @@ export function EventHubWorkspace({
     const [editAudience, setEditAudience] = useState(event.targetAudience ?? "");
     const [editStart, setEditStart] = useState(toManilaDateTimeLocal(event.startAt));
     const [editEnd, setEditEnd] = useState(toManilaDateTimeLocal(event.endAt));
-    const [editBgReason, setEditBgReason] = useState("");
     const [savingEdit, setSavingEdit] = useState(false);
 
     // Transition prompt state (feedback / publish confirmation)
@@ -150,18 +148,17 @@ export function EventHubWorkspace({
     const [transitionNote, setTransitionNote] = useState("");
     const [publishVenue, setPublishVenue] = useState(event.venue ?? "");
     const [publishSummary, setPublishSummary] = useState(event.publicSummary ?? "");
-    const [transitionBgReason, setTransitionBgReason] = useState("");
     const [savingTransition, setSavingTransition] = useState(false);
 
-    // Break-glass dialog for one-click transitions by SUPER_ADMIN
-    const [bgAction, setBgAction] = useState<{
+    // Break-glass modal for SUPER_ADMIN audited mutations
+    const [pendingBg, setPendingBg] = useState<{
         actionLabel: string;
-        action: EventTransitionAction;
+        targetLabel: string;
+        run: (reason: string) => Promise<void>;
     } | null>(null);
 
     // Review comment form
     const [commentText, setCommentText] = useState("");
-    const [commentBgReason, setCommentBgReason] = useState("");
     const [savingComment, setSavingComment] = useState(false);
 
     function selectTab(tab: EventHubTabId) {
@@ -187,17 +184,11 @@ export function EventHubWorkspace({
         setEditAudience(event.targetAudience ?? "");
         setEditStart(toManilaDateTimeLocal(event.startAt));
         setEditEnd(toManilaDateTimeLocal(event.endAt));
-        setEditBgReason("");
         setEditOpen(true);
     }
 
-    async function handleEditSave(e: FormEvent<HTMLFormElement>) {
-        e.preventDefault();
+    async function executeEditSave(breakGlassReason?: string) {
         setErrorMsg(null);
-        if (isSuperAdmin && editBgReason.trim().length < 10) {
-            setErrorMsg("Super Admin break-glass edits require at least 10 characters.");
-            return;
-        }
         setSavingEdit(true);
         try {
             const res = await fetch(`${ROUTES.api.events}/${event.id}`, {
@@ -211,8 +202,8 @@ export function EventHubWorkspace({
                     targetAudience: editAudience.trim() || null,
                     startAt: `${editStart}:00+08:00`,
                     endAt: `${editEnd}:00+08:00`,
-                    ...(isSuperAdmin
-                        ? { breakGlass: true, reason: editBgReason.trim() }
+                    ...(breakGlassReason
+                        ? { breakGlass: true, reason: breakGlassReason }
                         : {}),
                 }),
             });
@@ -225,6 +216,7 @@ export function EventHubWorkspace({
                 return;
             }
             setEvent(payload.data.event);
+            setPendingBg(null);
             setEditOpen(false);
             toast.success("Event details updated.");
         } catch {
@@ -232,6 +224,20 @@ export function EventHubWorkspace({
         } finally {
             setSavingEdit(false);
         }
+    }
+
+    function handleEditSave(e: FormEvent<HTMLFormElement>) {
+        e.preventDefault();
+        setErrorMsg(null);
+        if (isSuperAdmin) {
+            setPendingBg({
+                actionLabel: isAuthorEditableStatus ? "EVENT_PROPOSAL_UPDATED" : "EVENT_UPDATED",
+                targetLabel: editTitle.trim() || event.title,
+                run: (reason) => executeEditSave(reason),
+            });
+            return;
+        }
+        void executeEditSave();
     }
 
     async function executeTransition(
@@ -256,14 +262,8 @@ export function EventHubWorkspace({
                     ...(options?.publicSummary !== undefined
                         ? { publicSummary: options.publicSummary }
                         : {}),
-                    ...(isSuperAdmin
-                        ? {
-                              breakGlass: true,
-                              reason:
-                                  options?.breakGlassReason ??
-                                  options?.feedbackNote ??
-                                  "",
-                          }
+                    ...(options?.breakGlassReason
+                        ? { breakGlass: true, reason: options.breakGlassReason }
                         : {}),
                 }),
             });
@@ -279,8 +279,7 @@ export function EventHubWorkspace({
             setReviews(payload.data.reviews);
             setTransitionPrompt(null);
             setTransitionNote("");
-            setTransitionBgReason("");
-            setBgAction(null);
+            setPendingBg(null);
             toast.success(`Event status updated to ${payload.data.event.status}.`);
         } catch {
             setErrorMsg("Network error while transitioning event status.");
@@ -292,19 +291,18 @@ export function EventHubWorkspace({
     function triggerSimpleTransition(action: EventTransitionAction, auditLabel: string) {
         setErrorMsg(null);
         if (isSuperAdmin) {
-            setBgAction({ actionLabel: auditLabel, action });
+            setPendingBg({
+                actionLabel: auditLabel,
+                targetLabel: event.title,
+                run: (reason) => executeTransition(action, { breakGlassReason: reason }),
+            });
             return;
         }
         void executeTransition(action);
     }
 
-    async function handleCommentSubmit(e: FormEvent<HTMLFormElement>) {
-        e.preventDefault();
+    async function executeCommentSubmit(breakGlassReason?: string) {
         setErrorMsg(null);
-        if (isSuperAdmin && commentBgReason.trim().length < 10) {
-            setErrorMsg("Super Admin break-glass comments require a 10+ char audit reason.");
-            return;
-        }
         setSavingComment(true);
         try {
             const res = await fetch(`${ROUTES.api.events}/${event.id}/reviews`, {
@@ -312,8 +310,8 @@ export function EventHubWorkspace({
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     feedbackNote: commentText.trim(),
-                    ...(isSuperAdmin
-                        ? { breakGlass: true, reason: commentBgReason.trim() }
+                    ...(breakGlassReason
+                        ? { breakGlass: true, reason: breakGlassReason }
                         : {}),
                 }),
             });
@@ -327,13 +325,27 @@ export function EventHubWorkspace({
             }
             setReviews(payload.data.reviews);
             setCommentText("");
-            setCommentBgReason("");
+            setPendingBg(null);
             toast.success("Review comment added.");
         } catch {
             setErrorMsg("Network error while posting review comment.");
         } finally {
             setSavingComment(false);
         }
+    }
+
+    function handleCommentSubmit(e: FormEvent<HTMLFormElement>) {
+        e.preventDefault();
+        setErrorMsg(null);
+        if (isSuperAdmin) {
+            setPendingBg({
+                actionLabel: "EVENT_REVIEW_COMMENTED",
+                targetLabel: event.title,
+                run: (reason) => executeCommentSubmit(reason),
+            });
+            return;
+        }
+        void executeCommentSubmit();
     }
 
     const tabs: Array<{
@@ -463,7 +475,6 @@ export function EventHubWorkspace({
                                     disabled={savingTransition}
                                     onClick={() => {
                                         setTransitionNote("");
-                                        setTransitionBgReason("");
                                         setTransitionPrompt({
                                             action: "REQUEST_REVISION",
                                             title: "Request Proposal Revision",
@@ -487,7 +498,6 @@ export function EventHubWorkspace({
                                     disabled={savingTransition}
                                     onClick={() => {
                                         setTransitionNote("");
-                                        setTransitionBgReason("");
                                         setTransitionPrompt({
                                             action: "REJECT",
                                             title: "Reject Event Proposal",
@@ -516,7 +526,6 @@ export function EventHubWorkspace({
                                 onClick={() => {
                                     setPublishVenue(event.venue ?? "");
                                     setPublishSummary(event.publicSummary ?? "");
-                                    setTransitionBgReason("");
                                     setTransitionPrompt({
                                         action: "PUBLISH",
                                         title: "Publish Event to Member Calendar",
@@ -541,7 +550,6 @@ export function EventHubWorkspace({
                                     disabled={savingTransition}
                                     onClick={() => {
                                         setTransitionNote("");
-                                        setTransitionBgReason("");
                                         setTransitionPrompt({
                                             action: "UNPUBLISH",
                                             title: "Unpublish Event",
@@ -592,7 +600,7 @@ export function EventHubWorkspace({
                 </div>
             ) : null}
 
-            {errorMsg && !editOpen && !bgAction ? (
+            {errorMsg && !editOpen && !pendingBg ? (
                 <div
                     role="alert"
                     aria-live="polite"
@@ -613,7 +621,8 @@ export function EventHubWorkspace({
                         <form
                             onSubmit={(e) => {
                                 e.preventDefault();
-                                void executeTransition(transitionPrompt.action, {
+                                setErrorMsg(null);
+                                const promptOptions = {
                                     feedbackNote: transitionPrompt.requiresNote
                                         ? transitionNote.trim()
                                         : undefined,
@@ -623,10 +632,28 @@ export function EventHubWorkspace({
                                     publicSummary: transitionPrompt.isPublish
                                         ? publishSummary.trim()
                                         : undefined,
-                                    breakGlassReason: isSuperAdmin
-                                        ? transitionBgReason.trim() || transitionNote.trim()
-                                        : undefined,
-                                });
+                                };
+                                if (isSuperAdmin) {
+                                    const promptAuditLabel =
+                                        transitionPrompt.action === "PUBLISH"
+                                            ? "EVENT_PUBLISHED"
+                                            : transitionPrompt.action === "REQUEST_REVISION"
+                                              ? "EVENT_REVISION_REQUESTED"
+                                              : transitionPrompt.action === "REJECT"
+                                                ? "EVENT_REJECTED"
+                                                : "EVENT_UNPUBLISHED";
+                                    setPendingBg({
+                                        actionLabel: promptAuditLabel,
+                                        targetLabel: event.title,
+                                        run: (reason) =>
+                                            executeTransition(transitionPrompt.action, {
+                                                ...promptOptions,
+                                                breakGlassReason: reason,
+                                            }),
+                                    });
+                                    return;
+                                }
+                                void executeTransition(transitionPrompt.action, promptOptions);
                             }}
                             className="flex flex-col gap-3"
                         >
@@ -690,29 +717,6 @@ export function EventHubWorkspace({
                                 </div>
                             ) : null}
 
-                            {isSuperAdmin ? (
-                                <div className="flex flex-col gap-1.5 rounded-md border border-warning/40 bg-warning/10 p-3">
-                                    <label
-                                        htmlFor="transition-bg-reason"
-                                        className="flex items-center gap-1.5 text-xs font-medium text-warning"
-                                    >
-                                        <ShieldAlert
-                                            className="size-3.5"
-                                            strokeWidth={1.75}
-                                            aria-hidden="true"
-                                        />
-                                        Super Admin Break-Glass Audit Reason (min 10 chars)
-                                    </label>
-                                    <Input
-                                        id="transition-bg-reason"
-                                        required
-                                        value={transitionBgReason}
-                                        onChange={(e) => setTransitionBgReason(e.target.value)}
-                                        placeholder="Administrative justification for this override..."
-                                    />
-                                </div>
-                            ) : null}
-
                             <div className="flex flex-wrap gap-2">
                                 <Button
                                     type="submit"
@@ -725,8 +729,7 @@ export function EventHubWorkspace({
                                         (transitionPrompt.requiresNote &&
                                             transitionNote.trim().length < 5) ||
                                         (transitionPrompt.isPublish &&
-                                            (!publishVenue.trim() || !publishSummary.trim())) ||
-                                        (isSuperAdmin && transitionBgReason.trim().length < 10)
+                                            (!publishVenue.trim() || !publishSummary.trim()))
                                     }
                                 >
                                     {savingTransition ? "Processing..." : "Confirm"}
@@ -876,27 +879,11 @@ export function EventHubWorkspace({
                                             placeholder="Share suggestions, resource notes, or schedule feedback..."
                                             className="w-full rounded-md border border-border bg-muted px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus-visible:border-primary focus-visible:bg-card focus-visible:outline-2 focus-visible:outline-brand-accent"
                                         />
-                                        {isSuperAdmin ? (
-                                            <Input
-                                                aria-label="Super Admin Break-Glass reason for comment"
-                                                required
-                                                placeholder="Super Admin break-glass audit reason (min 10 chars)..."
-                                                value={commentBgReason}
-                                                onChange={(e) =>
-                                                    setCommentBgReason(e.target.value)
-                                                }
-                                            />
-                                        ) : null}
                                         <div>
                                             <Button
                                                 type="submit"
                                                 size="sm"
-                                                disabled={
-                                                    savingComment ||
-                                                    commentText.trim().length < 2 ||
-                                                    (isSuperAdmin &&
-                                                        commentBgReason.trim().length < 10)
-                                                }
+                                                disabled={savingComment || commentText.trim().length < 2}
                                             >
                                                 {savingComment ? "Posting..." : "Post Comment"}
                                             </Button>
@@ -1106,7 +1093,7 @@ export function EventHubWorkspace({
                             </Button>
                         </div>
 
-                        {errorMsg ? (
+                        {errorMsg && !pendingBg ? (
                             <div
                                 role="alert"
                                 aria-live="polite"
@@ -1225,29 +1212,6 @@ export function EventHubWorkspace({
                                 disabled={savingEdit}
                             />
 
-                            {isSuperAdmin ? (
-                                <div className="flex flex-col gap-1.5 rounded-md border border-warning/40 bg-warning/10 p-3">
-                                    <label
-                                        htmlFor="edit-event-bg"
-                                        className="flex items-center gap-1.5 text-xs font-medium text-warning"
-                                    >
-                                        <ShieldAlert
-                                            className="size-3.5"
-                                            strokeWidth={1.75}
-                                            aria-hidden="true"
-                                        />
-                                        Super Admin Break-Glass Reason (min 10 chars)
-                                    </label>
-                                    <Input
-                                        id="edit-event-bg"
-                                        required
-                                        value={editBgReason}
-                                        onChange={(e) => setEditBgReason(e.target.value)}
-                                        placeholder="Document why Super Admin is editing this event..."
-                                    />
-                                </div>
-                            ) : null}
-
                             <div className="flex flex-wrap justify-end gap-2 border-t border-border pt-3">
                                 <Button
                                     type="button"
@@ -1260,13 +1224,7 @@ export function EventHubWorkspace({
                                 >
                                     Cancel
                                 </Button>
-                                <Button
-                                    type="submit"
-                                    disabled={
-                                        savingEdit ||
-                                        (isSuperAdmin && editBgReason.trim().length < 10)
-                                    }
-                                >
+                                <Button type="submit" disabled={savingEdit}>
                                     {savingEdit ? "Saving..." : "Save Changes"}
                                 </Button>
                             </div>
@@ -1276,19 +1234,18 @@ export function EventHubWorkspace({
             ) : null}
 
             <BreakGlassModal
-                open={Boolean(bgAction)}
-                actionLabel={bgAction?.actionLabel ?? ""}
-                targetLabel={event.title}
-                submitting={savingTransition}
-                error={bgAction ? errorMsg : null}
+                open={Boolean(pendingBg)}
+                actionLabel={pendingBg?.actionLabel ?? ""}
+                targetLabel={pendingBg?.targetLabel ?? ""}
+                submitting={savingTransition || savingEdit || savingComment}
+                error={pendingBg ? errorMsg : null}
                 onCancel={() => {
-                    setErrorMsg(null);
-                    setBgAction(null);
+                    if (!(savingTransition || savingEdit || savingComment)) {
+                        setErrorMsg(null);
+                        setPendingBg(null);
+                    }
                 }}
-                onConfirm={(reason) => {
-                    if (!bgAction) return;
-                    return executeTransition(bgAction.action, { breakGlassReason: reason });
-                }}
+                onConfirm={(reason) => pendingBg?.run(reason)}
             />
         </div>
     );
