@@ -78,18 +78,8 @@ export function formatManilaTimestamp(isoOrDate: string | Date): string {
     return `${parts.year}-${parts.month}-${parts.day} ${hour}:${parts.minute}:${parts.second} PHT`;
 }
 
-const manilaDateFormatter = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Manila",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-});
-
 export function getManilaCalendarDate(date: Date = new Date()): string {
-    const parts = Object.fromEntries(
-        manilaDateFormatter.formatToParts(date).map((part) => [part.type, part.value]),
-    );
-    return `${parts.year}-${parts.month}-${parts.day}`;
+    return formatManilaTimestamp(date).slice(0, 10);
 }
 
 export function isActiveTermPastEndDate(

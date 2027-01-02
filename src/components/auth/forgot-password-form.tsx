@@ -372,7 +372,9 @@ export function ForgotPasswordForm({ universityDomain }: ForgotPasswordFormProps
                             <Button
                                 type="button"
                                 variant="secondary"
+                                disabled={submitting}
                                 onClick={() => {
+                                    if (submitting) return;
                                     setErrorMessage(null);
                                     setConfirmFieldErrors({});
                                     setRequestFieldErrors({});

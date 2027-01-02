@@ -1,5 +1,63 @@
+import { isValidElement, type ChangeEvent, type FormEvent, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+interface HookSlotState {
+    values: unknown[];
+    cursor: number;
+}
+
+const hookRuntime: { active: HookSlotState | null } = { active: null };
+
+vi.mock("react", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("react")>();
+
+    function useState<T>(initialState: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {
+        const state = hookRuntime.active;
+        if (!state) {
+            return actual.useState(initialState);
+        }
+        const index = state.cursor++;
+        if (!(index in state.values)) {
+            state.values[index] =
+                typeof initialState === "function"
+                    ? (initialState as () => T)()
+                    : initialState;
+        }
+        const setState = (next: T | ((prev: T) => T)) => {
+            const current = state.values[index] as T;
+            state.values[index] =
+                typeof next === "function" ? (next as (prev: T) => T)(current) : next;
+        };
+        return [state.values[index] as T, setState];
+    }
+
+    function useRef<T>(initialValue: T): { current: T } {
+        const state = hookRuntime.active;
+        if (!state) {
+            return actual.useRef(initialValue);
+        }
+        const index = state.cursor++;
+        if (!(index in state.values)) {
+            state.values[index] = { current: initialValue };
+        }
+        return state.values[index] as { current: T };
+    }
+
+    return {
+        ...actual,
+        default: actual,
+        useState,
+        useRef,
+    };
+});
+
+vi.mock("sonner", () => ({
+    toast: {
+        success: vi.fn(),
+        error: vi.fn(),
+    },
+}));
 
 vi.mock("next/navigation", () => ({
     useRouter: () => ({
@@ -260,5 +318,212 @@ describe("accessible 44px PasswordInput and auth form markup", () => {
         );
         expect(forgotHtml).toContain('id="reset-student-id"');
         expect(forgotHtml).toContain('id="reset-email"');
+    });
+});
+
+type AnyElementProps = { children?: ReactNode; [key: string]: unknown };
+type ElementWithProps = ReactElement<AnyElementProps>;
+
+function createHookRenderer<T>(renderFn: () => T): () => T {
+    const state: HookSlotState = { values: [], cursor: 0 };
+    return () => {
+        const previous = hookRuntime.active;
+        state.cursor = 0;
+        hookRuntime.active = state;
+        try {
+            return renderFn();
+        } finally {
+            hookRuntime.active = previous;
+        }
+    };
+}
+
+function findElements(
+    node: ReactNode,
+    predicate: (element: ElementWithProps) => boolean,
+): ElementWithProps[] {
+    const matches: ElementWithProps[] = [];
+    const visit = (current: ReactNode) => {
+        if (Array.isArray(current)) {
+            for (const child of current) {
+                visit(child);
+            }
+            return;
+        }
+        if (!isValidElement<AnyElementProps>(current)) {
+            return;
+        }
+        if (predicate(current)) {
+            matches.push(current);
+        }
+        visit(current.props.children as ReactNode);
+    };
+    visit(node);
+    return matches;
+}
+
+function getElementById(tree: ReactNode, id: string): ElementWithProps | undefined {
+    return findElements(tree, (el) => el.props.id === id)[0];
+}
+
+function textContent(node: ReactNode): string {
+    if (typeof node === "string" || typeof node === "number") {
+        return String(node);
+    }
+    if (Array.isArray(node)) {
+        return node.map(textContent).join("");
+    }
+    if (isValidElement<AnyElementProps>(node)) {
+        return textContent(node.props.children as ReactNode);
+    }
+    return "";
+}
+
+function setInputValue(tree: ReactNode, id: string, value: string): void {
+    const element = getElementById(tree, id);
+    expect(element, `Expected input #${id}`).toBeDefined();
+    const onChange = element!.props.onChange as ((event: ChangeEvent<HTMLInputElement>) => void) | undefined;
+    expect(onChange, `Expected onChange on #${id}`).toBeTypeOf("function");
+    onChange!({ target: { value } } as ChangeEvent<HTMLInputElement>);
+}
+
+function submitForm(form: ElementWithProps | undefined): Promise<void> {
+    expect(form, "Expected form element").toBeDefined();
+    const onSubmit = form!.props.onSubmit as
+        | ((event: FormEvent<HTMLFormElement>) => void | Promise<void>)
+        | undefined;
+    expect(onSubmit, "Expected onSubmit handler").toBeTypeOf("function");
+    return Promise.resolve(onSubmit!({ preventDefault: vi.fn() } as unknown as FormEvent<HTMLFormElement>));
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+    return new Response(JSON.stringify(body), {
+        status,
+        headers: { "Content-Type": "application/json" },
+    });
+}
+
+describe("auth form stateful transitions", () => {
+    afterEach(() => {
+        hookRuntime.active = null;
+        vi.unstubAllGlobals();
+    });
+
+    it("disables Resend code and keeps Step 2 stable while password reset confirm is in flight", async () => {
+        let resolveConfirm!: (response: Response) => void;
+        const confirmPromise = new Promise<Response>((resolve) => {
+            resolveConfirm = resolve;
+        });
+
+        const fetchMock = vi
+            .fn<typeof fetch>()
+            .mockResolvedValueOnce(jsonResponse({ data: { message: "Code sent." } }))
+            .mockReturnValueOnce(confirmPromise);
+        vi.stubGlobal("fetch", fetchMock);
+
+        const render = createHookRenderer(() =>
+            ForgotPasswordForm({ universityDomain: "hnu.edu.ph" }),
+        );
+
+        let tree = render();
+        setInputValue(tree, "reset-student-id", "2024-0001");
+        setInputValue(tree, "reset-email", "juan@hnu.edu.ph");
+        tree = render();
+        await submitForm(findElements(tree, (el) => el.type === "form")[0]);
+
+        tree = render();
+        expect(getElementById(tree, "reset-otp")).toBeDefined();
+        const getStep2Buttons = (node: ReactNode) => {
+            const buttons = findElements(
+                node,
+                (el) => el.props.type === "button" || el.props.type === "submit",
+            );
+            return {
+                resend: buttons.find((el) => el.props.type === "button" && textContent(el.props.children) === "Resend code"),
+                submit: buttons.find((el) => el.props.type === "submit"),
+            };
+        };
+
+        let buttons = getStep2Buttons(tree);
+        expect(buttons.resend?.props.disabled).toBe(false);
+        expect(buttons.submit?.props.disabled).toBe(false);
+
+        setInputValue(tree, "reset-otp", "123456");
+        setInputValue(tree, "reset-new-password", "Password123");
+        setInputValue(tree, "reset-confirm-password", "Password123");
+        tree = render();
+
+        const pendingSubmit = submitForm(findElements(tree, (el) => el.type === "form")[0]);
+
+        tree = render();
+        buttons = getStep2Buttons(tree);
+        expect(buttons.resend?.props.disabled).toBe(true);
+        expect(buttons.submit?.props.disabled).toBe(true);
+        expect(textContent(buttons.submit?.props.children)).toBe("Updating...");
+
+        const resendOnClick = buttons.resend?.props.onClick as (() => void) | undefined;
+        resendOnClick?.();
+        tree = render();
+        expect(getElementById(tree, "reset-otp")).toBeDefined();
+        expect(getElementById(tree, "reset-student-id")).toBeUndefined();
+
+        resolveConfirm(jsonResponse({ error: { message: "Invalid code." } }, 400));
+        await pendingSubmit;
+
+        tree = render();
+        const alerts = findElements(tree, (el) => el.props.role === "alert");
+        expect(alerts.map(textContent).join(" ")).toContain("Invalid code.");
+
+        buttons = getStep2Buttons(tree);
+        expect(buttons.resend?.props.disabled).toBe(false);
+        expect(buttons.submit?.props.disabled).toBe(false);
+
+        (buttons.resend?.props.onClick as (() => void) | undefined)?.();
+        tree = render();
+        expect(getElementById(tree, "reset-student-id")).toBeDefined();
+        expect(findElements(tree, (el) => el.props.role === "alert")).toHaveLength(0);
+    });
+
+    it("clears stale OTP verification errors when resending a code to an updated email", async () => {
+        const fetchMock = vi
+            .fn<typeof fetch>()
+            .mockResolvedValueOnce(jsonResponse({ data: { targetEmail: "first@hnu.edu.ph" } }))
+            .mockResolvedValueOnce(jsonResponse({ data: { targetEmail: "second@hnu.edu.ph" } }));
+        vi.stubGlobal("fetch", fetchMock);
+
+        const render = createHookRenderer(() =>
+            AccountSecurityForms({ actor: SAMPLE_ACTOR, universityDomain: "hnu.edu.ph" }),
+        );
+
+        let tree = render();
+        setInputValue(tree, "bind-email", "first@hnu.edu.ph");
+        tree = render();
+        await submitForm(findElements(tree, (el) => el.type === "form")[0]);
+
+        tree = render();
+        const verifyForm = findElements(tree, (el) => el.type === "form")[1];
+        await submitForm(verifyForm);
+
+        tree = render();
+        expect(textContent(getElementById(tree, "bind-otp-error")?.props.children)).toBe(
+            "Enter the 6-digit verification code sent to first@hnu.edu.ph.",
+        );
+        expect(getElementById(tree, "bind-otp")?.props["aria-invalid"]).toBe(true);
+
+        setInputValue(tree, "bind-email", "second@hnu.edu.ph");
+        tree = render();
+        await submitForm(findElements(tree, (el) => el.type === "form")[0]);
+
+        tree = render();
+        expect(getElementById(tree, "bind-otp-error")).toBeUndefined();
+        expect(getElementById(tree, "bind-otp")?.props["aria-invalid"]).toBe(false);
+        expect(getElementById(tree, "bind-otp")?.props["aria-describedby"]).toBeUndefined();
+        const alerts = findElements(tree, (el) => el.props.role === "alert");
+        expect(alerts.some((el) => textContent(el).includes("first@hnu.edu.ph"))).toBe(false);
+        const otpLabel = findElements(
+            tree,
+            (el) => el.type === "label" && el.props.htmlFor === "bind-otp",
+        )[0];
+        expect(textContent(otpLabel)).toContain("second@hnu.edu.ph");
     });
 });

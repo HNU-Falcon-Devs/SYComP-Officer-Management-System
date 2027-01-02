@@ -69,7 +69,7 @@ export function AccountSecurityForms({ actor, universityDomain }: AccountSecurit
             return;
         }
 
-        setEmailFieldErrors((prev) => ({ ...prev, email: undefined }));
+        setEmailFieldErrors({});
         setEmailLoading(true);
 
         try {
