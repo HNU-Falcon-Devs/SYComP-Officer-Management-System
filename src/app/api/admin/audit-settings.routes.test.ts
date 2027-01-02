@@ -549,6 +549,13 @@ describe.skipIf(!directUrl)("M4A-prep admin Audit Logs & System Settings routes 
         expect(exportRes.headers.get("x-export-truncated")).toBe("false");
 
         const csvText = await exportRes.text();
+        const csvLines = csvText.trim().split("\r\n");
+        expect(csvLines[0]).toBe(
+            "Timestamp (PHT),Timestamp (UTC),Action,Entity Type,Entity ID,Actor ID,Actor Name,Break-Glass,Reason,IP Address,Before State (Redacted),After State (Redacted)",
+        );
+        expect(csvText).toContain("2031-03-15 12:00:00 PHT,2031-03-15T04:00:00.000Z");
+        expect(csvText).toContain("2031-03-15 23:30:00 PHT,2031-03-15T15:30:00.000Z");
+        expect(csvText).toContain("2031-03-16 00:05:00 PHT,2031-03-15T16:05:00.000Z");
         expect(csvText).toContain("'=HYPERLINK");
         expect(csvText).toContain("SYSTEM,System");
         expect(csvText).not.toContain("password_hash");

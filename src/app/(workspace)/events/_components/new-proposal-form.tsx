@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
     AlertCircle,
+    AlertTriangle,
     ArrowLeft,
     FolderTree,
     Loader2,
@@ -28,13 +29,14 @@ import {
 } from "@/lib/drive/validation";
 import { slugifyEventTitle } from "@/app/api/events/_lib/validation";
 import { RichTextEditor } from "@/components/editor/rich-text-editor";
+import { evaluateEventTermWindow, type TermDateWindow } from "@/components/event-hub/manila-date";
 import { BreakGlassModal } from "@/components/ui/break-glass-modal";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 
 export interface NewProposalFormProps {
-    activeTerm: DocumentTermOption | null;
+    activeTerm: (DocumentTermOption & { startDate?: string; endDate?: string }) | null;
     documentTypes: ActiveDocumentTypeOption[];
     maxUploadSizeBytes: number;
     requiresBreakGlass: boolean;
@@ -89,6 +91,21 @@ export function NewProposalForm({
     }, [activeTerm, defaultDocType, title]);
 
     const maxMbLabel = Math.round((maxUploadSizeBytes / (1024 * 1024)) * 10) / 10;
+    const termWindow: TermDateWindow | null =
+        activeTerm?.startDate && activeTerm.endDate
+            ? {
+                  code: activeTerm.code,
+                  startDate: activeTerm.startDate,
+                  endDate: activeTerm.endDate,
+              }
+            : null;
+    const termWindowCheck = evaluateEventTermWindow(termWindow, { startAt, endAt });
+    const outsideLabel =
+        termWindowCheck.startOutside && termWindowCheck.endOutside
+            ? "Proposed start and end dates fall"
+            : termWindowCheck.startOutside
+              ? "Proposed start date falls"
+              : "Proposed end date falls";
 
     function handleFilePicked(file: File | null) {
         setErrorMsg(null);
@@ -334,6 +351,19 @@ export function NewProposalForm({
                         Active Term:{" "}
                         <span className="font-mono text-foreground">{activeTerm.code}</span> (
                         {activeTerm.name})
+                        {termWindow ? (
+                            <>
+                                {" "}
+                                &bull;{" "}
+                                <span className="font-mono text-foreground">
+                                    {termWindow.startDate}
+                                </span>{" "}
+                                to{" "}
+                                <span className="font-mono text-foreground">
+                                    {termWindow.endDate}
+                                </span>
+                            </>
+                        ) : null}
                     </CardDescription>
                 </CardHeader>
                 <CardContent>
@@ -383,6 +413,33 @@ export function NewProposalForm({
                                 />
                             </div>
                         </div>
+
+                        {termWindow && termWindowCheck.outside ? (
+                            <div
+                                role="status"
+                                aria-live="polite"
+                                className="flex items-start gap-2.5 rounded-lg border border-warning/40 bg-warning/10 p-3 text-xs text-foreground"
+                            >
+                                <AlertTriangle
+                                    className="mt-0.5 size-4 shrink-0 text-warning"
+                                    strokeWidth={1.75}
+                                    aria-hidden="true"
+                                />
+                                <p className="leading-relaxed">
+                                    <span className="font-medium text-warning">
+                                        Outside active term window:
+                                    </span>{" "}
+                                    {outsideLabel} outside{" "}
+                                    <span className="font-mono font-medium">
+                                        {termWindow.code}
+                                    </span>{" "}
+                                    (<span className="font-mono">{termWindow.startDate}</span> to{" "}
+                                    <span className="font-mono">{termWindow.endDate}</span>). You
+                                    can still save or submit this proposal during rollover grace
+                                    periods.
+                                </p>
+                            </div>
+                        ) : null}
 
                         <div className="grid gap-4 sm:grid-cols-2">
                             <div className="flex flex-col gap-1.5">

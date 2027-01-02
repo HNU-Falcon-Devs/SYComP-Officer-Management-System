@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AlertCircle, ArrowLeft, KeyRound, Loader2, MailCheck } from "lucide-react";
@@ -9,6 +9,8 @@ import { ROUTES } from "@/config/routes";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { PasswordInput } from "./password-input";
+import { validateResetConfirmForm, validateResetRequestForm } from "./validation";
 
 interface ForgotPasswordFormProps {
     universityDomain: string;
@@ -16,6 +18,8 @@ interface ForgotPasswordFormProps {
 
 export function ForgotPasswordForm({ universityDomain }: ForgotPasswordFormProps) {
     const router = useRouter();
+    const requestFormRef = useRef<HTMLFormElement>(null);
+    const confirmFormRef = useRef<HTMLFormElement>(null);
     const [step, setStep] = useState<"request" | "confirm">("request");
     const [studentIdNumber, setStudentIdNumber] = useState("");
     const [email, setEmail] = useState("");
@@ -25,11 +29,29 @@ export function ForgotPasswordForm({ universityDomain }: ForgotPasswordFormProps
     const [submitting, setSubmitting] = useState(false);
     const [statusMessage, setStatusMessage] = useState<string | null>(null);
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
+    const [requestFieldErrors, setRequestFieldErrors] = useState<
+        Partial<Record<"studentIdNumber" | "email", string>>
+    >({});
+    const [confirmFieldErrors, setConfirmFieldErrors] = useState<
+        Partial<Record<"code" | "newPassword" | "confirmPassword", string>>
+    >({});
 
     async function handleRequestOtp(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
         setErrorMessage(null);
         setStatusMessage(null);
+
+        const validation = validateResetRequestForm({ studentIdNumber, email, universityDomain });
+        if (validation) {
+            setRequestFieldErrors(validation.fieldErrors);
+            setErrorMessage(validation.summary);
+            requestFormRef.current
+                ?.querySelector<HTMLInputElement>(`#${validation.firstInvalidId}`)
+                ?.focus();
+            return;
+        }
+
+        setRequestFieldErrors({});
         setSubmitting(true);
 
         try {
@@ -68,11 +90,17 @@ export function ForgotPasswordForm({ universityDomain }: ForgotPasswordFormProps
         event.preventDefault();
         setErrorMessage(null);
 
-        if (newPassword !== confirmPassword) {
-            setErrorMessage("New password and confirmation do not match.");
+        const validation = validateResetConfirmForm({ code, newPassword, confirmPassword });
+        if (validation) {
+            setConfirmFieldErrors(validation.fieldErrors);
+            setErrorMessage(validation.summary);
+            confirmFormRef.current
+                ?.querySelector<HTMLInputElement>(`#${validation.firstInvalidId}`)
+                ?.focus();
             return;
         }
 
+        setConfirmFieldErrors({});
         setSubmitting(true);
         try {
             const response = await fetch(ROUTES.api.auth.resetConfirm, {
@@ -138,7 +166,12 @@ export function ForgotPasswordForm({ universityDomain }: ForgotPasswordFormProps
                 ) : null}
 
                 {step === "request" ? (
-                    <form onSubmit={handleRequestOtp} className="flex flex-col gap-4" noValidate>
+                    <form
+                        ref={requestFormRef}
+                        onSubmit={handleRequestOtp}
+                        className="flex flex-col gap-4"
+                        noValidate
+                    >
                         <div className="flex flex-col gap-1.5">
                             <label htmlFor="reset-student-id" className="text-xs font-medium">
                                 Student ID Number
@@ -148,9 +181,31 @@ export function ForgotPasswordForm({ universityDomain }: ForgotPasswordFormProps
                                 placeholder="2024-01234"
                                 className="font-mono"
                                 value={studentIdNumber}
-                                onChange={(e) => setStudentIdNumber(e.target.value)}
+                                onChange={(e) => {
+                                    setStudentIdNumber(e.target.value);
+                                    if (requestFieldErrors.studentIdNumber) {
+                                        setRequestFieldErrors((prev) => ({
+                                            ...prev,
+                                            studentIdNumber: undefined,
+                                        }));
+                                    }
+                                }}
+                                aria-invalid={Boolean(requestFieldErrors.studentIdNumber)}
+                                aria-describedby={
+                                    requestFieldErrors.studentIdNumber
+                                        ? "reset-student-id-error"
+                                        : undefined
+                                }
                                 required
                             />
+                            {requestFieldErrors.studentIdNumber ? (
+                                <p
+                                    id="reset-student-id-error"
+                                    className="text-xs font-medium text-destructive"
+                                >
+                                    {requestFieldErrors.studentIdNumber}
+                                </p>
+                            ) : null}
                         </div>
 
                         <div className="flex flex-col gap-1.5">
@@ -162,9 +217,29 @@ export function ForgotPasswordForm({ universityDomain }: ForgotPasswordFormProps
                                 type="email"
                                 placeholder={`name@${universityDomain}`}
                                 value={email}
-                                onChange={(e) => setEmail(e.target.value)}
+                                onChange={(e) => {
+                                    setEmail(e.target.value);
+                                    if (requestFieldErrors.email) {
+                                        setRequestFieldErrors((prev) => ({
+                                            ...prev,
+                                            email: undefined,
+                                        }));
+                                    }
+                                }}
+                                aria-invalid={Boolean(requestFieldErrors.email)}
+                                aria-describedby={
+                                    requestFieldErrors.email ? "reset-email-error" : undefined
+                                }
                                 required
                             />
+                            {requestFieldErrors.email ? (
+                                <p
+                                    id="reset-email-error"
+                                    className="text-xs font-medium text-destructive"
+                                >
+                                    {requestFieldErrors.email}
+                                </p>
+                            ) : null}
                         </div>
 
                         <Button type="submit" disabled={submitting} className="w-full">
@@ -177,7 +252,12 @@ export function ForgotPasswordForm({ universityDomain }: ForgotPasswordFormProps
                         </Button>
                     </form>
                 ) : (
-                    <form onSubmit={handleConfirmReset} className="flex flex-col gap-4" noValidate>
+                    <form
+                        ref={confirmFormRef}
+                        onSubmit={handleConfirmReset}
+                        className="flex flex-col gap-4"
+                        noValidate
+                    >
                         <div className="flex flex-col gap-1.5">
                             <label htmlFor="reset-otp" className="text-xs font-medium">
                                 6-Digit Verification Code
@@ -189,43 +269,117 @@ export function ForgotPasswordForm({ universityDomain }: ForgotPasswordFormProps
                                 placeholder="000000"
                                 className="font-mono tracking-widest"
                                 value={code}
-                                onChange={(e) => setCode(e.target.value)}
+                                onChange={(e) => {
+                                    setCode(e.target.value);
+                                    if (confirmFieldErrors.code) {
+                                        setConfirmFieldErrors((prev) => ({
+                                            ...prev,
+                                            code: undefined,
+                                        }));
+                                    }
+                                }}
+                                aria-invalid={Boolean(confirmFieldErrors.code)}
+                                aria-describedby={
+                                    confirmFieldErrors.code ? "reset-otp-error" : undefined
+                                }
                                 required
                             />
+                            {confirmFieldErrors.code ? (
+                                <p
+                                    id="reset-otp-error"
+                                    className="text-xs font-medium text-destructive"
+                                >
+                                    {confirmFieldErrors.code}
+                                </p>
+                            ) : null}
                         </div>
 
                         <div className="flex flex-col gap-1.5">
                             <label htmlFor="reset-new-password" className="text-xs font-medium">
                                 New Password (min 10 chars, letter + number)
                             </label>
-                            <Input
+                            <PasswordInput
                                 id="reset-new-password"
-                                type="password"
+                                fieldLabel="new password"
                                 autoComplete="new-password"
                                 value={newPassword}
-                                onChange={(e) => setNewPassword(e.target.value)}
+                                onChange={(e) => {
+                                    setNewPassword(e.target.value);
+                                    if (confirmFieldErrors.newPassword) {
+                                        setConfirmFieldErrors((prev) => ({
+                                            ...prev,
+                                            newPassword: undefined,
+                                        }));
+                                    }
+                                }}
+                                disabled={submitting}
+                                aria-invalid={Boolean(confirmFieldErrors.newPassword)}
+                                aria-describedby={
+                                    confirmFieldErrors.newPassword
+                                        ? "reset-new-password-error"
+                                        : undefined
+                                }
                                 required
                             />
+                            {confirmFieldErrors.newPassword ? (
+                                <p
+                                    id="reset-new-password-error"
+                                    className="text-xs font-medium text-destructive"
+                                >
+                                    {confirmFieldErrors.newPassword}
+                                </p>
+                            ) : null}
                         </div>
 
                         <div className="flex flex-col gap-1.5">
                             <label htmlFor="reset-confirm-password" className="text-xs font-medium">
                                 Confirm New Password
                             </label>
-                            <Input
+                            <PasswordInput
                                 id="reset-confirm-password"
-                                type="password"
+                                fieldLabel="confirm new password"
                                 autoComplete="new-password"
                                 value={confirmPassword}
-                                onChange={(e) => setConfirmPassword(e.target.value)}
+                                onChange={(e) => {
+                                    setConfirmPassword(e.target.value);
+                                    if (confirmFieldErrors.confirmPassword) {
+                                        setConfirmFieldErrors((prev) => ({
+                                            ...prev,
+                                            confirmPassword: undefined,
+                                        }));
+                                    }
+                                }}
+                                disabled={submitting}
+                                aria-invalid={Boolean(confirmFieldErrors.confirmPassword)}
+                                aria-describedby={
+                                    confirmFieldErrors.confirmPassword
+                                        ? "reset-confirm-password-error"
+                                        : undefined
+                                }
                                 required
                             />
+                            {confirmFieldErrors.confirmPassword ? (
+                                <p
+                                    id="reset-confirm-password-error"
+                                    className="text-xs font-medium text-destructive"
+                                >
+                                    {confirmFieldErrors.confirmPassword}
+                                </p>
+                            ) : null}
                         </div>
 
                         <div className="flex flex-col gap-2 sm:flex-row">
                             <Button
+                                type="button"
                                 variant="secondary"
-                                onClick={() => setStep("request")}
+                                disabled={submitting}
+                                onClick={() => {
+                                    if (submitting) return;
+                                    setErrorMessage(null);
+                                    setConfirmFieldErrors({});
+                                    setRequestFieldErrors({});
+                                    setStep("request");
+                                }}
                                 className="sm:flex-1"
                             >
                                 Resend code

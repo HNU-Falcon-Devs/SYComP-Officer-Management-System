@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+    AUDIT_LOG_CSV_HEADERS,
     auditLogsFilterSchema,
     computeStateDiff,
     escapeLikePattern,
+    formatAuditLogCsvRow,
     formatManilaTimestamp,
+    getManilaCalendarDate,
+    isActiveTermPastEndDate,
     isValidCalendarDate,
     manilaDayStartUtc,
     manilaNextDayStartUtc,
@@ -88,5 +92,59 @@ describe("audit-logs helpers", () => {
             { key: "c", kind: "removed", before: "removed", after: undefined },
             { key: "d", kind: "added", before: undefined, after: "added" },
         ]);
+    });
+
+    it("formats CSV headers and rows with Timestamp (PHT) alongside Timestamp (UTC)", () => {
+        expect(AUDIT_LOG_CSV_HEADERS.slice(0, 3)).toEqual([
+            "Timestamp (PHT)",
+            "Timestamp (UTC)",
+            "Action",
+        ]);
+
+        const dto = toAuditLogDto({
+            id: "audit-2",
+            createdAt: new Date("2026-11-26T16:00:00.000Z"),
+            action: "SYSTEM_SYNC",
+            entityType: "system_job",
+            entityId: "entity-2",
+            reason: '=HYPERLINK("https://evil.example","click")',
+            ipAddress: "127.0.0.1",
+            beforeState: { password_hash: "hidden", ok: true },
+            afterState: { tokenHash: "hidden", status: "DONE" },
+            actorId: null,
+            actorStudentIdNumber: null,
+            actorFullName: null,
+            actorSystemRole: null,
+        });
+
+        const row = formatAuditLogCsvRow(dto);
+        expect(row).toContain("2026-11-27 00:00:00 PHT,2026-11-26T16:00:00.000Z,SYSTEM_SYNC");
+        expect(row).toContain("SYSTEM,System,NO");
+        expect(row).toContain("'=HYPERLINK");
+        expect(row).not.toContain("password_hash");
+        expect(row).not.toContain("tokenHash");
+        expect(row).not.toContain("hidden");
+    });
+
+    it("computes Asia/Manila calendar dates and flags only overdue ACTIVE terms", () => {
+        expect(getManilaCalendarDate(new Date("2026-12-31T15:59:59.000Z"))).toBe("2026-12-31");
+        expect(getManilaCalendarDate(new Date("2026-12-31T16:00:00.000Z"))).toBe("2027-01-01");
+
+        expect(
+            isActiveTermPastEndDate({ status: "ACTIVE", endDate: "2026-12-31" }, "2027-01-01"),
+        ).toBe(true);
+        expect(
+            isActiveTermPastEndDate({ status: "ACTIVE", endDate: "2027-01-01" }, "2027-01-01"),
+        ).toBe(false);
+        expect(
+            isActiveTermPastEndDate({ status: "ACTIVE", endDate: "2027-01-02" }, "2027-01-01"),
+        ).toBe(false);
+        expect(
+            isActiveTermPastEndDate({ status: "DRAFT", endDate: "2026-12-31" }, "2027-01-01"),
+        ).toBe(false);
+        expect(
+            isActiveTermPastEndDate({ status: "CLOSED", endDate: "2026-12-31" }, "2027-01-01"),
+        ).toBe(false);
+        expect(isActiveTermPastEndDate(null, "2027-01-01")).toBe(false);
     });
 });
