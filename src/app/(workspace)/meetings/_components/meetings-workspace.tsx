@@ -12,6 +12,7 @@ import {
     MapPin,
     RotateCcw,
     Search,
+    ShieldAlert,
     UsersRound,
 } from "lucide-react";
 import type { SystemRole } from "@/config/permissions";
@@ -45,6 +46,7 @@ export function MeetingsWorkspace({
 }: MeetingsWorkspaceProps) {
     const router = useRouter();
     const canManage = userRole === "EXECUTIVE" || userRole === "SUPER_ADMIN";
+    const isSuperAdmin = userRole === "SUPER_ADMIN";
 
     const [items, setItems] = useState<MeetingListItemDto[]>(initialItems);
     const [total, setTotal] = useState(initialTotal);
@@ -145,8 +147,14 @@ export function MeetingsWorkspace({
                         disabled={!activeTerm}
                         onClick={() => setCreateOpen(true)}
                     >
-                        <CalendarPlus className="size-4" strokeWidth={1.75} aria-hidden="true" />
-                        <span>Schedule Meeting</span>
+                        {isSuperAdmin ? (
+                            <ShieldAlert className="size-4" strokeWidth={1.75} aria-hidden="true" />
+                        ) : (
+                            <CalendarPlus className="size-4" strokeWidth={1.75} aria-hidden="true" />
+                        )}
+                        <span>
+                            {isSuperAdmin ? "Schedule Meeting (Break-Glass)" : "Schedule Meeting"}
+                        </span>
                     </Button>
                 ) : null}
             </div>
@@ -263,8 +271,24 @@ export function MeetingsWorkspace({
                                 className="mt-1"
                                 onClick={() => setCreateOpen(true)}
                             >
-                                <CalendarPlus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                                <span>Schedule Meeting</span>
+                                {isSuperAdmin ? (
+                                    <ShieldAlert
+                                        className="size-3.5"
+                                        strokeWidth={1.75}
+                                        aria-hidden="true"
+                                    />
+                                ) : (
+                                    <CalendarPlus
+                                        className="size-3.5"
+                                        strokeWidth={1.75}
+                                        aria-hidden="true"
+                                    />
+                                )}
+                                <span>
+                                    {isSuperAdmin
+                                        ? "Schedule Meeting (Break-Glass)"
+                                        : "Schedule Meeting"}
+                                </span>
                             </Button>
                         ) : null}
                     </div>

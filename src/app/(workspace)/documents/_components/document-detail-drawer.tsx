@@ -25,7 +25,7 @@ import {
 } from "@/lib/drive/validation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { BreakGlassDialog } from "./break-glass-dialog";
+import { BreakGlassModal } from "@/components/ui/break-glass-modal";
 import { DocumentStatusBadge, StorageModeBadge } from "./document-status-badge";
 
 export interface DocumentDetailDrawerProps {
@@ -145,6 +145,7 @@ function DocumentDetailDrawerBody({
                     isApprovalOrArchiveTransition(document.status, payload.status)));
 
         if (requiresBreakGlass) {
+            setErrorMsg(null);
             setPendingBreakGlass({ actionLabel, payload });
             return;
         }
@@ -200,7 +201,7 @@ function DocumentDetailDrawerBody({
                         </Button>
                     </div>
 
-                    {errorMsg ? (
+                    {errorMsg && !pendingBreakGlass ? (
                         <div
                             role="alert"
                             aria-live="polite"
@@ -421,12 +422,18 @@ function DocumentDetailDrawerBody({
                 </div>
             </div>
 
-            <BreakGlassDialog
+            <BreakGlassModal
                 open={Boolean(pendingBreakGlass)}
                 actionLabel={pendingBreakGlass?.actionLabel ?? ""}
                 targetLabel={document.title}
                 submitting={saving}
-                onCancel={() => setPendingBreakGlass(null)}
+                error={pendingBreakGlass ? errorMsg : null}
+                onCancel={() => {
+                    if (!saving) {
+                        setErrorMsg(null);
+                        setPendingBreakGlass(null);
+                    }
+                }}
                 onConfirm={(reason) => {
                     if (!pendingBreakGlass) return;
                     return patchDocument(pendingBreakGlass.payload, reason);
