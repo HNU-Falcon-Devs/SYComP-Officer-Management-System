@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { formatAnnouncementDate } from "./_lib/presentation";
-import { FileEdit, Megaphone, Pin, Plus, Users } from "lucide-react";
+import { FileEdit, Megaphone, Pin, Plus, ShieldAlert, Users } from "lucide-react";
 import { getDb } from "@/db";
 import { requireServerAuth } from "@/lib/auth/server";
 import { queryAnnouncements, ANNOUNCEMENTS_PAGE_SIZE } from "@/app/api/announcements/_lib/queries";
@@ -14,6 +14,7 @@ export default async function AnnouncementsPage({
     searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
     const { actor } = await requireServerAuth("announcement:officers:view");
+    const isSuperAdmin = actor.systemRole === "SUPER_ADMIN";
     const parsed = announcementListSchema.safeParse(await searchParams);
     const query = parsed.success ? parsed.data : announcementListSchema.parse({});
     const result = await queryAnnouncements(getDb(), actor, query);
@@ -29,8 +30,12 @@ export default async function AnnouncementsPage({
                     </p>
                 </div>
                 <Link href="/announcements/new" className={buttonVariants()}>
-                    <Plus className="size-4" aria-hidden="true" />
-                    New draft
+                    {isSuperAdmin ? (
+                        <ShieldAlert className="size-4" strokeWidth={1.75} aria-hidden="true" />
+                    ) : (
+                        <Plus className="size-4" aria-hidden="true" />
+                    )}
+                    {isSuperAdmin ? "New draft (Break-Glass)" : "New draft"}
                 </Link>
             </div>
             <form
@@ -94,7 +99,16 @@ export default async function AnnouncementsPage({
                                 href="/announcements/new"
                                 className={buttonVariants({ variant: "secondary" })}
                             >
-                                Create your first draft
+                                {isSuperAdmin ? (
+                                    <ShieldAlert
+                                        className="size-4"
+                                        strokeWidth={1.75}
+                                        aria-hidden="true"
+                                    />
+                                ) : null}
+                                {isSuperAdmin
+                                    ? "Create your first draft (Break-Glass)"
+                                    : "Create your first draft"}
                             </Link>
                         ) : null}
                     </div>

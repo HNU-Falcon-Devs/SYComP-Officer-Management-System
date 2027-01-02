@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { MeetingDetailDto } from "@/app/api/meetings/_lib/validation";
-import { MeetingFormDialog } from "./meeting-form-dialog";
+import { MeetingFormDialog, shouldCloseMeetingFormOnEscape } from "./meeting-form-dialog";
 
 const TERM_WINDOW = {
     code: "AY2026-2027-S1",
@@ -157,7 +157,7 @@ describe("MeetingFormDialog rich-text editor integration", () => {
         expect(populatedHtml).not.toContain("Outline meeting agenda items and discussion topics...");
     });
 
-    it("returns empty markup when closed and disables submit for SUPER_ADMIN without a break-glass reason", () => {
+    it("returns empty markup when closed and uses BreakGlassModal flow for SUPER_ADMIN", () => {
         const closedHtml = renderToStaticMarkup(
             <MeetingFormDialog
                 open={false}
@@ -169,7 +169,7 @@ describe("MeetingFormDialog rich-text editor integration", () => {
         );
         expect(closedHtml).toBe("");
 
-        const superAdminHtml = renderToStaticMarkup(
+        const editHtml = renderToStaticMarkup(
             <MeetingFormDialog
                 open={true}
                 userRole="SUPER_ADMIN"
@@ -182,11 +182,70 @@ describe("MeetingFormDialog rich-text editor integration", () => {
                 onSuccess={() => undefined}
             />,
         );
-        const submitTag = superAdminHtml.match(
+        expect(editHtml).not.toContain('id="meeting-bg-reason"');
+        const saveTag = editHtml.match(
             /<button\b[^>]*type="submit"[^>]*>Save Changes<\/button>/,
         )?.[0];
-        expect(submitTag).toBeDefined();
-        expect(submitTag).toMatch(/\sdisabled(?:=|[\s>])/);
-        expect(superAdminHtml).not.toMatch(/\p{Extended_Pictographic}/u);
+        expect(saveTag).toBeDefined();
+        expect(saveTag).not.toMatch(/\sdisabled(?:=|[\s>])/);
+        expect(editHtml).not.toMatch(/\p{Extended_Pictographic}/u);
+
+        const emptyCreateHtml = renderToStaticMarkup(
+            <MeetingFormDialog
+                open={true}
+                userRole="SUPER_ADMIN"
+                termWindow={TERM_WINDOW}
+                onClose={() => undefined}
+                onSuccess={() => undefined}
+            />,
+        );
+        const scheduleTag = emptyCreateHtml.match(
+            /<button\b[^>]*type="submit"[^>]*>Schedule Meeting<\/button>/,
+        )?.[0];
+        expect(scheduleTag).toBeDefined();
+        expect(scheduleTag).toMatch(/\sdisabled(?:=|[\s>])/);
+    });
+
+    it("guards Escape closing against defaultPrevented, BreakGlassModal, and saving states", () => {
+        expect(
+            shouldCloseMeetingFormOnEscape({
+                key: "Escape",
+                defaultPrevented: true,
+                saving: false,
+                hasPendingBreakGlass: false,
+            }),
+        ).toBe(false);
+        expect(
+            shouldCloseMeetingFormOnEscape({
+                key: "Escape",
+                defaultPrevented: false,
+                saving: false,
+                hasPendingBreakGlass: true,
+            }),
+        ).toBe(false);
+        expect(
+            shouldCloseMeetingFormOnEscape({
+                key: "Escape",
+                defaultPrevented: false,
+                saving: true,
+                hasPendingBreakGlass: false,
+            }),
+        ).toBe(false);
+        expect(
+            shouldCloseMeetingFormOnEscape({
+                key: "Enter",
+                defaultPrevented: false,
+                saving: false,
+                hasPendingBreakGlass: false,
+            }),
+        ).toBe(false);
+        expect(
+            shouldCloseMeetingFormOnEscape({
+                key: "Escape",
+                defaultPrevented: false,
+                saving: false,
+                hasPendingBreakGlass: false,
+            }),
+        ).toBe(true);
     });
 });

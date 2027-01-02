@@ -17,6 +17,7 @@ import {
     EventsWorkspace,
     getManilaMonthDateBounds,
 } from "@/app/(workspace)/events/_components/events-workspace";
+import { NewProposalForm } from "@/app/(workspace)/events/_components/new-proposal-form";
 import {
     executeSequencedTasksFetch,
     reconcileTaskTermFilters,
@@ -1382,5 +1383,110 @@ describe("Stage 2 R2 UI regressions (locks, dialogs, selectors, KPIs)", () => {
         const portalHtml = renderToStaticMarkup(<PortalCalendarView events={portalEvents} />);
         expect(portalHtml).toContain("SYComP General Assembly");
         expect(portalHtml).toContain("Event Calendar");
+    });
+
+    it("unifies Break-Glass UX across Events, Event Hub, New Proposal, and Task Form Modal", () => {
+        const activeTerm = {
+            id: "t-active",
+            code: "AY2026-2027-S1",
+            name: "1st Sem AY 2026-2027",
+            status: "ACTIVE" as const,
+        };
+
+        const eventsBgHtml = renderToStaticMarkup(
+            <EventsWorkspace
+                initialItems={[]}
+                initialTotal={0}
+                terms={[activeTerm]}
+                activeTerm={activeTerm}
+                requiresBreakGlass={true}
+            />,
+        );
+        expect(eventsBgHtml).toContain("New Proposal (Break-Glass)");
+        expect(eventsBgHtml).toContain("Draft First Proposal (Break-Glass)");
+
+        const eventsNormalHtml = renderToStaticMarkup(
+            <EventsWorkspace
+                initialItems={[]}
+                initialTotal={0}
+                terms={[activeTerm]}
+                activeTerm={activeTerm}
+                requiresBreakGlass={false}
+            />,
+        );
+        expect(eventsNormalHtml).toContain("New Proposal");
+        expect(eventsNormalHtml).toContain("Draft First Proposal");
+        expect(eventsNormalHtml).not.toContain("(Break-Glass)");
+
+        const proposalHtml = renderToStaticMarkup(
+            <NewProposalForm
+                activeTerm={activeTerm}
+                documentTypes={[]}
+                maxUploadSizeBytes={15_728_640}
+                requiresBreakGlass={true}
+            />,
+        );
+        expect(proposalHtml).not.toContain('id="proposal-bg-reason"');
+
+        const taskModalHtml = renderToStaticMarkup(
+            <TaskFormModal
+                open={true}
+                userRole="SUPER_ADMIN"
+                events={[]}
+                committees={[]}
+                eligibleOfficers={[]}
+                onClose={() => undefined}
+                onSaved={() => undefined}
+            />,
+        );
+        expect(taskModalHtml).not.toContain('id="task-modal-bg-reason"');
+
+        const draftEvent = {
+            id: "66666666-6666-4666-8666-666666666666",
+            slug: "draft-summit",
+            title: "Draft Summit",
+            descriptionHtml: "<p>Draft description</p>",
+            publicSummary: "Summary",
+            venue: "HNU Hall",
+            targetAudience: null,
+            startAt: "2026-10-10T01:00:00.000Z",
+            endAt: "2026-10-10T05:00:00.000Z",
+            status: "DRAFT" as const,
+            revisionCount: 0,
+            academicTerm: activeTerm,
+            createdBy: {
+                id: "u1",
+                studentIdNumber: "2024-0001",
+                fullName: "Author Officer",
+                systemRole: "OFFICER" as const,
+            },
+            approvedBy: null,
+            approvedAt: null,
+            publishedBy: null,
+            publishedAt: null,
+            completedBy: null,
+            completedAt: null,
+            committeeCount: 0,
+            taskCount: 0,
+            completedTaskCount: 0,
+            documentCount: 0,
+            checkpointCount: 0,
+            openCheckpointCount: 0,
+            createdAt: "2026-10-01T00:00:00.000Z",
+            updatedAt: "2026-10-01T00:00:00.000Z",
+        };
+        const hubHtml = renderToStaticMarkup(
+            <EventHubWorkspace
+                actorId="admin-1"
+                userRole="SUPER_ADMIN"
+                initialEvent={draftEvent}
+                initialReviews={[]}
+                initialCommittees={[]}
+                eligibleOfficers={[]}
+            />,
+        );
+        expect(hubHtml).not.toContain('id="edit-event-bg"');
+        expect(hubHtml).not.toContain('id="transition-bg-reason"');
+        expect(hubHtml).not.toContain("Super Admin break-glass audit reason");
     });
 });

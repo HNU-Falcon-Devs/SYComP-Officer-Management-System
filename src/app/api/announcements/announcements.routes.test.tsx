@@ -366,6 +366,53 @@ describe.skipIf(!directUrl)("announcement governance on disposable PostgreSQL", 
             404,
         );
     });
+    it("accepts camelCase breakGlass alongside legacy break_glass and rejects conflicts or unknown keys", async () => {
+        const camelBg = { breakGlass: true, reason: "Approved camelCase governance override" };
+        expect(
+            (await create(superAdmin, { breakGlass: true, break_glass: false, reason: bg.reason }))
+                .status,
+        ).toBe(400);
+        expect(
+            (await create(superAdmin, { breakGlass: false, break_glass: true, reason: bg.reason }))
+                .status,
+        ).toBe(400);
+        expect((await create(superAdmin, { ...camelBg, unexpectedKey: true })).status).toBe(400);
+
+        const createdRes = await create(superAdmin, camelBg);
+        expect(createdRes.status).toBe(201);
+        const id = (await createdRes.json()).data.announcement.id;
+
+        expect(
+            (
+                await patch(id, "PUBLISH", superAdmin, {
+                    breakGlass: true,
+                    break_glass: false,
+                    reason: bg.reason,
+                })
+            ).status,
+        ).toBe(400);
+        expect(
+            (
+                await patch(id, "PUBLISH", superAdmin, {
+                    breakGlass: false,
+                    break_glass: true,
+                    reason: bg.reason,
+                })
+            ).status,
+        ).toBe(400);
+        expect((await patch(id, "PUBLISH", superAdmin, { ...camelBg, extra: 1 })).status).toBe(400);
+        expect((await patch(id, "PUBLISH", superAdmin, camelBg)).status).toBe(200);
+
+        const logs = await conn.db.select().from(auditLogs).where(eq(auditLogs.entityId, id));
+        expect(logs.length).toBeGreaterThanOrEqual(2);
+        expect(
+            logs.every(
+                (entry) =>
+                    entry.reason === camelBg.reason &&
+                    (entry.afterState as { break_glass?: boolean }).break_glass === true,
+            ),
+        ).toBe(true);
+    });
     it("allows audited Super Admin publication without granting cross-author draft reads or edits", async () => {
         const id = await freshDraft();
         jar.token = superAdmin.token;

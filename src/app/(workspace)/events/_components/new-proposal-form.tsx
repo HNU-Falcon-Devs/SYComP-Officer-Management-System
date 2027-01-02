@@ -11,7 +11,6 @@ import {
     Loader2,
     Save,
     Send,
-    ShieldAlert,
     UploadCloud,
     X,
 } from "lucide-react";
@@ -31,6 +30,7 @@ import {
 import { slugifyEventTitle } from "@/app/api/events/_lib/validation";
 import { RichTextEditor } from "@/components/editor/rich-text-editor";
 import { evaluateEventTermWindow, type TermDateWindow } from "@/components/event-hub/manila-date";
+import { BreakGlassModal } from "@/components/ui/break-glass-modal";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -60,7 +60,9 @@ export function NewProposalForm({
     const [descriptionHtml, setDescriptionHtml] = useState("");
     const [selectedFile, setSelectedFile] = useState<File | null>(null);
     const [dragActive, setDragActive] = useState(false);
-    const [breakGlassReason, setBreakGlassReason] = useState("");
+    const [pendingBreakGlass, setPendingBreakGlass] = useState<{
+        submitImmediately: boolean;
+    } | null>(null);
 
     const [submitting, setSubmitting] = useState(false);
     const [statusNote, setStatusNote] = useState<string | null>(null);
@@ -131,21 +133,42 @@ export function NewProposalForm({
         handleFilePicked(event.dataTransfer.files?.[0] ?? null);
     }
 
-    async function submitProposal(submitImmediately: boolean) {
-        setErrorMsg(null);
+    function validateBeforeSubmit(): boolean {
         if (!activeTerm) {
             setErrorMsg("An ACTIVE academic term is required before drafting a proposal.");
-            return;
-        }
-        if (requiresBreakGlass && breakGlassReason.trim().length < 10) {
-            setErrorMsg("Super Admin break-glass creation requires at least 10 characters.");
-            return;
+            return false;
         }
         if (!startAt || !endAt) {
             setErrorMsg("Provide both start and end dates for the event.");
+            return false;
+        }
+        if (selectedFile) {
+            const fileCheck = validateUploadFileDescriptor({
+                filename: selectedFile.name,
+                mimeType: selectedFile.type || "application/octet-stream",
+                fileSizeBytes: selectedFile.size,
+                maxUploadSizeBytes,
+            });
+            if (!fileCheck.ok) {
+                setErrorMsg(fileCheck.message);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    function requestSubmit(submitImmediately: boolean) {
+        setErrorMsg(null);
+        if (!validateBeforeSubmit()) return;
+        if (requiresBreakGlass) {
+            setPendingBreakGlass({ submitImmediately });
             return;
         }
+        void submitProposal(submitImmediately);
+    }
 
+    async function submitProposal(submitImmediately: boolean, breakGlassReason?: string) {
+        setErrorMsg(null);
         const fileCheck = selectedFile
             ? validateUploadFileDescriptor({
                   filename: selectedFile.name,
@@ -154,6 +177,14 @@ export function NewProposalForm({
                   maxUploadSizeBytes,
               })
             : null;
+        if (!activeTerm) {
+            setErrorMsg("An ACTIVE academic term is required before drafting a proposal.");
+            return;
+        }
+        if (!startAt || !endAt) {
+            setErrorMsg("Provide both start and end dates for the event.");
+            return;
+        }
         if (fileCheck && !fileCheck.ok) {
             setErrorMsg(fileCheck.message);
             return;
@@ -174,8 +205,8 @@ export function NewProposalForm({
                     startAt: `${startAt}:00+08:00`,
                     endAt: `${endAt}:00+08:00`,
                     submitImmediately,
-                    ...(requiresBreakGlass
-                        ? { breakGlass: true, reason: breakGlassReason.trim() }
+                    ...(breakGlassReason
+                        ? { breakGlass: true, reason: breakGlassReason }
                         : {}),
                 }),
             });
@@ -189,6 +220,7 @@ export function NewProposalForm({
                 return;
             }
 
+            setPendingBreakGlass(null);
             const createdEvent = createPayload.data.event;
 
             if (selectedFile && fileCheck?.ok && defaultDocType) {
@@ -267,7 +299,7 @@ export function NewProposalForm({
 
     function handleFormSubmit(e: FormEvent<HTMLFormElement>) {
         e.preventDefault();
-        void submitProposal(false);
+        requestSubmit(false);
     }
 
     if (!activeTerm) {
@@ -301,7 +333,7 @@ export function NewProposalForm({
                 <span>Back to Events &amp; Proposals</span>
             </Link>
 
-            {errorMsg ? (
+            {errorMsg && !pendingBreakGlass ? (
                 <div
                     role="alert"
                     aria-live="polite"
@@ -557,30 +589,6 @@ export function NewProposalForm({
                             </div>
                         ) : null}
 
-                        {requiresBreakGlass ? (
-                            <div className="flex flex-col gap-1.5 rounded-md border border-warning/40 bg-warning/10 p-3">
-                                <label
-                                    htmlFor="proposal-bg-reason"
-                                    className="flex items-center gap-1.5 text-xs font-medium text-warning"
-                                >
-                                    <ShieldAlert
-                                        className="size-3.5"
-                                        strokeWidth={1.75}
-                                        aria-hidden="true"
-                                    />
-                                    Super Admin Break-Glass Audit Reason (min 10 chars)
-                                </label>
-                                <Input
-                                    id="proposal-bg-reason"
-                                    required
-                                    disabled={submitting}
-                                    value={breakGlassReason}
-                                    onChange={(e) => setBreakGlassReason(e.target.value)}
-                                    placeholder="Explain why Super Admin without a term appointment is authoring this proposal..."
-                                />
-                            </div>
-                        ) : null}
-
                         <div className="flex flex-wrap items-center justify-end gap-2 border-t border-border pt-4">
                             {statusNote ? (
                                 <span className="mr-auto inline-flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -600,8 +608,7 @@ export function NewProposalForm({
                                     title.trim().length < 3 ||
                                     !descriptionHtml.trim() ||
                                     !startAt ||
-                                    !endAt ||
-                                    (requiresBreakGlass && breakGlassReason.trim().length < 10)
+                                    !endAt
                                 }
                             >
                                 <Save className="size-4" strokeWidth={1.75} aria-hidden="true" />
@@ -614,10 +621,9 @@ export function NewProposalForm({
                                     title.trim().length < 3 ||
                                     !descriptionHtml.trim() ||
                                     !startAt ||
-                                    !endAt ||
-                                    (requiresBreakGlass && breakGlassReason.trim().length < 10)
+                                    !endAt
                                 }
-                                onClick={() => void submitProposal(true)}
+                                onClick={() => requestSubmit(true)}
                             >
                                 <Send className="size-4" strokeWidth={1.75} aria-hidden="true" />
                                 <span>Submit for Review</span>
@@ -626,6 +632,29 @@ export function NewProposalForm({
                     </form>
                 </CardContent>
             </Card>
+
+            <BreakGlassModal
+                open={Boolean(pendingBreakGlass)}
+                actionLabel={
+                    pendingBreakGlass?.submitImmediately
+                        ? "EVENT_SUBMITTED"
+                        : "EVENT_PROPOSAL_CREATED"
+                }
+                targetLabel={title.trim() || "New Event Proposal"}
+                submitting={submitting}
+                error={pendingBreakGlass ? errorMsg : null}
+                onCancel={() => {
+                    if (!submitting) {
+                        setErrorMsg(null);
+                        setPendingBreakGlass(null);
+                    }
+                }}
+                onConfirm={(reason) =>
+                    pendingBreakGlass
+                        ? submitProposal(pendingBreakGlass.submitImmediately, reason)
+                        : undefined
+                }
+            />
         </div>
     );
 }

@@ -24,9 +24,34 @@ const content = {
     audience: audienceSchema,
 };
 const override = {
+    breakGlass: z.boolean().optional(),
     break_glass: z.boolean().optional(),
     reason: z.string().trim().max(500).optional(),
 };
+
+function validateBreakGlassAliases(
+    input: { breakGlass?: boolean; break_glass?: boolean },
+    ctx: z.RefinementCtx,
+) {
+    if (
+        input.breakGlass !== undefined &&
+        input.break_glass !== undefined &&
+        input.breakGlass !== input.break_glass
+    ) {
+        ctx.addIssue({
+            code: "custom",
+            path: ["breakGlass"],
+            message: "Conflicting breakGlass and break_glass values.",
+        });
+    }
+}
+
+export function resolveBreakGlassFlag(input: {
+    breakGlass?: boolean;
+    break_glass?: boolean;
+}): boolean | undefined {
+    return input.breakGlass ?? input.break_glass;
+}
 
 export const createAnnouncementSchema = z
     .object({
@@ -35,13 +60,16 @@ export const createAnnouncementSchema = z
         eventId: announcementIdSchema.nullable().default(null),
         ...override,
     })
-    .strict();
+    .strict()
+    .superRefine(validateBreakGlassAliases);
 
 const version = { expectedUpdatedAt: z.iso.datetime(), ...override };
-export const updateAnnouncementSchema = z.discriminatedUnion("action", [
-    z.object({ action: z.literal("EDIT"), ...content, ...version }).strict(),
-    z.object({ action: z.enum(["PUBLISH", "ARCHIVE", "PIN", "UNPIN"]), ...version }).strict(),
-]);
+export const updateAnnouncementSchema = z
+    .discriminatedUnion("action", [
+        z.object({ action: z.literal("EDIT"), ...content, ...version }).strict(),
+        z.object({ action: z.enum(["PUBLISH", "ARCHIVE", "PIN", "UNPIN"]), ...version }).strict(),
+    ])
+    .superRefine(validateBreakGlassAliases);
 
 export const announcementListSchema = z.object({
     status: announcementStatusSchema.default("PUBLISHED"),
