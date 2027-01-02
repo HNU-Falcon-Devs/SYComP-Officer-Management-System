@@ -36,6 +36,7 @@ import {
     type CheckpointDto,
 } from "@/lib/attendance/validation";
 import { Badge } from "@/components/ui/badge";
+import { BreakGlassModal } from "@/components/ui/break-glass-modal";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -142,9 +143,13 @@ export function EventAttendanceTab({
     const [cpLabel, setCpLabel] = useState("");
     const [cpScope, setCpScope] = useState<CheckpointAudienceScope>("ALL");
     const [cpSort, setCpSort] = useState("1");
-    const [cpBgReason, setCpBgReason] = useState("");
     const [savingCp, setSavingCp] = useState(false);
     const [togglingCpId, setTogglingCpId] = useState<string | null>(null);
+    const [pendingBreakGlass, setPendingBreakGlass] = useState<{
+        actionLabel: string;
+        targetLabel: string;
+        run: (reason: string) => Promise<void>;
+    } | null>(null);
 
     // Manual add / override state
     const [overrideMode, setOverrideMode] = useState<"create" | "edit" | null>(null);
@@ -322,8 +327,7 @@ export function EventAttendanceTab({
         }
     }
 
-    async function handleCreateCheckpoint(event: FormEvent<HTMLFormElement>) {
-        event.preventDefault();
+    async function createCheckpoint(breakGlassReason?: string) {
         setErrorMsg(null);
         setSavingCp(true);
         try {
@@ -335,8 +339,8 @@ export function EventAttendanceTab({
                     label: cpLabel,
                     audienceScope: cpScope,
                     sortOrder: Number(cpSort) || 1,
-                    ...(isSuperAdmin
-                        ? { breakGlass: true, reason: cpBgReason.trim() }
+                    ...(breakGlassReason
+                        ? { breakGlass: true, reason: breakGlassReason }
                         : {}),
                 }),
             });
@@ -347,6 +351,7 @@ export function EventAttendanceTab({
             }
             toast.success(`Checkpoint "${cpLabel.trim()}" created.`);
             setCpLabel("");
+            setPendingBreakGlass(null);
             setShowAddCp(false);
             await loadTabData(1);
         } catch {
@@ -356,16 +361,25 @@ export function EventAttendanceTab({
         }
     }
 
-    async function handleToggleCheckpointStatus(
-        cp: CheckpointDto,
-        nextStatus: "OPEN" | "CLOSED",
-    ) {
-        if (isSuperAdmin && cpBgReason.trim().length < 10) {
-            setErrorMsg(
-                "Super Admin break-glass changes require a reason of at least 10 characters.",
-            );
+    function handleCreateCheckpoint(event: FormEvent<HTMLFormElement>) {
+        event.preventDefault();
+        setErrorMsg(null);
+        if (isSuperAdmin) {
+            setPendingBreakGlass({
+                actionLabel: "CHECKPOINT_CREATED",
+                targetLabel: cpLabel.trim(),
+                run: (reason) => createCheckpoint(reason),
+            });
             return;
         }
+        void createCheckpoint();
+    }
+
+    async function toggleCheckpointStatus(
+        cp: CheckpointDto,
+        nextStatus: "OPEN" | "CLOSED",
+        breakGlassReason?: string,
+    ) {
         setErrorMsg(null);
         setTogglingCpId(cp.id);
         try {
@@ -374,8 +388,8 @@ export function EventAttendanceTab({
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     status: nextStatus,
-                    ...(isSuperAdmin
-                        ? { breakGlass: true, reason: cpBgReason.trim() }
+                    ...(breakGlassReason
+                        ? { breakGlass: true, reason: breakGlassReason }
                         : {}),
                 }),
             });
@@ -385,12 +399,29 @@ export function EventAttendanceTab({
                 return;
             }
             toast.success(`Checkpoint "${cp.label}" is now ${nextStatus}.`);
+            setPendingBreakGlass(null);
             await loadTabData(page);
         } catch {
             setErrorMsg("Network error while updating checkpoint. Please try again.");
         } finally {
             setTogglingCpId(null);
         }
+    }
+
+    function handleToggleCheckpointStatus(
+        cp: CheckpointDto,
+        nextStatus: "OPEN" | "CLOSED",
+    ) {
+        setErrorMsg(null);
+        if (isSuperAdmin) {
+            setPendingBreakGlass({
+                actionLabel: "CHECKPOINT_STATE_CHANGED",
+                targetLabel: `${cp.label} -> ${nextStatus}`,
+                run: (reason) => toggleCheckpointStatus(cp, nextStatus, reason),
+            });
+            return;
+        }
+        void toggleCheckpointStatus(cp, nextStatus);
     }
 
     async function handleOverrideSubmit(event: FormEvent<HTMLFormElement>) {
@@ -453,7 +484,7 @@ export function EventAttendanceTab({
 
     return (
         <div className="flex flex-col gap-6">
-            {errorMsg ? (
+            {errorMsg && !pendingBreakGlass ? (
                 <div
                     role="alert"
                     aria-live="polite"
@@ -537,25 +568,6 @@ export function EventAttendanceTab({
                         </div>
                     ) : null}
 
-                    {canManageCheckpoints && isSuperAdmin ? (
-                        <div className="flex flex-col gap-1.5 rounded-md border border-warning/40 bg-warning/10 p-3">
-                            <label
-                                htmlFor="hub-cp-bg-reason"
-                                className="flex items-center gap-1.5 text-xs font-medium text-warning"
-                            >
-                                <ShieldAlert className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                                Super Admin Break-Glass Reason (required min 10 chars for
-                                checkpoint mutations)
-                            </label>
-                            <Input
-                                id="hub-cp-bg-reason"
-                                placeholder="Explain why Super Admin is configuring or toggling this checkpoint..."
-                                value={cpBgReason}
-                                onChange={(e) => setCpBgReason(e.target.value)}
-                            />
-                        </div>
-                    ) : null}
-
                     {canCreateCheckpoint && showAddCp ? (
                         <form
                             onSubmit={handleCreateCheckpoint}
@@ -607,14 +619,7 @@ export function EventAttendanceTab({
                                 />
                             </div>
                             <div className="flex gap-2 sm:col-span-4">
-                                <Button
-                                    type="submit"
-                                    size="sm"
-                                    disabled={
-                                        savingCp ||
-                                        (isSuperAdmin && cpBgReason.trim().length < 10)
-                                    }
-                                >
+                                <Button type="submit" size="sm" disabled={savingCp}>
                                     {savingCp ? "Creating..." : "Create Checkpoint"}
                                 </Button>
                                 <Button
@@ -1034,6 +1039,21 @@ export function EventAttendanceTab({
                     </div>
                 ) : null}
             </div>
+
+            <BreakGlassModal
+                open={Boolean(pendingBreakGlass)}
+                actionLabel={pendingBreakGlass?.actionLabel ?? ""}
+                targetLabel={pendingBreakGlass?.targetLabel ?? ""}
+                submitting={savingCp || Boolean(togglingCpId)}
+                error={pendingBreakGlass ? errorMsg : null}
+                onCancel={() => {
+                    if (!(savingCp || togglingCpId)) {
+                        setErrorMsg(null);
+                        setPendingBreakGlass(null);
+                    }
+                }}
+                onConfirm={(reason) => pendingBreakGlass?.run(reason)}
+            />
         </div>
     );
 }

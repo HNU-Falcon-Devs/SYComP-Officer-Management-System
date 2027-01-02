@@ -43,7 +43,7 @@ import {
     type DocumentTermOption,
 } from "@/lib/drive/validation";
 import type { MeetingDetailDto } from "@/app/api/meetings/_lib/validation";
-import { BreakGlassDialog } from "@/app/(workspace)/documents/_components/break-glass-dialog";
+import { BreakGlassModal } from "@/components/ui/break-glass-modal";
 import { DocumentDetailDrawer } from "@/app/(workspace)/documents/_components/document-detail-drawer";
 import {
     DocumentStatusBadge,
@@ -158,23 +158,22 @@ export function MeetingDetailWorkspace({
     const [cancelReason, setCancelReason] = useState("");
     const [savingTransition, setSavingTransition] = useState(false);
 
-    // Super Admin break-glass dialog for one-click transitions
-    const [bgTransition, setBgTransition] = useState<{
+    // Super Admin break-glass modal for audited mutations
+    const [pendingBreakGlass, setPendingBreakGlass] = useState<{
         actionLabel: string;
-        status: "ONGOING" | "COMPLETED";
+        targetLabel: string;
+        run: (reason: string) => Promise<void>;
     } | null>(null);
 
     // Minutes editor
     const [editingMinutes, setEditingMinutes] = useState(false);
     const [minutesDraft, setMinutesDraft] = useState(initialMeeting.minutesHtml ?? "");
-    const [minutesBgReason, setMinutesBgReason] = useState("");
     const [savingMinutes, setSavingMinutes] = useState(false);
 
     // Officer Attendance Checkpoints (reusing M3A /api/attendance/*)
     const [showAddCp, setShowAddCp] = useState(false);
     const [cpLabel, setCpLabel] = useState("");
     const [cpSort, setCpSort] = useState("1");
-    const [cpBgReason, setCpBgReason] = useState("");
     const [savingCp, setSavingCp] = useState(false);
     const [togglingCpId, setTogglingCpId] = useState<string | null>(null);
 
@@ -276,7 +275,7 @@ export function MeetingDetailWorkspace({
                 return;
             }
             setMeeting(payload.data.meeting);
-            setBgTransition(null);
+            setPendingBreakGlass(null);
             setCancelOpen(false);
             setCancelReason("");
             toast.success(`Meeting status updated to ${nextStatus}.`);
@@ -287,13 +286,8 @@ export function MeetingDetailWorkspace({
         }
     }
 
-    async function handleSaveMinutes(event: FormEvent<HTMLFormElement>) {
-        event.preventDefault();
+    async function saveMinutes(breakGlassReason?: string) {
         setErrorMsg(null);
-        if (isSuperAdmin && minutesBgReason.trim().length < 10) {
-            setErrorMsg("Super Admin break-glass override requires at least 10 characters.");
-            return;
-        }
         setSavingMinutes(true);
         try {
             const res = await fetch(`${ROUTES.api.meetings}/${meeting.id}/minutes`, {
@@ -301,8 +295,8 @@ export function MeetingDetailWorkspace({
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     minutesHtml: minutesDraft.trim() || null,
-                    ...(isSuperAdmin
-                        ? { breakGlass: true, reason: minutesBgReason.trim() }
+                    ...(breakGlassReason
+                        ? { breakGlass: true, reason: breakGlassReason }
                         : {}),
                 }),
             });
@@ -316,7 +310,7 @@ export function MeetingDetailWorkspace({
             }
             setMeeting(payload.data.meeting);
             setMinutesDraft(payload.data.meeting.minutesHtml ?? "");
-            setMinutesBgReason("");
+            setPendingBreakGlass(null);
             setEditingMinutes(false);
             toast.success("Minutes of Meeting saved.");
         } catch {
@@ -326,8 +320,21 @@ export function MeetingDetailWorkspace({
         }
     }
 
-    async function handleCreateCheckpoint(event: FormEvent<HTMLFormElement>) {
+    function handleSaveMinutes(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
+        setErrorMsg(null);
+        if (isSuperAdmin) {
+            setPendingBreakGlass({
+                actionLabel: "MEETING_MINUTES_UPDATED",
+                targetLabel: meeting.title,
+                run: (reason) => saveMinutes(reason),
+            });
+            return;
+        }
+        void saveMinutes();
+    }
+
+    async function createCheckpoint(breakGlassReason?: string) {
         setErrorMsg(null);
         setSavingCp(true);
         try {
@@ -339,8 +346,8 @@ export function MeetingDetailWorkspace({
                     label: cpLabel,
                     audienceScope: "OFFICERS_ONLY",
                     sortOrder: Number(cpSort) || 1,
-                    ...(isSuperAdmin
-                        ? { breakGlass: true, reason: cpBgReason.trim() }
+                    ...(breakGlassReason
+                        ? { breakGlass: true, reason: breakGlassReason }
                         : {}),
                 }),
             });
@@ -351,6 +358,7 @@ export function MeetingDetailWorkspace({
             }
             toast.success(`Officer checkpoint "${cpLabel.trim()}" created.`);
             setCpLabel("");
+            setPendingBreakGlass(null);
             setShowAddCp(false);
             await refreshMeetingBundle();
         } catch {
@@ -360,13 +368,25 @@ export function MeetingDetailWorkspace({
         }
     }
 
-    async function handleToggleCheckpoint(cp: CheckpointDto, nextStatus: "OPEN" | "CLOSED") {
-        if (isSuperAdmin && cpBgReason.trim().length < 10) {
-            setErrorMsg(
-                "Super Admin break-glass changes require a reason of at least 10 characters.",
-            );
+    function handleCreateCheckpoint(event: FormEvent<HTMLFormElement>) {
+        event.preventDefault();
+        setErrorMsg(null);
+        if (isSuperAdmin) {
+            setPendingBreakGlass({
+                actionLabel: "CHECKPOINT_CREATED",
+                targetLabel: `${cpLabel.trim()} (${meeting.title})`,
+                run: (reason) => createCheckpoint(reason),
+            });
             return;
         }
+        void createCheckpoint();
+    }
+
+    async function toggleCheckpoint(
+        cp: CheckpointDto,
+        nextStatus: "OPEN" | "CLOSED",
+        breakGlassReason?: string,
+    ) {
         setErrorMsg(null);
         setTogglingCpId(cp.id);
         try {
@@ -375,8 +395,8 @@ export function MeetingDetailWorkspace({
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     status: nextStatus,
-                    ...(isSuperAdmin
-                        ? { breakGlass: true, reason: cpBgReason.trim() }
+                    ...(breakGlassReason
+                        ? { breakGlass: true, reason: breakGlassReason }
                         : {}),
                 }),
             });
@@ -386,12 +406,26 @@ export function MeetingDetailWorkspace({
                 return;
             }
             toast.success(`Checkpoint "${cp.label}" is now ${nextStatus}.`);
+            setPendingBreakGlass(null);
             await refreshMeetingBundle();
         } catch {
             setErrorMsg("Network error while updating checkpoint. Please try again.");
         } finally {
             setTogglingCpId(null);
         }
+    }
+
+    function handleToggleCheckpoint(cp: CheckpointDto, nextStatus: "OPEN" | "CLOSED") {
+        setErrorMsg(null);
+        if (isSuperAdmin) {
+            setPendingBreakGlass({
+                actionLabel: "CHECKPOINT_STATE_CHANGED",
+                targetLabel: `${cp.label} -> ${nextStatus}`,
+                run: (reason) => toggleCheckpoint(cp, nextStatus, reason),
+            });
+            return;
+        }
+        void toggleCheckpoint(cp, nextStatus);
     }
 
     async function handleOverrideSubmit(event: FormEvent<HTMLFormElement>) {
@@ -500,9 +534,12 @@ export function MeetingDetailWorkspace({
                                         disabled={savingTransition}
                                         onClick={() => {
                                             if (isSuperAdmin) {
-                                                setBgTransition({
+                                                setErrorMsg(null);
+                                                setPendingBreakGlass({
                                                     actionLabel: "MEETING_STARTED",
-                                                    status: "ONGOING",
+                                                    targetLabel: meeting.title,
+                                                    run: (reason) =>
+                                                        runStatusTransition("ONGOING", reason),
                                                 });
                                             } else {
                                                 void runStatusTransition("ONGOING");
@@ -535,9 +572,12 @@ export function MeetingDetailWorkspace({
                                     disabled={savingTransition}
                                     onClick={() => {
                                         if (isSuperAdmin) {
-                                            setBgTransition({
+                                            setErrorMsg(null);
+                                            setPendingBreakGlass({
                                                 actionLabel: "MEETING_COMPLETED",
-                                                status: "COMPLETED",
+                                                targetLabel: meeting.title,
+                                                run: (reason) =>
+                                                    runStatusTransition("COMPLETED", reason),
                                             });
                                         } else {
                                             void runStatusTransition("COMPLETED");
@@ -570,7 +610,7 @@ export function MeetingDetailWorkspace({
                 </div>
             ) : null}
 
-            {errorMsg ? (
+            {errorMsg && !pendingBreakGlass ? (
                 <div
                     role="alert"
                     aria-live="polite"
@@ -597,13 +637,29 @@ export function MeetingDetailWorkspace({
                             }}
                             className="flex flex-col gap-3"
                         >
-                            <Input
-                                aria-label="Cancellation reason"
-                                required
-                                placeholder="Explain why this officer meeting is being cancelled..."
-                                value={cancelReason}
-                                onChange={(e) => setCancelReason(e.target.value)}
-                            />
+                            <div className="flex flex-col gap-1.5">
+                                <label htmlFor="meeting-cancel-reason" className="text-xs font-medium">
+                                    {isSuperAdmin ? (
+                                        <span className="inline-flex items-center gap-1 text-warning">
+                                            <ShieldAlert
+                                                className="size-3.5"
+                                                strokeWidth={1.75}
+                                                aria-hidden="true"
+                                            />
+                                            Break-Glass Cancellation Reason (min {minCancelLen} chars)
+                                        </span>
+                                    ) : (
+                                        `Cancellation Reason (min ${minCancelLen} chars)`
+                                    )}
+                                </label>
+                                <Input
+                                    id="meeting-cancel-reason"
+                                    required
+                                    placeholder="Explain why this officer meeting is being cancelled..."
+                                    value={cancelReason}
+                                    onChange={(e) => setCancelReason(e.target.value)}
+                                />
+                            </div>
                             <div className="flex flex-wrap gap-2">
                                 <Button
                                     type="submit"
@@ -679,37 +735,8 @@ export function MeetingDetailWorkspace({
                                     disabled={savingMinutes}
                                     placeholder="<p>Summary of decisions and action items...</p>"
                                 />
-                                {isSuperAdmin ? (
-                                    <div className="flex flex-col gap-1.5 rounded-md border border-warning/30 bg-warning/10 p-3">
-                                        <label
-                                            htmlFor="minutes-bg-reason"
-                                            className="flex items-center gap-1.5 text-xs font-medium text-warning"
-                                        >
-                                            <ShieldAlert
-                                                className="size-3.5"
-                                                strokeWidth={1.75}
-                                                aria-hidden="true"
-                                            />
-                                            Super Admin Break-Glass Reason (min 10 chars)
-                                        </label>
-                                        <Input
-                                            id="minutes-bg-reason"
-                                            required
-                                            value={minutesBgReason}
-                                            onChange={(e) => setMinutesBgReason(e.target.value)}
-                                            placeholder="Reason for updating meeting minutes..."
-                                        />
-                                    </div>
-                                ) : null}
                                 <div className="flex flex-wrap gap-2">
-                                    <Button
-                                        type="submit"
-                                        size="sm"
-                                        disabled={
-                                            savingMinutes ||
-                                            (isSuperAdmin && minutesBgReason.trim().length < 10)
-                                        }
-                                    >
+                                    <Button type="submit" size="sm" disabled={savingMinutes}>
                                         {savingMinutes ? "Saving..." : "Save Minutes"}
                                     </Button>
                                     <Button
@@ -786,24 +813,6 @@ export function MeetingDetailWorkspace({
                 </CardHeader>
 
                 <CardContent className="flex flex-col gap-4">
-                    {canManageMutate && isSuperAdmin ? (
-                        <div className="flex flex-col gap-1.5 rounded-md border border-warning/40 bg-warning/10 p-3">
-                            <label
-                                htmlFor="mtg-cp-bg-reason"
-                                className="flex items-center gap-1.5 text-xs font-medium text-warning"
-                            >
-                                <ShieldAlert className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                                Super Admin Break-Glass Reason (min 10 chars for checkpoint mutations)
-                            </label>
-                            <Input
-                                id="mtg-cp-bg-reason"
-                                placeholder="Explain why Super Admin is configuring or toggling this checkpoint..."
-                                value={cpBgReason}
-                                onChange={(e) => setCpBgReason(e.target.value)}
-                            />
-                        </div>
-                    ) : null}
-
                     {canManageMutate && showAddCp ? (
                         <form
                             onSubmit={handleCreateCheckpoint}
@@ -836,13 +845,7 @@ export function MeetingDetailWorkspace({
                                 />
                             </div>
                             <div className="flex items-end gap-2">
-                                <Button
-                                    type="submit"
-                                    size="sm"
-                                    disabled={
-                                        savingCp || (isSuperAdmin && cpBgReason.trim().length < 10)
-                                    }
-                                >
+                                <Button type="submit" size="sm" disabled={savingCp}>
                                     {savingCp ? "Creating..." : "Create"}
                                 </Button>
                                 <Button
@@ -999,7 +1002,18 @@ export function MeetingDetailWorkspace({
                                 }
                             >
                                 <label htmlFor="mtg-ovr-reason" className="text-xs font-medium">
-                                    Audit Reason (min {minOverrideLen} chars)
+                                    {isSuperAdmin ? (
+                                        <span className="inline-flex items-center gap-1 text-warning">
+                                            <ShieldAlert
+                                                className="size-3.5"
+                                                strokeWidth={1.75}
+                                                aria-hidden="true"
+                                            />
+                                            Break-Glass Edit Reason (min {minOverrideLen} chars)
+                                        </span>
+                                    ) : (
+                                        `Audit Reason (min ${minOverrideLen} chars)`
+                                    )}
                                 </label>
                                 <Input
                                     id="mtg-ovr-reason"
@@ -1218,16 +1232,21 @@ export function MeetingDetailWorkspace({
                 }}
             />
 
-            <BreakGlassDialog
-                open={Boolean(bgTransition)}
-                actionLabel={bgTransition?.actionLabel ?? ""}
-                targetLabel={meeting.title}
-                submitting={savingTransition}
-                onCancel={() => setBgTransition(null)}
-                onConfirm={(reason) => {
-                    if (!bgTransition) return;
-                    return runStatusTransition(bgTransition.status, reason);
+            <BreakGlassModal
+                open={Boolean(pendingBreakGlass)}
+                actionLabel={pendingBreakGlass?.actionLabel ?? ""}
+                targetLabel={pendingBreakGlass?.targetLabel ?? ""}
+                submitting={
+                    savingTransition || savingMinutes || savingCp || Boolean(togglingCpId)
+                }
+                error={pendingBreakGlass ? errorMsg : null}
+                onCancel={() => {
+                    if (!(savingTransition || savingMinutes || savingCp || togglingCpId)) {
+                        setErrorMsg(null);
+                        setPendingBreakGlass(null);
+                    }
                 }}
+                onConfirm={(reason) => pendingBreakGlass?.run(reason)}
             />
 
             <DocumentUploadDialog

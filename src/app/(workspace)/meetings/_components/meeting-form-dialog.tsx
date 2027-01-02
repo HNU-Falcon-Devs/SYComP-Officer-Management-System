@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState, type FormEvent } from "react";
-import { AlertCircle, ShieldAlert, X } from "lucide-react";
+import { AlertCircle, X } from "lucide-react";
 import { toast } from "sonner";
 import type { SystemRole } from "@/config/permissions";
 import { ROUTES } from "@/config/routes";
@@ -10,6 +10,7 @@ import {
     manilaDateTimeLocalToIso,
     type MeetingDetailDto,
 } from "@/app/api/meetings/_lib/validation";
+import { BreakGlassModal } from "@/components/ui/break-glass-modal";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { MeetingRichTextEditor } from "./meeting-rich-text-editor";
@@ -52,19 +53,75 @@ function MeetingFormDialogBody({
     );
     const [locationOrLink, setLocationOrLink] = useState(initialMeeting?.locationOrLink ?? "");
     const [agendaHtml, setAgendaHtml] = useState(initialMeeting?.agendaHtml ?? "");
-    const [breakGlassReason, setBreakGlassReason] = useState("");
     const [saving, setSaving] = useState(false);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
+    const [pendingBreakGlass, setPendingBreakGlass] = useState<{
+        actionLabel: "MEETING_CREATED" | "MEETING_UPDATED";
+        payload: {
+            title: string;
+            scheduledStartAt: string;
+            scheduledEndAt: string | null;
+            locationOrLink: string | null;
+            agendaHtml: string | null;
+        };
+    } | null>(null);
 
     useEffect(() => {
         const onKeyDown = (event: KeyboardEvent) => {
-            if (event.key === "Escape" && !saving) {
+            if (event.key === "Escape" && !saving && !pendingBreakGlass) {
                 onClose();
             }
         };
         window.addEventListener("keydown", onKeyDown);
         return () => window.removeEventListener("keydown", onKeyDown);
-    }, [onClose, saving]);
+    }, [onClose, pendingBreakGlass, saving]);
+
+    async function submitMeeting(
+        meetingPayload: {
+            title: string;
+            scheduledStartAt: string;
+            scheduledEndAt: string | null;
+            locationOrLink: string | null;
+            agendaHtml: string | null;
+        },
+        breakGlassReason?: string,
+    ) {
+        setErrorMsg(null);
+        setSaving(true);
+        try {
+            const url = isEdit
+                ? `${ROUTES.api.meetings}/${initialMeeting!.id}`
+                : ROUTES.api.meetings;
+            const method = isEdit ? "PATCH" : "POST";
+
+            const res = await fetch(url, {
+                method,
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    ...meetingPayload,
+                    ...(breakGlassReason
+                        ? { breakGlass: true, reason: breakGlassReason }
+                        : {}),
+                }),
+            });
+
+            const payload = (await res.json()) as {
+                data?: { meeting: MeetingDetailDto };
+                error?: { message?: string };
+            };
+            if (!res.ok || !payload.data?.meeting) {
+                setErrorMsg(payload.error?.message ?? "Failed to save officer meeting.");
+                return;
+            }
+            toast.success(isEdit ? "Officer meeting updated." : "Officer meeting scheduled.");
+            setPendingBreakGlass(null);
+            onSuccess(payload.data.meeting);
+        } catch {
+            setErrorMsg("Network error while saving officer meeting. Please try again.");
+        } finally {
+            setSaving(false);
+        }
+    }
 
     async function handleSubmit(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
@@ -84,55 +141,34 @@ function MeetingFormDialogBody({
             setErrorMsg("Scheduled end time must be on or after start time.");
             return;
         }
-        if (isSuperAdmin && breakGlassReason.trim().length < 10) {
-            setErrorMsg("Super Admin break-glass override requires at least 10 characters.");
+
+        const meetingPayload = {
+            title: title.trim(),
+            scheduledStartAt: startIso,
+            scheduledEndAt: endIso,
+            locationOrLink: locationOrLink.trim() || null,
+            agendaHtml: agendaHtml.trim() || null,
+        };
+
+        if (isSuperAdmin) {
+            setPendingBreakGlass({
+                actionLabel: isEdit ? "MEETING_UPDATED" : "MEETING_CREATED",
+                payload: meetingPayload,
+            });
             return;
         }
 
-        setSaving(true);
-        try {
-            const url = isEdit
-                ? `${ROUTES.api.meetings}/${initialMeeting!.id}`
-                : ROUTES.api.meetings;
-            const method = isEdit ? "PATCH" : "POST";
-
-            const res = await fetch(url, {
-                method,
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    title: title.trim(),
-                    scheduledStartAt: startIso,
-                    scheduledEndAt: endIso,
-                    locationOrLink: locationOrLink.trim() || null,
-                    agendaHtml: agendaHtml.trim() || null,
-                    ...(isSuperAdmin
-                        ? { breakGlass: true, reason: breakGlassReason.trim() }
-                        : {}),
-                }),
-            });
-
-            const payload = (await res.json()) as {
-                data?: { meeting: MeetingDetailDto };
-                error?: { message?: string };
-            };
-            if (!res.ok || !payload.data?.meeting) {
-                setErrorMsg(payload.error?.message ?? "Failed to save officer meeting.");
-                return;
-            }
-            toast.success(isEdit ? "Officer meeting updated." : "Officer meeting scheduled.");
-            onSuccess(payload.data.meeting);
-        } finally {
-            setSaving(false);
-        }
+        await submitMeeting(meetingPayload);
     }
 
     return (
-        <div
-            className="fixed inset-0 z-50 flex items-end justify-center bg-foreground/30 p-0 md:items-center md:p-4"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="meeting-form-title"
-        >
+        <>
+            <div
+                className="fixed inset-0 z-50 flex items-end justify-center bg-foreground/30 p-0 md:items-center md:p-4"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="meeting-form-title"
+            >
             <div
                 className="max-h-[92vh] w-full max-w-2xl overflow-y-auto rounded-t-[14px] border border-border bg-card p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom))] md:rounded-[14px] md:pb-5"
                 style={{ boxShadow: "var(--shadow-overlay-md)" }}
@@ -158,7 +194,7 @@ function MeetingFormDialogBody({
                     </Button>
                 </div>
 
-                {errorMsg ? (
+                {errorMsg && !pendingBreakGlass ? (
                     <div
                         role="alert"
                         aria-live="polite"
@@ -239,38 +275,13 @@ function MeetingFormDialogBody({
                         placeholder="<p>1. Call to Order...</p>"
                     />
 
-                    {isSuperAdmin ? (
-                        <div className="flex flex-col gap-1.5 rounded-md border border-warning/30 bg-warning/10 p-3">
-                            <label
-                                htmlFor="meeting-bg-reason"
-                                className="flex items-center gap-1.5 text-xs font-medium text-warning"
-                            >
-                                <ShieldAlert className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                                Super Admin Break-Glass Reason (min 10 chars)
-                            </label>
-                            <Input
-                                id="meeting-bg-reason"
-                                required
-                                disabled={saving}
-                                value={breakGlassReason}
-                                onChange={(e) => setBreakGlassReason(e.target.value)}
-                                placeholder="Explain why Super Admin is scheduling or modifying this meeting..."
-                            />
-                        </div>
-                    ) : null}
-
                     <div className="flex flex-wrap justify-end gap-2 border-t border-border pt-3">
                         <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>
                             Cancel
                         </Button>
                         <Button
                             type="submit"
-                            disabled={
-                                saving ||
-                                title.trim().length < 2 ||
-                                !startLocal ||
-                                (isSuperAdmin && breakGlassReason.trim().length < 10)
-                            }
+                            disabled={saving || title.trim().length < 2 || !startLocal}
                         >
                             {saving
                                 ? "Saving..."
@@ -282,5 +293,22 @@ function MeetingFormDialogBody({
                 </form>
             </div>
         </div>
+            <BreakGlassModal
+                open={Boolean(pendingBreakGlass)}
+                actionLabel={pendingBreakGlass?.actionLabel ?? ""}
+                targetLabel={title.trim() || initialMeeting?.title || "New Officer Meeting"}
+                submitting={saving}
+                error={pendingBreakGlass ? errorMsg : null}
+                onCancel={() => {
+                    if (!saving) {
+                        setErrorMsg(null);
+                        setPendingBreakGlass(null);
+                    }
+                }}
+                onConfirm={(reason) =>
+                    pendingBreakGlass ? submitMeeting(pendingBreakGlass.payload, reason) : undefined
+                }
+            />
+        </>
     );
 }
