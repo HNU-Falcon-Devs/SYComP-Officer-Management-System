@@ -50,12 +50,12 @@ import {
     StorageModeBadge,
 } from "@/app/(workspace)/documents/_components/document-status-badge";
 import { DocumentUploadDialog } from "@/app/(workspace)/documents/_components/document-upload-dialog";
+import { RichTextEditor, SafeHtmlDisplay } from "@/components/editor/rich-text-editor";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { MeetingFormDialog } from "./meeting-form-dialog";
-import { MeetingRichTextEditor, SafeRichTextDisplay } from "./meeting-rich-text-editor";
 import { MeetingStatusBadge } from "./meeting-status-badge";
 
 interface MeetingDetailWorkspaceProps {
@@ -69,6 +69,7 @@ interface MeetingDetailWorkspaceProps {
     activeTerm: DocumentTermOption | null;
     driveShareMode: "domain" | "unlisted";
     maxUploadSizeBytes: number;
+    initialEditingMinutes?: boolean;
 }
 
 function CheckpointBadge({ status }: { status: CheckpointDto["status"] }) {
@@ -140,6 +141,7 @@ export function MeetingDetailWorkspace({
     activeTerm,
     driveShareMode,
     maxUploadSizeBytes,
+    initialEditingMinutes = false,
 }: MeetingDetailWorkspaceProps) {
     const canManage = userRole === "EXECUTIVE" || userRole === "SUPER_ADMIN";
     const isSuperAdmin = userRole === "SUPER_ADMIN";
@@ -166,7 +168,7 @@ export function MeetingDetailWorkspace({
     } | null>(null);
 
     // Minutes editor
-    const [editingMinutes, setEditingMinutes] = useState(false);
+    const [editingMinutes, setEditingMinutes] = useState(initialEditingMinutes);
     const [minutesDraft, setMinutesDraft] = useState(initialMeeting.minutesHtml ?? "");
     const [savingMinutes, setSavingMinutes] = useState(false);
 
@@ -694,7 +696,7 @@ export function MeetingDetailWorkspace({
                         </CardDescription>
                     </CardHeader>
                     <CardContent>
-                        <SafeRichTextDisplay
+                        <SafeHtmlDisplay
                             html={meeting.agendaHtml}
                             emptyLabel="No agenda has been added to this meeting yet."
                         />
@@ -725,15 +727,15 @@ export function MeetingDetailWorkspace({
                         ) : null}
                     </CardHeader>
                     <CardContent>
-                        {editingMinutes ? (
+                        {canEditMinutes && editingMinutes ? (
                             <form onSubmit={handleSaveMinutes} className="flex flex-col gap-3">
-                                <MeetingRichTextEditor
+                                <RichTextEditor
                                     id="meeting-minutes-editor"
                                     label="Minutes Content"
                                     value={minutesDraft}
                                     onChange={setMinutesDraft}
                                     disabled={savingMinutes}
-                                    placeholder="<p>Summary of decisions and action items...</p>"
+                                    placeholder="Summary of decisions and action items..."
                                 />
                                 <div className="flex flex-wrap gap-2">
                                     <Button type="submit" size="sm" disabled={savingMinutes}>
@@ -751,7 +753,7 @@ export function MeetingDetailWorkspace({
                                 </div>
                             </form>
                         ) : (
-                            <SafeRichTextDisplay
+                            <SafeHtmlDisplay
                                 html={meeting.minutesHtml}
                                 emptyLabel="No Minutes of Meeting have been recorded yet."
                             />

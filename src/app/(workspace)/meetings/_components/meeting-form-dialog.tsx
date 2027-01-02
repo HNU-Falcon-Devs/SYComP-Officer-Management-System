@@ -12,10 +12,10 @@ import {
     type MeetingDetailDto,
     type TermDateWindow,
 } from "@/app/api/meetings/_lib/validation";
+import { RichTextEditor } from "@/components/editor/rich-text-editor";
 import { BreakGlassModal } from "@/components/ui/break-glass-modal";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { MeetingRichTextEditor } from "./meeting-rich-text-editor";
 
 export interface MeetingFormDialogProps {
     open: boolean;
@@ -24,6 +24,20 @@ export interface MeetingFormDialogProps {
     initialMeeting?: MeetingDetailDto | null;
     onClose: () => void;
     onSuccess: (meeting: MeetingDetailDto) => void;
+}
+
+export function shouldCloseMeetingFormOnEscape(params: {
+    key: string;
+    defaultPrevented: boolean;
+    saving: boolean;
+    hasPendingBreakGlass: boolean;
+}): boolean {
+    return (
+        params.key === "Escape" &&
+        !params.defaultPrevented &&
+        !params.saving &&
+        !params.hasPendingBreakGlass
+    );
 }
 
 export function MeetingFormDialog(props: MeetingFormDialogProps) {
@@ -79,7 +93,14 @@ function MeetingFormDialogBody({
 
     useEffect(() => {
         const onKeyDown = (event: KeyboardEvent) => {
-            if (event.key === "Escape" && !saving && !pendingBreakGlass) {
+            if (
+                shouldCloseMeetingFormOnEscape({
+                    key: event.key,
+                    defaultPrevented: event.defaultPrevented,
+                    saving,
+                    hasPendingBreakGlass: Boolean(pendingBreakGlass),
+                })
+            ) {
                 onClose();
             }
         };
@@ -319,13 +340,13 @@ function MeetingFormDialogBody({
                         />
                     </div>
 
-                    <MeetingRichTextEditor
+                    <RichTextEditor
                         id="meeting-agenda-editor"
                         label="Meeting Agenda (Optional)"
                         value={agendaHtml}
                         onChange={setAgendaHtml}
                         disabled={saving}
-                        placeholder="<p>1. Call to Order...</p>"
+                        placeholder="Outline meeting agenda items and discussion topics..."
                     />
 
                     <div className="flex flex-wrap justify-end gap-2 border-t border-border pt-3">

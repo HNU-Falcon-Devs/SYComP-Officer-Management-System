@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { MeetingDetailDto } from "@/app/api/meetings/_lib/validation";
-import { MeetingFormDialog } from "./meeting-form-dialog";
+import { MeetingFormDialog, shouldCloseMeetingFormOnEscape } from "./meeting-form-dialog";
 
 const TERM_WINDOW = {
     code: "AY2026-2027-S1",
@@ -81,5 +81,171 @@ describe("MeetingFormDialog term-window warning", () => {
         expect(html).toContain("2026-08-01");
         expect(html).toContain("2026-12-31");
         expect(html).not.toContain("Outside active term window:");
+    });
+});
+
+describe("MeetingFormDialog rich-text editor integration", () => {
+    it("renders the shared RichTextEditor with accessible label binding, disabled SSR toolbar, and zero emojis", () => {
+        const html = renderToStaticMarkup(
+            <MeetingFormDialog
+                open={true}
+                userRole="EXECUTIVE"
+                termWindow={TERM_WINDOW}
+                initialMeeting={makeMeeting(
+                    "2026-10-18T01:00:00.000Z",
+                    "2026-10-18T03:00:00.000Z",
+                )}
+                onClose={() => undefined}
+                onSuccess={() => undefined}
+            />,
+        );
+
+        expect(html).toContain('for="meeting-agenda-editor"');
+        expect(html).toContain('id="meeting-agenda-editor"');
+        expect(html).toContain('aria-labelledby="meeting-agenda-editor-label"');
+        expect(html).toContain('role="toolbar"');
+        expect(html).toContain('aria-label="Meeting Agenda (Optional) formatting"');
+        expect(html).toContain(
+            "Rich-text content is sanitized server-side against the SYComP allowlist before storage.",
+        );
+        expect(html).not.toContain("<textarea");
+        expect(html).not.toContain(">Write</span>");
+        expect(html).not.toContain(">Preview</span>");
+        expect(html).not.toMatch(/\p{Extended_Pictographic}/u);
+
+        for (const label of ["Underline text", "Undo edit", "Redo edit"]) {
+            const match = html.match(new RegExp(`<button\\b[^>]*aria-label="${label}"[^>]*>`));
+            expect(match?.[0]).toBeDefined();
+            expect(match?.[0]).toMatch(/\sdisabled(?:=|[\s>])/);
+        }
+    });
+
+    it("uses a plain-text placeholder when empty and omits it when agendaHtml is populated", () => {
+        const emptyHtml = renderToStaticMarkup(
+            <MeetingFormDialog
+                open={true}
+                userRole="EXECUTIVE"
+                termWindow={TERM_WINDOW}
+                initialMeeting={makeMeeting(
+                    "2026-10-18T01:00:00.000Z",
+                    "2026-10-18T03:00:00.000Z",
+                )}
+                onClose={() => undefined}
+                onSuccess={() => undefined}
+            />,
+        );
+
+        expect(emptyHtml).toMatch(
+            /<div\b[^>]*id="meeting-agenda-editor"[^>]*>Outline meeting agenda items and discussion topics\.\.\.<\/div>/,
+        );
+        expect(emptyHtml).not.toContain("&lt;p&gt;");
+
+        const populatedHtml = renderToStaticMarkup(
+            <MeetingFormDialog
+                open={true}
+                userRole="EXECUTIVE"
+                termWindow={TERM_WINDOW}
+                initialMeeting={{
+                    ...makeMeeting("2026-10-18T01:00:00.000Z", "2026-10-18T03:00:00.000Z"),
+                    agendaHtml: "<p>1. Call to Order</p>",
+                }}
+                onClose={() => undefined}
+                onSuccess={() => undefined}
+            />,
+        );
+
+        expect(populatedHtml).not.toContain("Outline meeting agenda items and discussion topics...");
+    });
+
+    it("returns empty markup when closed and uses BreakGlassModal flow for SUPER_ADMIN", () => {
+        const closedHtml = renderToStaticMarkup(
+            <MeetingFormDialog
+                open={false}
+                userRole="EXECUTIVE"
+                termWindow={TERM_WINDOW}
+                onClose={() => undefined}
+                onSuccess={() => undefined}
+            />,
+        );
+        expect(closedHtml).toBe("");
+
+        const editHtml = renderToStaticMarkup(
+            <MeetingFormDialog
+                open={true}
+                userRole="SUPER_ADMIN"
+                termWindow={TERM_WINDOW}
+                initialMeeting={makeMeeting(
+                    "2026-10-18T01:00:00.000Z",
+                    "2026-10-18T03:00:00.000Z",
+                )}
+                onClose={() => undefined}
+                onSuccess={() => undefined}
+            />,
+        );
+        expect(editHtml).not.toContain('id="meeting-bg-reason"');
+        const saveTag = editHtml.match(
+            /<button\b[^>]*type="submit"[^>]*>Save Changes<\/button>/,
+        )?.[0];
+        expect(saveTag).toBeDefined();
+        expect(saveTag).not.toMatch(/\sdisabled(?:=|[\s>])/);
+        expect(editHtml).not.toMatch(/\p{Extended_Pictographic}/u);
+
+        const emptyCreateHtml = renderToStaticMarkup(
+            <MeetingFormDialog
+                open={true}
+                userRole="SUPER_ADMIN"
+                termWindow={TERM_WINDOW}
+                onClose={() => undefined}
+                onSuccess={() => undefined}
+            />,
+        );
+        const scheduleTag = emptyCreateHtml.match(
+            /<button\b[^>]*type="submit"[^>]*>Schedule Meeting<\/button>/,
+        )?.[0];
+        expect(scheduleTag).toBeDefined();
+        expect(scheduleTag).toMatch(/\sdisabled(?:=|[\s>])/);
+    });
+
+    it("guards Escape closing against defaultPrevented, BreakGlassModal, and saving states", () => {
+        expect(
+            shouldCloseMeetingFormOnEscape({
+                key: "Escape",
+                defaultPrevented: true,
+                saving: false,
+                hasPendingBreakGlass: false,
+            }),
+        ).toBe(false);
+        expect(
+            shouldCloseMeetingFormOnEscape({
+                key: "Escape",
+                defaultPrevented: false,
+                saving: false,
+                hasPendingBreakGlass: true,
+            }),
+        ).toBe(false);
+        expect(
+            shouldCloseMeetingFormOnEscape({
+                key: "Escape",
+                defaultPrevented: false,
+                saving: true,
+                hasPendingBreakGlass: false,
+            }),
+        ).toBe(false);
+        expect(
+            shouldCloseMeetingFormOnEscape({
+                key: "Enter",
+                defaultPrevented: false,
+                saving: false,
+                hasPendingBreakGlass: false,
+            }),
+        ).toBe(false);
+        expect(
+            shouldCloseMeetingFormOnEscape({
+                key: "Escape",
+                defaultPrevented: false,
+                saving: false,
+                hasPendingBreakGlass: false,
+            }),
+        ).toBe(true);
     });
 });
