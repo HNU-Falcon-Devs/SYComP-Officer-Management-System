@@ -4,6 +4,7 @@ import { useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import {
     AlertCircle,
+    AlertTriangle,
     Archive,
     CalendarPlus,
     CheckCircle2,
@@ -16,6 +17,7 @@ import {
 import { toast } from "sonner";
 import type { SystemRole } from "@/config/permissions";
 import { ROUTES } from "@/config/routes";
+import { isActiveTermPastEndDate } from "@/lib/admin/audit-logs";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -54,6 +56,7 @@ export interface ActiveUserOption {
 
 interface TermsManagerProps {
     isSuperAdmin: boolean;
+    todayManilaDate: string;
     initialTerms: TermDto[];
     initialSelectedTermId: string | null;
     initialAppointments: AppointmentDto[];
@@ -87,6 +90,7 @@ function TermStatusBadge({ status }: { status: TermDto["status"] }) {
 
 export function TermsManager({
     isSuperAdmin,
+    todayManilaDate,
     initialTerms,
     initialSelectedTermId,
     initialAppointments,
@@ -115,6 +119,8 @@ export function TermsManager({
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
     const selectedTerm = terms.find((t) => t.id === selectedTermId) ?? null;
+    const activeTerm = terms.find((t) => t.status === "ACTIVE") ?? null;
+    const activeTermPastEnd = isActiveTermPastEndDate(activeTerm, todayManilaDate);
 
     async function refreshTermsAndAppointments(termId: string | null) {
         const termsRes = await fetch(ROUTES.api.adminTerms);
@@ -289,6 +295,33 @@ export function TermsManager({
                 </div>
             ) : null}
 
+            {activeTerm && activeTermPastEnd ? (
+                <div
+                    role="status"
+                    aria-live="polite"
+                    className="flex items-start gap-2.5 rounded-lg border border-warning/40 bg-warning/10 p-3.5 text-sm text-foreground"
+                >
+                    <AlertTriangle
+                        className="mt-0.5 size-4 shrink-0 text-warning"
+                        strokeWidth={1.75}
+                        aria-hidden="true"
+                    />
+                    <div className="flex flex-col gap-0.5">
+                        <p className="font-medium text-warning">
+                            Active term has passed its end date
+                        </p>
+                        <p className="text-xs leading-relaxed text-foreground">
+                            <span className="font-mono font-medium">{activeTerm.code}</span> (
+                            {activeTerm.name}) ended on{" "}
+                            <span className="font-mono">{activeTerm.endDate}</span>.{" "}
+                            {isSuperAdmin
+                                ? "Create and activate the next academic term when ready to roll over, or close this term."
+                                : "Contact a Super Admin when ready to roll over to the next academic term."}
+                        </p>
+                    </div>
+                </div>
+            ) : null}
+
             <div className="grid gap-6 lg:grid-cols-3">
                 <Card className={isSuperAdmin ? "lg:col-span-2" : "lg:col-span-3"}>
                     <CardHeader>
@@ -335,7 +368,15 @@ export function TermsManager({
                                                     </p>
                                                 </td>
                                                 <td className="px-4 py-3">
-                                                    <TermStatusBadge status={term.status} />
+                                                    <div className="flex flex-wrap items-center gap-1.5">
+                                                        <TermStatusBadge status={term.status} />
+                                                        {term.status === "ACTIVE" &&
+                                                        activeTermPastEnd ? (
+                                                            <Badge variant="warning">
+                                                                Past end date
+                                                            </Badge>
+                                                        ) : null}
+                                                    </div>
                                                 </td>
                                                 <td className="px-4 py-3 font-mono text-xs">
                                                     {term.appointmentCount}

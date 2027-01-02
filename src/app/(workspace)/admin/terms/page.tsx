@@ -1,6 +1,7 @@
 import { count, desc, eq } from "drizzle-orm";
 import { academicTerms, officerAppointments, users } from "@/db/schema";
 import { getDb } from "@/db";
+import { getManilaCalendarDate } from "@/lib/admin/audit-logs";
 import { requireServerAuth } from "@/lib/auth/server";
 import { TermsManager, type AppointmentDto, type TermDto } from "@/components/admin/terms-manager";
 
@@ -77,6 +78,8 @@ export default async function AdminTermsPage() {
         }));
     }
 
+    const todayManilaDate = getManilaCalendarDate();
+
     return (
         <div className="flex flex-col gap-6">
             <div>
@@ -89,6 +92,7 @@ export default async function AdminTermsPage() {
             </div>
             <TermsManager
                 isSuperAdmin={actor.systemRole === "SUPER_ADMIN"}
+                todayManilaDate={todayManilaDate}
                 initialTerms={initialTerms}
                 initialSelectedTermId={selectedTerm?.id ?? null}
                 initialAppointments={initialAppointments}

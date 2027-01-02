@@ -1,14 +1,16 @@
 "use client";
 
 import { useEffect, useState, type FormEvent } from "react";
-import { AlertCircle, ShieldAlert, X } from "lucide-react";
+import { AlertCircle, AlertTriangle, ShieldAlert, X } from "lucide-react";
 import { toast } from "sonner";
 import type { SystemRole } from "@/config/permissions";
 import { ROUTES } from "@/config/routes";
 import {
+    evaluateMeetingTermWindow,
     isoToManilaDateTimeLocal,
     manilaDateTimeLocalToIso,
     type MeetingDetailDto,
+    type TermDateWindow,
 } from "@/app/api/meetings/_lib/validation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -17,6 +19,7 @@ import { MeetingRichTextEditor } from "./meeting-rich-text-editor";
 export interface MeetingFormDialogProps {
     open: boolean;
     userRole: SystemRole;
+    termWindow?: TermDateWindow | null;
     initialMeeting?: MeetingDetailDto | null;
     onClose: () => void;
     onSuccess: (meeting: MeetingDetailDto) => void;
@@ -36,6 +39,7 @@ export function MeetingFormDialog(props: MeetingFormDialogProps) {
 
 function MeetingFormDialogBody({
     userRole,
+    termWindow = null,
     initialMeeting = null,
     onClose,
     onSuccess,
@@ -55,6 +59,13 @@ function MeetingFormDialogBody({
     const [breakGlassReason, setBreakGlassReason] = useState("");
     const [saving, setSaving] = useState(false);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
+    const windowCheck = evaluateMeetingTermWindow(termWindow, { startLocal, endLocal });
+    const outsideLabel =
+        windowCheck.startOutside && windowCheck.endOutside
+            ? "Scheduled start and end dates fall"
+            : windowCheck.startOutside
+              ? "Scheduled start date falls"
+              : "Scheduled end date falls";
 
     useEffect(() => {
         const onKeyDown = (event: KeyboardEvent) => {
@@ -144,6 +155,24 @@ function MeetingFormDialogBody({
                         </h2>
                         <p className="mt-0.5 text-xs text-muted-foreground">
                             All meeting times are entered in Asia/Manila (PHT) and stored in UTC.
+                            {termWindow ? (
+                                <>
+                                    {" "}
+                                    Term{" "}
+                                    <span className="font-mono text-foreground">
+                                        {termWindow.code}
+                                    </span>{" "}
+                                    window:{" "}
+                                    <span className="font-mono text-foreground">
+                                        {termWindow.startDate}
+                                    </span>{" "}
+                                    to{" "}
+                                    <span className="font-mono text-foreground">
+                                        {termWindow.endDate}
+                                    </span>{" "}
+                                    (PHT).
+                                </>
+                            ) : null}
                         </p>
                     </div>
                     <Button
@@ -215,6 +244,30 @@ function MeetingFormDialogBody({
                             />
                         </div>
                     </div>
+
+                    {termWindow && windowCheck.outside ? (
+                        <div
+                            role="status"
+                            aria-live="polite"
+                            className="flex items-start gap-2.5 rounded-lg border border-warning/40 bg-warning/10 p-3 text-xs text-foreground"
+                        >
+                            <AlertTriangle
+                                className="mt-0.5 size-4 shrink-0 text-warning"
+                                strokeWidth={1.75}
+                                aria-hidden="true"
+                            />
+                            <p className="leading-relaxed">
+                                <span className="font-medium text-warning">
+                                    Outside active term window:
+                                </span>{" "}
+                                {outsideLabel} outside{" "}
+                                <span className="font-mono font-medium">{termWindow.code}</span> (
+                                <span className="font-mono">{termWindow.startDate}</span> to{" "}
+                                <span className="font-mono">{termWindow.endDate}</span>). You can
+                                still save this meeting during rollover grace periods.
+                            </p>
+                        </div>
+                    ) : null}
 
                     <div className="flex flex-col gap-1.5">
                         <label htmlFor="meeting-location-input" className="text-xs font-medium">

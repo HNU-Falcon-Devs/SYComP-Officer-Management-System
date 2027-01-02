@@ -2,9 +2,11 @@ import { and, desc, eq } from "drizzle-orm";
 import { getDb } from "@/db";
 import { auditLogs, users } from "@/db/schema";
 import {
+    AUDIT_LOG_CSV_HEADERS,
     AUDIT_LOG_EXPORT_LIMIT,
     auditLogsFilterSchema,
     buildAuditLogConditions,
+    formatAuditLogCsvRow,
     parseAuditSearchParams,
     toAuditLogDto,
 } from "@/lib/admin/audit-logs";
@@ -53,39 +55,10 @@ export async function GET(request: Request) {
         const truncated = rows.length > AUDIT_LOG_EXPORT_LIMIT;
         const exportRows = truncated ? rows.slice(0, AUDIT_LOG_EXPORT_LIMIT) : rows;
 
-        const lines: string[] = [
-            formatCsvRow([
-                "Timestamp (UTC)",
-                "Action",
-                "Entity Type",
-                "Entity ID",
-                "Actor ID",
-                "Actor Name",
-                "Break-Glass",
-                "Reason",
-                "IP Address",
-                "Before State (Redacted)",
-                "After State (Redacted)",
-            ]),
-        ];
+        const lines: string[] = [formatCsvRow(AUDIT_LOG_CSV_HEADERS)];
 
         for (const row of exportRows) {
-            const dto = toAuditLogDto(row);
-            lines.push(
-                formatCsvRow([
-                    dto.createdAt,
-                    dto.action,
-                    dto.entityType,
-                    dto.entityId,
-                    dto.actor?.studentIdNumber ?? "SYSTEM",
-                    dto.actor?.fullName ?? "System",
-                    dto.isBreakGlass ? "YES" : "NO",
-                    dto.reason ?? "",
-                    dto.ipAddress ?? "",
-                    dto.beforeState ? JSON.stringify(dto.beforeState) : "",
-                    dto.afterState ? JSON.stringify(dto.afterState) : "",
-                ]),
-            );
+            lines.push(formatAuditLogCsvRow(toAuditLogDto(row)));
         }
 
         return new Response(`${lines.join("\r\n")}\r\n`, {
