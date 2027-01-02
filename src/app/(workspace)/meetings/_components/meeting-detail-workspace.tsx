@@ -1224,6 +1224,7 @@ export function MeetingDetailWorkspace({
             <MeetingFormDialog
                 open={editOpen}
                 userRole={userRole}
+                termWindow={meeting.academicTerm}
                 initialMeeting={meeting}
                 onClose={() => setEditOpen(false)}
                 onSuccess={(updated) => {

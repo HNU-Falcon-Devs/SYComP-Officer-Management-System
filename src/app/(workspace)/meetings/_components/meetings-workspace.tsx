@@ -408,6 +408,7 @@ export function MeetingsWorkspace({
             <MeetingFormDialog
                 open={createOpen}
                 userRole={userRole}
+                termWindow={activeTerm}
                 onClose={() => setCreateOpen(false)}
                 onSuccess={(created) => {
                     setCreateOpen(false);

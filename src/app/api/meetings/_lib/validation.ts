@@ -194,10 +194,52 @@ export interface MeetingActorSummary {
     fullName: string;
 }
 
+export interface TermDateWindow {
+    code: string;
+    startDate: string;
+    endDate: string;
+}
+
+export function evaluateMeetingTermWindow(
+    termWindow: TermDateWindow | null | undefined,
+    input: { startLocal: string; endLocal?: string },
+): { outside: boolean; startOutside: boolean; endOutside: boolean } {
+    if (
+        !termWindow ||
+        !isValidCalendarDate(termWindow.startDate) ||
+        !isValidCalendarDate(termWindow.endDate)
+    ) {
+        return { outside: false, startOutside: false, endOutside: false };
+    }
+
+    const extractDate = (value: string | undefined): string | null => {
+        if (!value) return null;
+        const candidate = value.trim().slice(0, 10);
+        return isValidCalendarDate(candidate) ? candidate : null;
+    };
+
+    const startDate = extractDate(input.startLocal);
+    const endDate = extractDate(input.endLocal);
+    const startOutside = Boolean(
+        startDate && (startDate < termWindow.startDate || startDate > termWindow.endDate),
+    );
+    const endOutside = Boolean(
+        endDate && (endDate < termWindow.startDate || endDate > termWindow.endDate),
+    );
+
+    return {
+        outside: startOutside || endOutside,
+        startOutside,
+        endOutside,
+    };
+}
+
 export interface MeetingTermOption {
     id: string;
     code: string;
     name: string;
+    startDate: string;
+    endDate: string;
     status: "DRAFT" | "ACTIVE" | "CLOSED";
 }
 

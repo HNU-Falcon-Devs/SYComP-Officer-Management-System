@@ -3,10 +3,26 @@ import { z } from "zod";
 import type { SystemRole } from "@/config/permissions";
 import { auditLogs, users } from "@/db/schema";
 import { redactAuditState } from "@/lib/audit";
+import { formatCsvRow } from "@/lib/security/csv-safe";
 
 export const AUDIT_LOG_DEFAULT_LIMIT = 25;
 export const AUDIT_LOG_MAX_LIMIT = 100;
 export const AUDIT_LOG_EXPORT_LIMIT = 2000;
+
+export const AUDIT_LOG_CSV_HEADERS = [
+    "Timestamp (PHT)",
+    "Timestamp (UTC)",
+    "Action",
+    "Entity Type",
+    "Entity ID",
+    "Actor ID",
+    "Actor Name",
+    "Break-Glass",
+    "Reason",
+    "IP Address",
+    "Before State (Redacted)",
+    "After State (Redacted)",
+] as const;
 
 const CALENDAR_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -60,6 +76,23 @@ export function formatManilaTimestamp(isoOrDate: string | Date): string {
     );
     const hour = parts.hour === "24" ? "00" : parts.hour;
     return `${parts.year}-${parts.month}-${parts.day} ${hour}:${parts.minute}:${parts.second} PHT`;
+}
+
+export function getManilaCalendarDate(date: Date = new Date()): string {
+    return formatManilaTimestamp(date).slice(0, 10);
+}
+
+export function isActiveTermPastEndDate(
+    term: { status: string; endDate: string } | null | undefined,
+    todayManilaDate: string,
+): boolean {
+    return Boolean(
+        term &&
+            term.status === "ACTIVE" &&
+            isValidCalendarDate(todayManilaDate) &&
+            isValidCalendarDate(term.endDate) &&
+            todayManilaDate > term.endDate,
+    );
 }
 
 const auditLogsFilterShape = {
@@ -248,6 +281,23 @@ export function toAuditLogDto(row: RawAuditLogJoinRow): AuditLogDto {
         beforeState,
         afterState,
     };
+}
+
+export function formatAuditLogCsvRow(dto: AuditLogDto): string {
+    return formatCsvRow([
+        formatManilaTimestamp(dto.createdAt),
+        dto.createdAt,
+        dto.action,
+        dto.entityType,
+        dto.entityId,
+        dto.actor?.studentIdNumber ?? "SYSTEM",
+        dto.actor?.fullName ?? "System",
+        dto.isBreakGlass ? "YES" : "NO",
+        dto.reason ?? "",
+        dto.ipAddress ?? "",
+        dto.beforeState ? JSON.stringify(dto.beforeState) : "",
+        dto.afterState ? JSON.stringify(dto.afterState) : "",
+    ]);
 }
 
 export interface StateDiffEntry {

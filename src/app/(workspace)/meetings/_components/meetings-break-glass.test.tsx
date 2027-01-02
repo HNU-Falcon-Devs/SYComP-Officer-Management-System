@@ -19,6 +19,8 @@ const ACTIVE_TERM: MeetingTermOption = {
     id: "term-1",
     code: "AY2026-2027-S1",
     name: "AY 2026-2027 - 1st Sem",
+    startDate: "2026-08-01",
+    endDate: "2026-12-31",
     status: "ACTIVE",
 };
 
