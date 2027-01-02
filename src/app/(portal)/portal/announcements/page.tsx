@@ -4,7 +4,7 @@ import { getDb } from "@/db";
 import { announcements } from "@/db/schema";
 import { requireServerAuth } from "@/lib/auth/server";
 import { sanitizeRichText } from "@/lib/security/sanitize";
-import { SafeHtmlDisplay } from "@/components/editor/rich-text-editor";
+import { SafeHtmlDisplay } from "@/components/editor/safe-html-display";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 

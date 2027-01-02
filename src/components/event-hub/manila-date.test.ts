@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
     buildManilaMonthGrid,
+    evaluateEventTermWindow,
     formatCalendarMonthLabel,
     getManilaDayKey,
     getManilaMonthDateBounds,
@@ -77,5 +78,90 @@ describe("Manila date and calendar helpers", () => {
         expect(toManilaDateTimeLocal(undefined)).toBe("");
         expect(toManilaDateTimeLocal("")).toBe("");
         expect(toManilaDateTimeLocal("not-a-date")).toBe("");
+    });
+
+    it("evaluates proposed event dates against inclusive active term windows", () => {
+        const window = {
+            code: "AY2026-2027-S1",
+            startDate: "2026-08-01",
+            endDate: "2026-12-31",
+        };
+
+        expect(
+            evaluateEventTermWindow(window, {
+                startAt: "2026-08-01T00:00",
+                endAt: "2026-12-31T23:59",
+            }),
+        ).toEqual({ outside: false, startOutside: false, endOutside: false });
+
+        expect(
+            evaluateEventTermWindow(window, {
+                startAt: "2026-07-31T23:59",
+                endAt: "2026-08-02T17:00",
+            }),
+        ).toEqual({ outside: true, startOutside: true, endOutside: false });
+
+        expect(
+            evaluateEventTermWindow(window, {
+                startAt: "2026-12-31T08:00",
+                endAt: "2027-01-01T12:00",
+            }),
+        ).toEqual({ outside: true, startOutside: false, endOutside: true });
+
+        expect(
+            evaluateEventTermWindow(window, {
+                startAt: "2027-01-10T08:00",
+                endAt: "2027-01-10T17:00",
+            }),
+        ).toEqual({ outside: true, startOutside: true, endOutside: true });
+
+        expect(evaluateEventTermWindow(window, { startAt: "2026-10-15T08:00", endAt: "" })).toEqual(
+            { outside: false, startOutside: false, endOutside: false },
+        );
+        expect(
+            evaluateEventTermWindow(window, { startAt: "2026-02-31T08:00", endAt: "invalid" }),
+        ).toEqual({ outside: false, startOutside: false, endOutside: false });
+        expect(
+            evaluateEventTermWindow(null, {
+                startAt: "2027-01-10T08:00",
+                endAt: "2027-01-10T17:00",
+            }),
+        ).toEqual({ outside: false, startOutside: false, endOutside: false });
+    });
+
+    it("resolves UTC and offset ISO timestamps in Asia/Manila for term window checks", () => {
+        const window = {
+            code: "AY2026-2027-S1",
+            startDate: "2026-08-01",
+            endDate: "2026-12-31",
+        };
+
+        expect(
+            evaluateEventTermWindow(window, {
+                startAt: "2026-07-31T16:00:00.000Z", // 2026-08-01 00:00 PHT
+                endAt: "2026-12-31T15:59:59.999Z", // 2026-12-31 23:59:59.999 PHT
+            }),
+        ).toEqual({ outside: false, startOutside: false, endOutside: false });
+
+        expect(
+            evaluateEventTermWindow(window, {
+                startAt: "2026-07-31T15:59:59.999Z", // 2026-07-31 23:59:59.999 PHT
+                endAt: "2026-12-31T16:00:00.000Z", // 2027-01-01 00:00 PHT
+            }),
+        ).toEqual({ outside: true, startOutside: true, endOutside: true });
+
+        expect(
+            evaluateEventTermWindow(window, {
+                startAt: "2026-08-01T00:00:00+09:00", // 2026-07-31 23:00 PHT
+                endAt: "2026-08-01T00:00:00+08:00", // 2026-08-01 00:00 PHT
+            }),
+        ).toEqual({ outside: true, startOutside: true, endOutside: false });
+
+        expect(
+            evaluateEventTermWindow(window, {
+                startAt: "2026-02-31T16:00:00.000Z",
+                endAt: "2026-08-01T99:99:99Z",
+            }),
+        ).toEqual({ outside: false, startOutside: false, endOutside: false });
     });
 });
