@@ -36,15 +36,6 @@ function decodeEntities(text: string): string {
         .replace(/&amp;/gi, "&");
 }
 
-function escapeHtmlAttribute(value: string): string {
-    return value
-        .replace(/&/g, "&amp;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#39;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;");
-}
-
 export function parseSafeHref(raw: string): string | null {
     const trimmed = raw.trim();
     if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
@@ -60,12 +51,6 @@ export function parseSafeHref(raw: string): string | null {
         return null;
     }
     return null;
-}
-
-export function serializeSafeLinkOpenTag(rawHref: string): string | null {
-    const safeHref = parseSafeHref(rawHref);
-    if (!safeHref) return null;
-    return `<a href="${escapeHtmlAttribute(safeHref)}">`;
 }
 
 export function extractSafeHref(attrString: string): string | null {

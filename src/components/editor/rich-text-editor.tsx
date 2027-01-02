@@ -1,6 +1,13 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import {
+    useEffect,
+    useMemo,
+    useRef,
+    useState,
+    type KeyboardEvent,
+    type RefObject,
+} from "react";
 import { Placeholder } from "@tiptap/extensions/placeholder";
 import { EditorContent, useEditor, useEditorState } from "@tiptap/react";
 import { StarterKit } from "@tiptap/starter-kit";
@@ -18,14 +25,11 @@ import {
     Undo2,
     Unlink,
 } from "lucide-react";
-import {
-    extractSafeHref,
-    parseSafeHref,
-    SafeHtmlDisplay,
-    serializeSafeLinkOpenTag,
-} from "./safe-html-display";
+import { extractSafeHref, parseSafeHref, SafeHtmlDisplay } from "./safe-html-display";
 
-export { extractSafeHref, parseSafeHref, SafeHtmlDisplay, serializeSafeLinkOpenTag };
+export { extractSafeHref, parseSafeHref, SafeHtmlDisplay };
+
+export const LINK_URL_VALIDATION_ERROR = "Enter a valid https:// or mailto: URL.";
 
 export interface RichTextEditorProps {
     id: string;
@@ -96,6 +100,97 @@ export function buildRichTextExtensions(placeholder: string) {
         }),
         Placeholder.configure({ placeholder }),
     ];
+}
+
+export interface RichTextLinkBarProps {
+    inputId: string;
+    errorId: string;
+    inputRef?: RefObject<HTMLInputElement | null>;
+    value: string;
+    error: string | null;
+    hasActiveLink: boolean;
+    onChange: (value: string) => void;
+    onApply: () => void;
+    onRemove: () => void;
+    onCancel: () => void;
+}
+
+export function RichTextLinkBar({
+    inputId,
+    errorId,
+    inputRef,
+    value,
+    error,
+    hasActiveLink,
+    onChange,
+    onApply,
+    onRemove,
+    onCancel,
+}: RichTextLinkBarProps) {
+    function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+        if (event.key === "Enter") {
+            event.preventDefault();
+            onApply();
+        } else if (event.key === "Escape") {
+            event.preventDefault();
+            onCancel();
+        }
+    }
+
+    return (
+        <div className="flex flex-col gap-2 border-b border-border bg-muted/40 px-3 py-2">
+            <div className="flex flex-wrap items-center gap-2">
+                <label htmlFor={inputId} className="sr-only">
+                    Link URL
+                </label>
+                <input
+                    ref={inputRef}
+                    id={inputId}
+                    type="text"
+                    inputMode="url"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    value={value}
+                    onChange={(e) => onChange(e.target.value)}
+                    onKeyDown={handleKeyDown}
+                    placeholder="https://hnu.edu.ph or mailto:sycomp@hnu.edu.ph"
+                    aria-invalid={error ? true : undefined}
+                    aria-describedby={error ? errorId : undefined}
+                    className="min-h-11 min-w-0 flex-1 rounded-md border border-border bg-card px-2.5 text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-2 focus-visible:outline-brand-accent sm:min-h-8"
+                />
+                <button
+                    type="button"
+                    onClick={onApply}
+                    className="inline-flex min-h-11 items-center rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground hover:opacity-90 sm:min-h-8"
+                >
+                    Apply
+                </button>
+                {hasActiveLink ? (
+                    <button
+                        type="button"
+                        onClick={onRemove}
+                        className="inline-flex min-h-11 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-destructive hover:bg-muted sm:min-h-8"
+                    >
+                        <Unlink className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                        <span>Remove</span>
+                    </button>
+                ) : null}
+                <button
+                    type="button"
+                    onClick={onCancel}
+                    className="inline-flex min-h-11 items-center rounded-md px-2.5 text-xs font-medium text-muted-foreground hover:bg-card hover:text-foreground sm:min-h-8"
+                >
+                    Cancel
+                </button>
+            </div>
+            {error ? (
+                <p id={errorId} role="alert" className="text-xs font-medium text-destructive">
+                    {error}
+                </p>
+            ) : null}
+        </div>
+    );
 }
 
 export function RichTextEditor({
@@ -220,7 +315,7 @@ export function RichTextEditor({
         if (!editor || disabled) return;
         const safeHref = parseSafeHref(linkUrl);
         if (!safeHref) {
-            setLinkError("Enter a valid https:// or mailto: URL.");
+            setLinkError(LINK_URL_VALIDATION_ERROR);
             return;
         }
         if (!editor.state.selection.empty || editor.isActive("link")) {
@@ -245,16 +340,6 @@ export function RichTextEditor({
         editor.chain().focus().extendMarkRange("link").unsetLink().run();
         setLinkBarOpen(false);
         setLinkError(null);
-    }
-
-    function handleLinkInputKeyDown(event: KeyboardEvent<HTMLInputElement>) {
-        if (event.key === "Enter") {
-            event.preventDefault();
-            applyLink();
-        } else if (event.key === "Escape") {
-            event.preventDefault();
-            closeLinkBar();
-        }
     }
 
     function toolbarBtnClass(isActive: boolean) {
@@ -424,65 +509,21 @@ export function RichTextEditor({
                 </div>
 
                 {showLinkBar ? (
-                    <div className="flex flex-col gap-2 border-b border-border bg-muted/40 px-3 py-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                            <label htmlFor={linkInputId} className="sr-only">
-                                Link URL
-                            </label>
-                            <input
-                                ref={linkInputRef}
-                                id={linkInputId}
-                                type="url"
-                                value={linkUrl}
-                                onChange={(e) => {
-                                    setLinkUrl(e.target.value);
-                                    if (linkError) setLinkError(null);
-                                }}
-                                onKeyDown={handleLinkInputKeyDown}
-                                placeholder="https://hnu.edu.ph or mailto:sycomp@hnu.edu.ph"
-                                aria-invalid={linkError ? true : undefined}
-                                aria-describedby={linkError ? linkErrorId : undefined}
-                                className="min-h-11 min-w-0 flex-1 rounded-md border border-border bg-card px-2.5 text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-2 focus-visible:outline-brand-accent sm:min-h-8"
-                            />
-                            <button
-                                type="button"
-                                onClick={applyLink}
-                                className="inline-flex min-h-11 items-center rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground hover:opacity-90 sm:min-h-8"
-                            >
-                                Apply
-                            </button>
-                            {active.link ? (
-                                <button
-                                    type="button"
-                                    onClick={removeLink}
-                                    className="inline-flex min-h-11 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-destructive hover:bg-muted sm:min-h-8"
-                                >
-                                    <Unlink
-                                        className="size-3.5"
-                                        strokeWidth={1.75}
-                                        aria-hidden="true"
-                                    />
-                                    <span>Remove</span>
-                                </button>
-                            ) : null}
-                            <button
-                                type="button"
-                                onClick={closeLinkBar}
-                                className="inline-flex min-h-11 items-center rounded-md px-2.5 text-xs font-medium text-muted-foreground hover:bg-card hover:text-foreground sm:min-h-8"
-                            >
-                                Cancel
-                            </button>
-                        </div>
-                        {linkError ? (
-                            <p
-                                id={linkErrorId}
-                                role="alert"
-                                className="text-xs font-medium text-destructive"
-                            >
-                                {linkError}
-                            </p>
-                        ) : null}
-                    </div>
+                    <RichTextLinkBar
+                        inputId={linkInputId}
+                        errorId={linkErrorId}
+                        inputRef={linkInputRef}
+                        value={linkUrl}
+                        error={linkError}
+                        hasActiveLink={active.link}
+                        onChange={(nextValue) => {
+                            setLinkUrl(nextValue);
+                            if (linkError) setLinkError(null);
+                        }}
+                        onApply={applyLink}
+                        onRemove={removeLink}
+                        onCancel={closeLinkBar}
+                    />
                 ) : null}
 
                 {editor ? (
